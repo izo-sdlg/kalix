@@ -48,7 +48,9 @@ toma una captura
 cuánta batería me queda
 activa el wifi
 desactiva el wifi
+desactiva el wi-fi
 apaga el wifi
+enciende el wifi
 estado del sistema
 sube el volumen
 baja el volumen
@@ -212,6 +214,8 @@ descarga el video https://youtube.com/watch?v=abc123
 descarga el audio https://youtube.com/watch?v=abc123
 convierte el archivo cancion a mp3
 abre la carpeta de descargas
+muéstrame la carpeta de descargas
+abre mis descargas
 cambia la carpeta de descargas a documentos
 
 # ---------------------------------------------------------------------

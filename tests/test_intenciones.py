@@ -37,9 +37,8 @@ GOLDEN = AQUI / "golden_intenciones.json"
 # bug conocido. Se listan a propósito: si alguna deja de estar aquí, es
 # que el corpus mejoró o que el bug se arregló, y conviene enterarse.
 SIN_COBERTURA_CONOCIDA = {
-    "kalix_despierta",           # requiere modo_silencio = True
-    "simplificador_en_curso",    # requiere un simplificador en curso
-    "abre_la_carpeta_de_descargas",  # inalcanzable: la rama "abre" la captura antes
+    "kalix_despierta",         # requiere modo_silencio = True
+    "simplificador_en_curso",  # requiere una guía de tarea en curso
 }
 
 

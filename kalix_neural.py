@@ -261,14 +261,16 @@ class NeuralThread(QThread):
                 descripcion="Informa del nivel de batería.",
             ),
 
-            # OJO: "activa el wifi" es subcadena de "desactiva el wifi", y con
-            # esta prioridad gana. Es el comportamiento actual, bug incluido:
-            # se arregla en su propio commit para que el golden lo registre.
+            # "activa el wifi" es subcadena de "des-activa el wifi", así que
+            # sin este excluye la de encender se lleva también las de apagar.
+            # Se resuelve por exclusión y no por prioridad a propósito: así
+            # deja de depender de en qué orden estén declaradas las dos.
             Intencion(
                 id="activa_el_wifi",
                 prioridad=2371,
                 handler=self._h_activa_el_wifi,
                 frases=["activa el wifi", "enciende el wifi", "activa el wi-fi"],
+                excluye=["desactiva"],
                 descripcion="Enciende el adaptador WiFi.",
             ),
             Intencion(
@@ -944,10 +946,6 @@ class NeuralThread(QThread):
             ),
 
             # --- Descargas ---
-            # OJO: abre_la_carpeta_de_descargas queda POR DEBAJO de
-            # abrir_programa, que empieza por "abre" y se la come. Es el bug
-            # que la rama tenía en el original; se conserva aquí para que el
-            # arreglo vaya en su propio commit.
             Intencion(
                 id="cambia_la_carpeta_de_descargas_a",
                 prioridad=3400,
@@ -957,9 +955,13 @@ class NeuralThread(QThread):
                         "guarda las descargas en", "descarga las cosas en"],
                 descripcion="Cambia la carpeta donde se guardan las descargas.",
             ),
+            # 3385, no 3410: tiene que ganarle a abrir_programa (3390), que
+            # empieza por "abre" y si no se la lleva, dejando esta inalcanzable.
+            # Mismo patrón que navega_a con "abre la página": lo específico
+            # antes que el verbo genérico.
             Intencion(
                 id="abre_la_carpeta_de_descargas",
-                prioridad=3410,
+                prioridad=3385,
                 handler=self._h_abre_la_carpeta_de_descargas,
                 frases=["abre la carpeta de descargas",
                         "muéstrame la carpeta de descargas",
