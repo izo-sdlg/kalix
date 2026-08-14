@@ -1,0 +1,258 @@
+# =====================================================================
+# CORPUS DE FRASES - Paso 1
+# =====================================================================
+# Una frase por línea. Las líneas vacías y las que empiezan por # se
+# ignoran.
+#
+# Este corpus es la especificación de facto del despachador: cada frase
+# tiene anotado en tests/golden_intenciones.json a qué rama cae HOY.
+# Si el Paso 2 cambia el destino de alguna, el test lo dice.
+#
+# Para añadir una frase: escríbela aquí y regenera el golden con
+#     venv\Scripts\python.exe tests/generar_golden.py
+# revisando que el destino nuevo sea el que esperabas.
+#
+# Nota: tres intenciones (kalix_despierta, simplificador_en_curso y las
+# confirmaciones) solo se alcanzan con estado previo — modo silencio
+# activo, un simplificador en curso, una acción pendiente. Aquí se
+# ejecutan desde estado limpio, así que el golden recoge lo que pasa sin
+# ese estado, que también es comportamiento que conviene fijar.
+# =====================================================================
+
+
+# ---------------------------------------------------------------------
+# Confirmación y cancelación
+# ---------------------------------------------------------------------
+confirmar envío
+confirmar comando
+confirmo
+cancela
+olvídalo
+
+# ---------------------------------------------------------------------
+# Energía y sesión
+# ---------------------------------------------------------------------
+bloquea la pantalla
+apaga el equipo
+reinicia el equipo
+suspende el equipo
+cierra la sesión
+cancela el apagado
+apágate
+
+# ---------------------------------------------------------------------
+# Sistema y hardware
+# ---------------------------------------------------------------------
+vacía la papelera
+toma una captura
+cuánta batería me queda
+activa el wifi
+desactiva el wifi
+apaga el wifi
+estado del sistema
+sube el volumen
+baja el volumen
+pon el volumen 40
+sube el brillo
+baja el brillo
+enciende las luces rgb
+apaga las luces rgb
+
+# ---------------------------------------------------------------------
+# Seguridad y red
+# ---------------------------------------------------------------------
+escanea mis puertos
+analiza mi seguridad
+qué hay en mi red
+
+# ---------------------------------------------------------------------
+# Terminal
+# ---------------------------------------------------------------------
+ejecuta en la terminal dir
+ejecuta el comando ipconfig
+historial de comandos
+
+# ---------------------------------------------------------------------
+# Ventanas y portapapeles
+# ---------------------------------------------------------------------
+qué ventanas tengo abiertas
+minimiza todo
+muestra el escritorio
+divide la pantalla con chrome y spotify
+qué hay en el portapapeles
+copia al portapapeles esto es una prueba
+nueva pestaña
+cierra spotify
+abre el bloc de notas
+abre chrome
+
+# ---------------------------------------------------------------------
+# Correo y Google
+# ---------------------------------------------------------------------
+tengo correos
+revisa mi correo
+busca en mi correo las facturas
+manda un correo a juan diciendo que llego tarde
+manda un whatsapp a mamá diciendo que ya voy
+envía un mensaje a pedro con el mensaje nos vemos a las ocho
+estado de mensajería
+conecta mi cuenta de google
+estado de google
+qué tengo pendiente
+mis eventos de mañana
+busca en mi drive el contrato
+
+# ---------------------------------------------------------------------
+# Modo estudiante
+# ---------------------------------------------------------------------
+activa el modo estudiante
+parafrasea este párrafo
+resume la teoría de la relatividad
+explícame la fotosíntesis
+genera un cuestionario de historia
+resuelve paso a paso esta ecuación
+traduce hola al inglés
+genera una cita en apa
+
+# ---------------------------------------------------------------------
+# Simplificador de tareas
+# ---------------------------------------------------------------------
+simplifica la tarea
+ayúdame a organizar el trabajo final
+
+# ---------------------------------------------------------------------
+# Visión y lectura de pantalla
+# ---------------------------------------------------------------------
+mira mi pantalla
+qué hay en la pantalla
+lee mi pantalla
+lee la pantalla 2
+lectura continua
+detén el lector
+activa el centinela
+
+# ---------------------------------------------------------------------
+# Memoria
+# ---------------------------------------------------------------------
+recuerda que mi cumpleaños es en marzo
+guarda que mi color favorito es el verde
+te acuerdas de mi cumpleaños
+qué recuerdas
+olvida que mi color favorito es el verde
+borra el historial de conversaciones
+
+# ---------------------------------------------------------------------
+# Agente de desarrollo
+# ---------------------------------------------------------------------
+programa un script que ordene archivos
+crea un script de copias de seguridad
+analiza tu código
+tus copias de seguridad
+restaura el archivo dev_agent.py
+
+# ---------------------------------------------------------------------
+# Archivos e inventario
+# ---------------------------------------------------------------------
+crea un archivo llamado notas
+crea una nota de la reunión
+elimina el archivo temporal
+borra el archivo viejo
+renombra el archivo notas a apuntes
+mueve el archivo informe a documentos
+lee el archivo apuntes
+resumen del archivo informe
+abre el archivo contrato
+agrega al inventario 3 cables
+quita del inventario 1 cable
+cuánto tengo de cables
+muéstrame el inventario
+
+# ---------------------------------------------------------------------
+# Macros y piloto automático
+# ---------------------------------------------------------------------
+agenda una macro para las ocho
+ver mis macros
+qué macros tengo
+elimina la macro de las ocho
+ejecuta la macro de inicio
+activa el piloto automático
+detén el piloto automático
+pausa retroarch
+
+# ---------------------------------------------------------------------
+# Escritura y teclas
+# ---------------------------------------------------------------------
+escribe hola qué tal
+redacta un correo de disculpa
+presiona enter
+pulsa control c
+
+# ---------------------------------------------------------------------
+# Casa inteligente
+# ---------------------------------------------------------------------
+enciende la luz
+apaga la luz
+prende el ventilador
+
+# ---------------------------------------------------------------------
+# Modos y entorno
+# ---------------------------------------------------------------------
+modo trabajo
+modo concentración
+modo cine
+
+# ---------------------------------------------------------------------
+# Descargas y multimedia
+# ---------------------------------------------------------------------
+descarga el video https://youtube.com/watch?v=abc123
+descarga el audio https://youtube.com/watch?v=abc123
+convierte el archivo cancion a mp3
+abre la carpeta de descargas
+cambia la carpeta de descargas a documentos
+
+# ---------------------------------------------------------------------
+# Web y reproducción
+# ---------------------------------------------------------------------
+busca en internet recetas de pan
+busca en google el clima de mañana
+navega a github.com
+reproduce bohemian rhapsody en spotify
+pon música en youtube
+reproduce el último video de kurzgesagt
+
+# ---------------------------------------------------------------------
+# Reloj y clima
+# ---------------------------------------------------------------------
+qué hora es
+qué día es hoy
+qué clima hace
+qué clima hace en madrid
+
+# ---------------------------------------------------------------------
+# Escucha
+# ---------------------------------------------------------------------
+deja de escuchar
+modo silencio
+kalix despierta
+
+# ---------------------------------------------------------------------
+# Deben caer al chat con la IA (ninguna rama las captura)
+# ---------------------------------------------------------------------
+cuéntame un chiste
+qué opinas de la inteligencia artificial
+cómo se hace una tortilla de patatas
+por qué el cielo es azul
+gracias kalix
+hola
+explícame por qué falla mi código
+necesito ideas para un regalo
+
+# ---------------------------------------------------------------------
+# Sospechosas de colisión: frases naturales que se parecen a dos ramas
+# ---------------------------------------------------------------------
+apaga el equipo de música
+cierra la ventana de chrome
+abre la página de github
+busca en youtube tutoriales de python
+elimina la nota de la compra
+resume el archivo de apuntes

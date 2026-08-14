@@ -101,3 +101,10 @@ yt-dlp>=2026.7.4
 # ---------------------------------------------------------------------
 spotipy>=2.26.0
 beautifulsoup4>=4.15.0
+
+# ---------------------------------------------------------------------
+# Desarrollo - no hace falta para ejecutar KALIX
+# ---------------------------------------------------------------------
+# Tests de caracterización del despachador (carpeta tests/):
+#     venv\Scripts\python.exe -m pytest tests/ -q
+pytest>=9.1.1

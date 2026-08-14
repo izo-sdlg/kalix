@@ -1,0 +1,173 @@
+"""
+Inventario de las ramas del despachador de KALIX (Paso 1).
+
+Lee kalix_neural.py con el módulo ast y saca, para cada rama de los dos
+despachadores, el rango de líneas de su cuerpo y las frases literales de
+su condición.
+
+El rango de líneas es lo que permite al arnés identificar qué rama se
+ejecutó. El identificador se deriva de la primera frase de la condición,
+así que es estable mientras la frase no cambie — y sobrevive al Paso 2,
+cuando las líneas se muevan.
+
+Regenerar tras tocar el despachador:
+
+    venv\\Scripts\\python.exe tests/inventario.py
+"""
+import ast
+import json
+import re
+from pathlib import Path
+
+RAIZ = Path(__file__).resolve().parent.parent
+ORIGEN = RAIZ / "kalix_neural.py"
+DESTINO = Path(__file__).parent / "inventario_intenciones.json"
+
+DESPACHADORES = ("procesar_comando", "_despachar_modulos_nuevos")
+
+# Ramas cuya condición no tiene literales de los que sacar un nombre.
+# La clave es la primera línea del cuerpo.
+NOMBRES_MANUALES = {
+    # Sin literales en la condición: no hay nombre que derivar.
+    523: "enviar_correo",           # if patron_correo:  (regex de destinatario)
+    686: "simplificador_en_curso",  # if self.simplificador.activa:
+    1359: "leer_o_abrir_archivo",   # comandos_archivo = [...]
+
+    # Con literales, pero el derivado engaña: el slug sale de la primera
+    # cadena que encuentra el recorrido del AST, que no siempre es la que
+    # describe la intención.
+    586: "resume_texto",            # salía "archivo", por el `and "archivo" not in t`
+    1003: "agendar_macro",          # salía "agend"
+    1037: "ver_macros",             # salía "ver"
+    1056: "eliminar_macro",         # salía "elimina"
+    1447: "cerrar_programa",        # salía "cerrar"
+    1452: "abrir_programa",         # salía "abre"
+    1407: "iot_dispositivo",        # salía "enciende"
+}
+
+# Fontanería, no intenciones. Se excluyen porque falsean la identificación:
+# son cuerpos de una o dos líneas que se ejecutan casi siempre, así que por
+# "rango más estrecho" le ganarían a la rama de verdad.
+EXCLUIDAS = {
+    833,  # if texto_lower.startswith("kalix "):  (quita el prefijo)
+    856,  # if self._despachar_modulos_nuevos(...): return
+}
+
+# Envoltorios: no son intenciones, pero dentro llevan intenciones anidadas
+# que sí lo son. En vez de registrarlos, se entra en su cuerpo.
+# Sin esto, las dos intenciones del modo silencio quedarían invisibles.
+TRANSPARENTES = {
+    819,  # if origen == "voz":
+    820,  # if self.modo_silencio:
+}
+
+
+def _literales(nodo):
+    return [n.value for n in ast.walk(nodo)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+
+
+def _slug(texto):
+    t = texto.lower().strip()
+    for origen, destino in (("áàä", "a"), ("éèë", "e"), ("íìï", "i"),
+                            ("óòö", "o"), ("úùü", "u"), ("ñ", "n")):
+        t = re.sub(f"[{origen}]", destino, t)
+    t = re.sub(r"[^a-z0-9]+", "_", t)
+    return t.strip("_")[:40]
+
+
+def _rango(cuerpo):
+    ini = min(n.lineno for n in cuerpo)
+    fin = max(getattr(n, "end_lineno", n.lineno) for n in cuerpo)
+    return ini, fin
+
+
+def _recoger(sentencias, funcion, salida):
+    """
+    Recoge las ramas de primer nivel de un despachador.
+
+    Los if anidados dentro del cuerpo de una rama no son ramas del
+    despachador: son detalle interno de esa rama (elegir entre subir y
+    bajar el volumen, por ejemplo).
+    """
+    for sentencia in sentencias:
+        if not isinstance(sentencia, ast.If):
+            continue
+        nodo = sentencia
+        while True:
+            ini, fin = _rango(nodo.body)
+
+            if ini in TRANSPARENTES:
+                _recoger(nodo.body, funcion, salida)
+            elif ini not in EXCLUIDAS:
+                _registrar(nodo, ini, fin, funcion, salida)
+
+            if len(nodo.orelse) == 1 and isinstance(nodo.orelse[0], ast.If):
+                nodo = nodo.orelse[0]  # un elif
+                continue
+            break
+
+
+def _registrar(nodo, ini, fin, funcion, salida):
+    frases = [f for f in _literales(nodo.test) if len(f) > 2]
+    identificador = NOMBRES_MANUALES.get(ini) or (
+        _slug(frases[0]) if frases else f"rama_l{nodo.test.lineno}")
+    salida.append({
+        "id": identificador,
+        "funcion": funcion,
+        "linea_condicion": nodo.test.lineno,
+        "cuerpo_ini": ini,
+        "cuerpo_fin": fin,
+        "frases": frases[:8],
+        "n_frases": len(frases),
+    })
+
+
+def construir():
+    arbol = ast.parse(ORIGEN.read_text(encoding="utf-8"))
+    ramas = []
+    for clase in (n for n in arbol.body if isinstance(n, ast.ClassDef)):
+        for funcion in (n for n in clase.body if isinstance(n, ast.FunctionDef)):
+            if funcion.name in DESPACHADORES:
+                _recoger(funcion.body, funcion.name, ramas)
+    ramas.sort(key=lambda r: r["cuerpo_ini"])
+    return ramas
+
+
+def comprobar(ramas):
+    """Devuelve la lista de problemas que harían inservible el inventario."""
+    problemas = []
+
+    for a, b in zip(ramas, ramas[1:]):
+        if a["funcion"] == b["funcion"] and a["cuerpo_fin"] >= b["cuerpo_ini"]:
+            problemas.append(
+                f"rangos solapados: {a['id']} y {b['id']}")
+
+    vistos = {}
+    for rama in ramas:
+        vistos.setdefault(rama["id"], []).append(rama["cuerpo_ini"])
+    for identificador, lineas in vistos.items():
+        if len(lineas) > 1:
+            problemas.append(f"id duplicado '{identificador}' en {lineas}")
+
+    return problemas
+
+
+if __name__ == "__main__":
+    ramas = construir()
+    problemas = comprobar(ramas)
+
+    print(f"Ramas encontradas: {len(ramas)}")
+    for despachador in DESPACHADORES:
+        print(f"  {despachador}: "
+              f"{sum(1 for r in ramas if r['funcion'] == despachador)}")
+
+    if problemas:
+        print("\nPROBLEMAS:")
+        for p in problemas:
+            print(f"  - {p}")
+        raise SystemExit(1)
+
+    DESTINO.write_text(
+        json.dumps(ramas, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"\nInventario escrito en {DESTINO.relative_to(RAIZ)}")
