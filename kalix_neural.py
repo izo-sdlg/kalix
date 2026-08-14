@@ -35,7 +35,7 @@ from terminal_agent import TerminalAgent      # <--- FASE 7.2: Consola controlad
 from native_ui import NativeUI                # <--- FASE 7.2: Control de ventanas
 from kalix_scan_ip import SecurityAuditor     # <--- FASE 7.3: Auditoría de exposición
 from kalix_heart import SystemMonitor         # <--- FASE 7.3: Reporte puntual del núcleo
-from kalix_intenciones import Intencion, Registro  # <--- FASE 8.0: Registro de intenciones
+from kalix_intenciones import Intencion, Registro, coincide_por_raices  # <--- FASE 8.0
 
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
 
@@ -672,6 +672,133 @@ class NeuralThread(QThread):
                 frases=["retroarch"],
                 descripcion="Controla RetroArch: pausa, reinicio, estados.",
             ),
+
+            # --- Agendado de macros ---
+            # Van antes que atajos, Spotify y YouTube a propósito: el nombre
+            # de una macro puede contener "escritorio" o "spotify", y esos
+            # bloques genéricos se la robarían.
+            Intencion(
+                id="agendar_macro",
+                prioridad=3100,
+                handler=self._h_agendar_macro,
+                modo="todas",
+                frases=["agend", "macro"],
+                excluye=["ver", "elimina", "cancela", "tengo"],
+                descripcion="Agenda una macro a una hora concreta.",
+            ),
+            Intencion(
+                id="ver_macros",
+                prioridad=3110,
+                handler=self._h_ver_macros,
+                condicion=lambda t: (coincide_por_raices(t, ["ver", "macro"])
+                                     or coincide_por_raices(t, ["macro", "tengo"])),
+                descripcion="Lista las macros agendadas.",
+            ),
+            Intencion(
+                id="eliminar_macro",
+                prioridad=3120,
+                handler=self._h_eliminar_macro,
+                condicion=lambda t: (coincide_por_raices(t, ["elimina", "macro"])
+                                     or coincide_por_raices(t, ["cancela", "macro"])),
+                descripcion="Borra una macro agendada por su ID.",
+            ),
+
+            # --- Modos de entorno ---
+            Intencion(
+                id="modo_trabajo",
+                prioridad=3130,
+                handler=self._h_modo_trabajo,
+                frases=["modo trabajo", "modo concentración", "prepara el entorno"],
+                descripcion="Cierra distracciones y prepara el entorno de trabajo.",
+            ),
+            Intencion(
+                id="activa_el_centinela",
+                prioridad=3140,
+                handler=self._h_activa_el_centinela,
+                frases=["activa el centinela", "modo centinela",
+                        "vigila mi presencia"],
+                descripcion="Vigila con la cámara y pausa la música si te vas.",
+            ),
+
+            # --- Visión y lectura de pantalla ---
+            Intencion(
+                id="mira_mi_pantalla",
+                prioridad=3150,
+                handler=self._h_mira_mi_pantalla,
+                frases=["mira mi pantalla", "qué hay en la pantalla", "que ves",
+                        "analiza mi pantalla"],
+                descripcion="Describe con visión IA lo que hay en pantalla.",
+            ),
+            Intencion(
+                id="lee_mi_pantalla",
+                prioridad=3160,
+                handler=self._h_lee_mi_pantalla,
+                frases=["lee mi pantalla", "lee la pantalla",
+                        "qué dice la pantalla", "extrae el texto"],
+                descripcion="Extrae el texto de la pantalla por OCR y lo resume.",
+            ),
+
+            # --- Calendario y Drive ---
+            Intencion(
+                id="que_tengo_pendiente",
+                prioridad=3170,
+                handler=self._h_que_tengo_pendiente,
+                frases=["qué tengo pendiente", "mis eventos", "mi agenda",
+                        "revisa mi agenda"],
+                descripcion="Lista los próximos eventos de Google Calendar.",
+            ),
+            Intencion(
+                id="busca_en_mi_drive",
+                prioridad=3180,
+                handler=self._h_busca_en_mi_drive,
+                frases=["busca en mi drive", "busca en google drive"],
+                descripcion="Busca archivos en Google Drive.",
+            ),
+
+            # --- Web ---
+            Intencion(
+                id="busca_en_internet",
+                prioridad=3190,
+                handler=self._h_busca_en_internet,
+                frases=["busca en internet", "busca en google", "búscame"],
+                descripcion="Busca en la web y abre los resultados.",
+            ),
+            Intencion(
+                id="navega_a",
+                prioridad=3200,
+                handler=self._h_navega_a,
+                modo="empieza",
+                frases=["navega a", "abre la página", "abre la pagina"],
+                descripcion="Abre una URL en el navegador.",
+            ),
+
+            # --- Memoria a largo plazo ---
+            Intencion(
+                id="recuerda_que",
+                prioridad=3210,
+                handler=self._h_recuerda_que,
+                # El espacio final es deliberado: "recuerda que" sin nada
+                # detrás no tiene dato que guardar.
+                frases=["recuerda que ", "guarda que "],
+                descripcion="Guarda un dato en la memoria permanente.",
+            ),
+            Intencion(
+                id="te_acuerdas",
+                prioridad=3220,
+                handler=self._h_te_acuerdas,
+                frases=["te acuerdas", "recuerdas", "cuál es mi", "quién soy"],
+                descripcion="Consulta la memoria con el modelo local.",
+            ),
+
+            # --- Agente de desarrollo ---
+            Intencion(
+                id="programa_un",
+                prioridad=3230,
+                handler=self._h_programa_un,
+                frases=["programa un", "desarrolla un", "crea un script",
+                        "escribe código"],
+                descripcion="Genera un script en Python y lo ejecuta aislado.",
+            ),
         ])
 
     # ------------------------------------------------------------
@@ -1265,6 +1392,285 @@ class NeuralThread(QThread):
                          "el estado.")
         self._responder(f"[KALIX]: {respuesta}")
 
+    # ------------------------------------------------------------
+    # Manejadores: agendado de macros
+    # ------------------------------------------------------------
+    def _h_agendar_macro(self, texto, texto_lower):
+        try:
+            coincidencia = re.search(
+                r"agenda\w* la macro (.+?) para las (\d{1,2}:\d{2})\s*"
+                r"(am|pm|a\.m\.|p\.m\.|de la tarde|de la noche|de la mañana)?",
+                texto, re.IGNORECASE)
+
+            if not coincidencia:
+                self._responder(
+                    "[KALIX]: No entendí la hora. Dímelo por ejemplo: agenda "
+                    "la macro mate para las 8:30 pm.")
+                return
+
+            nombre_macro = coincidencia.group(1).strip()
+            hora_obj = datetime.strptime(coincidencia.group(2).strip(), "%H:%M")
+            indicador = (coincidencia.group(3) or "").lower()
+
+            if any(m in indicador for m in ("pm", "p.m.", "tarde", "noche")):
+                if hora_obj.hour < 12:
+                    hora_obj = hora_obj.replace(hour=hora_obj.hour + 12)
+            elif any(m in indicador for m in ("am", "a.m.", "mañana")):
+                if hora_obj.hour == 12:
+                    hora_obj = hora_obj.replace(hour=0)
+
+            hora_24 = hora_obj.strftime("%H:%M")
+            self.db.agregar_tarea(f"Ejecutar macro {nombre_macro}",
+                                  f"macro:{nombre_macro}", hora_24)
+            self._responder(
+                f"[KALIX]: Hecho, Arquitecto. La macro {nombre_macro} ha sido "
+                f"enlazada a la línea temporal a las {hora_24}.")
+        except Exception as e:
+            self.terminal_signal.emit(f">>> [ERROR SCHEDULER]: {str(e)}")
+
+    def _h_ver_macros(self, texto, texto_lower):
+        tareas = self.db.obtener_tareas_pendientes()
+        if not tareas:
+            self._responder(
+                "[KALIX]: La línea temporal está despejada. No hay macros agendadas.")
+            return
+
+        lineas = "Tienes los siguientes eventos en el cronograma:\n"
+        dictado = "Tienes las siguientes rutinas pendientes: "
+        for t_id, _t_comando, t_desc, t_hora in tareas:
+            lineas += f"  - [ID {t_id}] {t_desc} a las {t_hora}\n"
+            dictado += (f"Macro {t_id}, "
+                        f"{t_desc.replace('Ejecutar macro', '')} a las {t_hora}. ")
+
+        self._responder(f"[KALIX]:\n{lineas}", dictado)
+
+    def _h_eliminar_macro(self, texto, texto_lower):
+        numeros = [int(s) for s in texto.split() if s.isdigit()]
+        if not numeros:
+            self._responder(
+                "[KALIX]: Por favor, indícame el ID numérico exacto de la "
+                "macro que deseas cancelar.")
+            return
+
+        id_borrar = numeros[0]
+        if self.db.eliminar_tarea(id_borrar):
+            respuesta = (f"Evento {id_borrar} borrado de la línea temporal de "
+                         f"forma permanente.")
+        else:
+            respuesta = f"No encontré ningún evento activo con el ID {id_borrar}."
+        self._responder(f"[KALIX]: {respuesta}")
+
+    # ------------------------------------------------------------
+    # Manejadores: modos de entorno
+    # ------------------------------------------------------------
+    def _h_modo_trabajo(self, texto, texto_lower):
+        self.terminal_signal.emit(
+            ">>> [SISTEMA] 🛡️ Iniciando Protocolo de Concentración...")
+        self.widget_signal.emit(
+            "Modo Trabajo", "Cerrando distracciones. Iniciando IDE.", "💼", 7000)
+        threading.Thread(
+            target=self.voice.speak_blocking,
+            args=("Activando modo trabajo. Preparando tu entorno.",),
+            daemon=True).start()
+        try:
+            self.terminal_signal.emit(
+                f">>> [SISTEMA] ✅ {self.manos.activar_modo_trabajo()}")
+        except Exception as e:
+            self.terminal_signal.emit(f">>> [ERROR MODO TRABAJO]: {str(e)}")
+
+    def _h_activa_el_centinela(self, texto, texto_lower):
+        if not self.centinela_activo:
+            self.centinela_activo = True
+            self.widget_signal.emit(
+                "Modo Centinela", "Cámara activa. Pausaré la música si te vas.",
+                "🛡️", 5000)
+            threading.Thread(
+                target=self.voice.speak_blocking,
+                args=("Modo centinela activado. Vigilaré tu presencia.",),
+                daemon=True).start()
+            # El hilo de vigilancia aparte, para no congelar a KALIX
+            threading.Thread(target=self._sentinel_worker, daemon=True).start()
+        else:
+            self.centinela_activo = False
+            self.widget_signal.emit(
+                "Modo Centinela", "Vigilancia desactivada.", "🛑", 5000)
+            threading.Thread(target=self.voice.speak_blocking,
+                             args=("Modo centinela desactivado.",),
+                             daemon=True).start()
+
+    # ------------------------------------------------------------
+    # Manejadores: visión y lectura de pantalla
+    # ------------------------------------------------------------
+    def _h_mira_mi_pantalla(self, texto, texto_lower):
+        self.terminal_signal.emit(">>> [SISTEMA] 👁️ Activando Nervio Óptico...")
+        self.widget_signal.emit("Visión IA", "Analizando la pantalla...", "👁️", 5000)
+        threading.Thread(target=self.voice.speak_blocking,
+                         args=("Enfocando mi visión.",), daemon=True).start()
+        try:
+            ruta_imagen = self.vision.capture_screen(1)
+            if ruta_imagen:
+                # Con pocas palabras la frase es el disparador, no la pregunta.
+                prompt = (texto if len(texto_lower.split()) > 4
+                          else "Describe de forma concisa qué estás viendo en "
+                               "esta imagen.")
+                respuesta = self.brain.query_vision(prompt=prompt,
+                                                    image_path=ruta_imagen)
+                self._responder(f"[KALIX (Visión)]: {re.sub(r'[*#_]', '', respuesta)}")
+                self.vision.clean_vision()
+        except Exception as e:
+            self.terminal_signal.emit(f">>> [ERROR VISIÓN]: {str(e)}")
+
+    def _h_lee_mi_pantalla(self, texto, texto_lower):
+        screen_idx, pantalla_nom = 1, "la pantalla principal"
+        if any(p in texto_lower for p in ["pantalla 1", "pantalla uno"]):
+            screen_idx, pantalla_nom = 1, "la pantalla 1"
+        elif any(p in texto_lower for p in ["pantalla 2", "pantalla dos"]):
+            screen_idx, pantalla_nom = 2, "la pantalla 2"
+
+        self.terminal_signal.emit(
+            f">>> [SISTEMA] 📖 Activando Córtex Visual (OCR) en {pantalla_nom}...")
+        self.widget_signal.emit(
+            "Blind Reader", f"Extrayendo texto de {pantalla_nom}...", "📖", 5000)
+
+        try:
+            texto_extraido = self.vision.read_screen(screen_idx)
+            if "No detecté" in texto_extraido or "Error" in texto_extraido:
+                self.terminal_signal.emit(f">>> [OCR]: {texto_extraido}")
+                threading.Thread(
+                    target=self.voice.speak_blocking,
+                    args=("No logré encontrar texto legible en la pantalla.",),
+                    daemon=True).start()
+                return
+
+            self.terminal_signal.emit(
+                ">>> [OCR] Texto extraído. Enviando a Gemini para resumen "
+                "contextual...")
+            prompt = (
+                "He extraído este texto de mi pantalla usando OCR. Resúmelo de "
+                "forma conversacional y dímelo de manera natural. Si es código "
+                f"o muy largo, dame solo el contexto general:\n\n{texto_extraido}")
+            respuesta = self.brain.generate(prompt=prompt, provider="gemini")
+            self._responder(f"[KALIX (OCR)]: {re.sub(r'[*#_]', '', respuesta)}")
+        except Exception as e:
+            self.terminal_signal.emit(f">>> [ERROR OCR]: {str(e)}")
+
+    # ------------------------------------------------------------
+    # Manejadores: calendario, Drive y web
+    # ------------------------------------------------------------
+    def _h_que_tengo_pendiente(self, texto, texto_lower):
+        self.terminal_signal.emit(">>> [SISTEMA] 📅 Consultando Google Calendar...")
+        self.widget_signal.emit("Google Calendar", "Sincronizando eventos...",
+                                "📅", 5000)
+        self._responder(f"[KALIX (Calendar)]: {self.google.get_upcoming_events()}")
+
+    def _h_busca_en_mi_drive(self, texto, texto_lower):
+        consulta = texto_lower
+        for basura in ["busca en mi drive", "busca en google drive"]:
+            consulta = consulta.replace(basura, "")
+        consulta = consulta.strip()
+        if not consulta:
+            return
+        self.widget_signal.emit("Google Drive", f"Buscando: {consulta}...",
+                                "☁️", 5000)
+        self._responder(f"[KALIX (Drive)]: {self.google.search_drive_files(consulta)}")
+
+    def _h_busca_en_internet(self, texto, texto_lower):
+        consulta = texto_lower
+        for basura in ["busca en internet", "busca en google", "búscame",
+                       "por favor"]:
+            consulta = consulta.replace(basura, "")
+        consulta = consulta.strip()
+        self.widget_signal.emit("Búsqueda Web", f"Buscando: {consulta}...",
+                                "🌐", 5000)
+        self._responder(f"[KALIX]: {self.manos.buscar_en_internet(consulta)}")
+
+    def _h_navega_a(self, texto, texto_lower):
+        # Se recorta sobre el texto ORIGINAL: los IDs de una URL distinguen
+        # mayúsculas y texto_lower las destruiría.
+        url = self._recortar_prefijo(
+            texto, texto_lower, ["navega a", "abre la página", "abre la pagina"])
+        url_original = _URL_RE.search(texto)
+        if url_original:
+            url = url_original.group(0)
+        self._responder(f"[KALIX]: {self.manos.abrir_url(url.strip())}")
+
+    # ------------------------------------------------------------
+    # Manejadores: memoria a largo plazo
+    # ------------------------------------------------------------
+    def _h_recuerda_que(self, texto, texto_lower):
+        if "recuerda que " in texto_lower:
+            dato = texto_lower.split("recuerda que ", 1)[1]
+        else:
+            dato = texto_lower.split("guarda que ", 1)[1]
+
+        exito, _ = self.brain.memory.remember(dato.capitalize())
+        if exito:
+            self.widget_signal.emit("Hipocampo", "Recuerdo inyectado.", "🧠", 4000)
+            self._responder(
+                f">>> [HIPOCAMPO] ✅ Vector almacenado: '{dato}'",
+                "Dato guardado en mi memoria permanente.")
+
+    def _h_te_acuerdas(self, texto, texto_lower):
+        self.terminal_signal.emit(
+            ">>> [SISTEMA] 🧠 Consultando Hipocampo Local (Ollama)...")
+        try:
+            respuesta = self.brain.generate(prompt=texto, provider="ollama")
+            self._responder(f"[KALIX]: {re.sub(r'[*#_]', '', respuesta)}")
+        except Exception as e:
+            self.terminal_signal.emit(f">>> [ERROR MEMORIA LOCAL]: {str(e)}")
+
+    # ------------------------------------------------------------
+    # Manejadores: agente de desarrollo
+    # ------------------------------------------------------------
+    def _h_programa_un(self, texto, texto_lower):
+        self.terminal_signal.emit(
+            ">>> [DEV_AGENT] 🟢 Activando modo de desarrollo autónomo...")
+        self.widget_signal.emit("DevAgent", "Programando en entorno seguro...",
+                                "💻", 0)
+        threading.Thread(target=self.voice.speak_blocking,
+                         args=("Activando agente de desarrollo.",),
+                         daemon=True).start()
+        try:
+            prompt = (f"Actúa como un desarrollador experto en Python. {texto}. "
+                      f"Devuélveme ÚNICAMENTE el código en Python, sin markdown "
+                      f"extra, solo el bloque ```python ... ```")
+            respuesta = self.brain.generate(prompt=prompt, provider="gemini")
+            codigo = self.dev_agent.extract_code(respuesta)
+
+            if not codigo:
+                self.terminal_signal.emit(
+                    ">>> [DEV_AGENT] ⚠️ No pude extraer código válido de la respuesta.")
+                self.widget_signal.emit("DevAgent", "No pude extraer código válido.",
+                                        "⚠️", 6000)
+                threading.Thread(
+                    target=self.voice.speak_blocking,
+                    args=("No pude generar código válido para eso.",),
+                    daemon=True).start()
+                return
+
+            ruta = self.dev_agent.save_script(codigo, "script_autonomo.py")
+            exito, resultado = self.dev_agent.execute_script(ruta)
+
+            if exito:
+                self.terminal_signal.emit(
+                    ">>> [DEV_AGENT] ✅ Ejecución perfecta.\n" + resultado)
+                self.widget_signal.emit("DevAgent", "Script ejecutado con éxito.",
+                                        "✅", 5000)
+                threading.Thread(target=self.voice.speak_blocking,
+                                 args=("Código ejecutado con éxito.",),
+                                 daemon=True).start()
+            else:
+                self.terminal_signal.emit(
+                    ">>> [DEV_AGENT] ❌ El script falló al ejecutarse.\n" + resultado)
+                self.widget_signal.emit("DevAgent", "El script falló al ejecutarse.",
+                                        "❌", 6000)
+                threading.Thread(target=self.voice.speak_blocking,
+                                 args=("El script falló al ejecutarse.",),
+                                 daemon=True).start()
+        except Exception as e:
+            self.terminal_signal.emit(f">>> [ERROR DEV]: {str(e)}")
+            self.widget_signal.emit("DevAgent", f"Error: {e}", "❌", 6000)
+
     def _coincide_intencion(self, texto, palabras_clave):
         for raiz in palabras_clave:
             if not re.search(r'\b' + re.escape(raiz) + r'\w*\b', texto):
@@ -1512,266 +1918,6 @@ class NeuralThread(QThread):
         if intencion:
             self.ultima_intencion = intencion.id
             intencion.handler(texto, texto_lower)
-            return
-
-        # ==========================================
-        # 1. SISTEMA DE TIEMPO Y AGENDAMIENTO (NATIVO)
-        # (Reubicado aquí, ANTES de atajos/spotify/youtube, para que
-        # palabras dentro del nombre de la macro -como "escritorio"
-        # o "spotify"- no sean interceptadas por esos bloques genéricos)
-        # ==========================================
-        # A. AGENDAR MACRO
-        elif self._coincide_intencion(texto_lower, ["agend", "macro"]) and not any(palabra in texto_lower for palabra in ["ver", "elimina", "cancela", "tengo"]):
-            try:
-                match = re.search(r"agenda\w* la macro (.+?) para las (\d{1,2}:\d{2})\s*(am|pm|a\.m\.|p\.m\.|de la tarde|de la noche|de la mañana)?", texto, re.IGNORECASE)
-                if match:
-                    nombre_macro = match.group(1).strip()
-                    hora_texto = match.group(2).strip()
-                    indicador = match.group(3) if match.group(3) else ""
-                            
-                    hora_obj = datetime.strptime(hora_texto, "%H:%M")
-                    indicador_lower = indicador.lower()
-                            
-                    if "pm" in indicador_lower or "p.m." in indicador_lower or "tarde" in indicador_lower or "noche" in indicador_lower:
-                        if hora_obj.hour < 12:
-                            hora_obj = hora_obj.replace(hour=hora_obj.hour + 12)
-                    elif "am" in indicador_lower or "a.m." in indicador_lower or "mañana" in indicador_lower:
-                        if hora_obj.hour == 12:
-                            hora_obj = hora_obj.replace(hour=0)
-                            
-                    hora_24 = hora_obj.strftime("%H:%M")
-                    comando_interno = f"macro:{nombre_macro}"
-                    desc = f"Ejecutar macro {nombre_macro}"
-                            
-                    self.db.agregar_tarea(desc, comando_interno, hora_24)
-                    resp = f"Hecho, Arquitecto. La macro {nombre_macro} ha sido enlazada a la línea temporal a las {hora_24}."
-                else:
-                    resp = "No entendí la hora. Dímelo por ejemplo: agenda la macro mate para las 8:30 pm."
-                        
-                self.terminal_signal.emit(f"[KALIX]: {resp}")
-                threading.Thread(target=self.voice.speak_blocking, args=(resp,), daemon=True).start()
-            except Exception as e:
-                self.terminal_signal.emit(f">>> [ERROR SCHEDULER]: {str(e)}")
-            return
-
-        # B. VER MACROS AGENDADAS
-        elif self._coincide_intencion(texto_lower, ["ver", "macro"]) or self._coincide_intencion(texto_lower, ["macro", "tengo"]):
-            tareas = self.db.obtener_tareas_pendientes()
-            if tareas:
-                resp = "Tienes los siguientes eventos en el cronograma:\n"
-                dictado = "Tienes las siguientes rutinas pendientes: "
-                for t in tareas:
-                    t_id, t_comando, t_desc, t_hora = t
-                    resp += f"  - [ID {t_id}] {t_desc} a las {t_hora}\n"
-                    dictado += f"Macro {t_id}, {t_desc.replace('Ejecutar macro', '')} a las {t_hora}. "
-                        
-                self.terminal_signal.emit(f"[KALIX]:\n{resp}")
-                threading.Thread(target=self.voice.speak_blocking, args=(dictado,), daemon=True).start()
-            else:
-                resp = "La línea temporal está despejada. No hay macros agendadas."
-                self.terminal_signal.emit(f"[KALIX]: {resp}")
-                threading.Thread(target=self.voice.speak_blocking, args=(resp,), daemon=True).start()
-            return
-
-        # C. ELIMINAR MACRO AGENDADA
-        elif self._coincide_intencion(texto_lower, ["elimina", "macro"]) or self._coincide_intencion(texto_lower, ["cancela", "macro"]):
-            numeros = [int(s) for s in texto.split() if s.isdigit()]
-            if numeros:
-                id_borrar = numeros[0]
-                if self.db.eliminar_tarea(id_borrar):
-                    resp = f"Evento {id_borrar} borrado de la línea temporal de forma permanente."
-                else:
-                    resp = f"No encontré ningún evento activo con el ID {id_borrar}."
-            else:
-                resp = "Por favor, indícame el ID numérico exacto de la macro que deseas cancelar."
-                    
-            self.terminal_signal.emit(f"[KALIX]: {resp}")
-            threading.Thread(target=self.voice.speak_blocking, args=(resp,), daemon=True).start()
-            return
-
-        # ============================================================
-        # 2. MODO TRABAJO
-        # ============================================================
-        elif any(comando in texto_lower for comando in ["modo trabajo", "modo concentración", "prepara el entorno"]):
-            self.terminal_signal.emit(">>> [SISTEMA] 🛡️ Iniciando Protocolo de Concentración...")
-            self.widget_signal.emit("Modo Trabajo", "Cerrando distracciones. Iniciando IDE.", "💼", 7000)
-            threading.Thread(target=self.voice.speak_blocking, args=("Activando modo trabajo. Preparando tu entorno.",), daemon=True).start()
-            try:
-                respuesta_trabajo = self.manos.activar_modo_trabajo()
-                self.terminal_signal.emit(f">>> [SISTEMA] ✅ {respuesta_trabajo}")
-            except Exception as e:
-                self.terminal_signal.emit(f">>> [ERROR MODO TRABAJO]: {str(e)}")
-            return
-
-        # ============================================================
-        # 3. 🛡️ MODO CENTINELA (NUEVO)
-        # ============================================================
-        elif any(comando in texto_lower for comando in ["activa el centinela", "modo centinela", "vigila mi presencia"]):
-            if not self.centinela_activo:
-                self.centinela_activo = True
-                self.widget_signal.emit("Modo Centinela", "Cámara activa. Pausaré la música si te vas.", "🛡️", 5000)
-                threading.Thread(target=self.voice.speak_blocking, args=("Modo centinela activado. Vigilaré tu presencia.",), daemon=True).start()
-                # Arrancamos el hilo de vigilancia para que no congele a KALIX
-                threading.Thread(target=self._sentinel_worker, daemon=True).start()
-            else:
-                self.centinela_activo = False
-                self.widget_signal.emit("Modo Centinela", "Vigilancia desactivada.", "🛑", 5000)
-                threading.Thread(target=self.voice.speak_blocking, args=("Modo centinela desactivado.",), daemon=True).start()
-            return
-
-        # ============================================================
-        # 4. 👁️ VISIÓN IA (GEMINI VISION)
-        # ============================================================
-        elif any(comando in texto_lower for comando in ["mira mi pantalla", "qué hay en la pantalla", "que ves", "analiza mi pantalla"]):
-            self.terminal_signal.emit(f">>> [SISTEMA] 👁️ Activando Nervio Óptico...")
-            self.widget_signal.emit("Visión IA", f"Analizando la pantalla...", "👁️", 5000)
-            threading.Thread(target=self.voice.speak_blocking, args=("Enfocando mi visión.",), daemon=True).start()
-            try:
-                ruta_imagen = self.vision.capture_screen(1)
-                if ruta_imagen:
-                    prompt_vision = texto if len(texto_lower.split()) > 4 else "Describe de forma concisa qué estás viendo en esta imagen."
-                    respuesta_ia = self.brain.query_vision(prompt=prompt_vision, image_path=ruta_imagen)
-                    texto_limpio_ia = re.sub(r'[*#_]', '', respuesta_ia)
-                    self.terminal_signal.emit(f"[KALIX (Visión)]: {texto_limpio_ia}")
-                    threading.Thread(target=self.voice.speak_blocking, args=(texto_limpio_ia,), daemon=True).start()
-                    self.vision.clean_vision()
-            except Exception as e:
-                self.terminal_signal.emit(f">>> [ERROR VISIÓN]: {str(e)}")
-            return
-
-        # ============================================================
-        # 5. 📖 BLIND READER (OCR MULTI-MONITOR)
-        # ============================================================
-        elif any(comando in texto_lower for comando in ["lee mi pantalla", "lee la pantalla", "qué dice la pantalla", "extrae el texto"]):
-            # 💡 DEDUCCIÓN DE PANTALLA
-            screen_idx = 1
-            pantalla_nom = "la pantalla principal"
-            if any(p in texto_lower for p in ["pantalla 1", "pantalla uno"]):
-                screen_idx = 1
-                pantalla_nom = "la pantalla 1"
-            elif any(p in texto_lower for p in ["pantalla 2", "pantalla dos"]):
-                screen_idx = 2
-                pantalla_nom = "la pantalla 2"
-            self.terminal_signal.emit(f">>> [SISTEMA] 📖 Activando Córtex Visual (OCR) en {pantalla_nom}...")
-            self.widget_signal.emit("Blind Reader", f"Extrayendo texto de {pantalla_nom}...", "📖", 5000)
-            try:
-                texto_extraido = self.vision.read_screen(screen_idx)
-                if "No detecté" in texto_extraido or "Error" in texto_extraido:
-                    self.terminal_signal.emit(f">>> [OCR]: {texto_extraido}")
-                    threading.Thread(target=self.voice.speak_blocking, args=("No logré encontrar texto legible en la pantalla.",), daemon=True).start()
-                else:
-                    self.terminal_signal.emit(">>> [OCR] Texto extraído. Enviando a Gemini para resumen contextual...")
-                    prompt_ocr = f"He extraído este texto de mi pantalla usando OCR. Resúmelo de forma conversacional y dímelo de manera natural. Si es código o muy largo, dame solo el contexto general:\n\n{texto_extraido}"
-                    respuesta_ia = self.brain.generate(prompt=prompt_ocr, provider="gemini")
-                    texto_limpio_ia = re.sub(r'[*#_]', '', respuesta_ia)
-                    self.terminal_signal.emit(f"[KALIX (OCR)]: {texto_limpio_ia}")
-                    threading.Thread(target=self.voice.speak_blocking, args=(texto_limpio_ia,), daemon=True).start()
-            except Exception as e:
-                self.terminal_signal.emit(f">>> [ERROR OCR]: {str(e)}")
-            return
-
-        # ============================================================
-        # 6. GOOGLE CALENDAR & GOOGLE DRIVE
-        # ============================================================
-        elif any(comando in texto_lower for comando in ["qué tengo pendiente", "mis eventos", "mi agenda", "revisa mi agenda"]):
-            self.terminal_signal.emit(">>> [SISTEMA] 📅 Consultando Google Calendar...")
-            self.widget_signal.emit("Google Calendar", "Sincronizando eventos...", "📅", 5000)
-            respuesta = self.google.get_upcoming_events()
-            self.terminal_signal.emit(f"[KALIX (Calendar)]: {respuesta}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta,), daemon=True).start()
-            return
-
-        elif "busca en mi drive" in texto_lower or "busca en google drive" in texto_lower:
-            query = texto_lower.replace("busca en mi drive", "").replace("busca en google drive", "").strip()
-            if query:
-                self.widget_signal.emit("Google Drive", f"Buscando: {query}...", "☁️", 5000)
-                respuesta = self.google.search_drive_files(query)
-                self.terminal_signal.emit(f"[KALIX (Drive)]: {respuesta}")
-                threading.Thread(target=self.voice.speak_blocking, args=(respuesta,), daemon=True).start()
-            return
-
-        # ============================================================
-        # 6.5. 🌐 BÚSQUEDA WEB GENÉRICA / CONTROL DE NAVEGADOR (FASE 2)
-        # ============================================================
-        elif "busca en internet" in texto_lower or "busca en google" in texto_lower or "búscame" in texto_lower:
-            query = texto_lower
-            for basura in ["busca en internet", "busca en google", "búscame", "por favor"]:
-                query = query.replace(basura, "")
-            query = query.strip()
-            self.widget_signal.emit("Búsqueda Web", f"Buscando: {query}...", "🌐", 5000)
-            respuesta_sistema = self.manos.buscar_en_internet(query)
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        elif texto_lower.startswith("navega a") or texto_lower.startswith("abre la página") or texto_lower.startswith("abre la pagina"):
-            # Igual que con las descargas: recortamos por longitud sobre el
-            # texto ORIGINAL (no texto_lower) para no romper mayúsculas de la URL.
-            url = texto
-            for basura in ["navega a", "abre la página", "abre la pagina"]:
-                if texto_lower.startswith(basura):
-                    url = texto[len(basura):].strip()
-                    break
-            url_original = _URL_RE.search(texto)
-            if url_original:
-                url = url_original.group(0)
-            respuesta_sistema = self.manos.abrir_url(url.strip())
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        # ============================================================
-        # 7. MEMORIA A LARGO PLAZO Y CORTA (CHROMADB)
-        # ============================================================
-        elif "recuerda que " in texto_lower or "guarda que " in texto_lower:
-            dato = texto_lower.split("recuerda que ", 1)[1] if "recuerda que " in texto_lower else texto_lower.split("guarda que ", 1)[1]
-            exito, msj = self.brain.memory.remember(dato.capitalize())
-            if exito:
-                self.widget_signal.emit("Hipocampo", "Recuerdo inyectado.", "🧠", 4000)
-                self.terminal_signal.emit(f">>> [HIPOCAMPO] ✅ Vector almacenado: '{dato}'")
-                threading.Thread(target=self.voice.speak_blocking, args=("Dato guardado en mi memoria permanente.",), daemon=True).start()
-            return
-
-        elif any(frase in texto_lower for frase in ["te acuerdas", "recuerdas", "cuál es mi", "quién soy"]):
-            self.terminal_signal.emit(">>> [SISTEMA] 🧠 Consultando Hipocampo Local (Ollama)...")
-            try:
-                respuesta_ia = self.brain.generate(prompt=texto, provider="ollama")
-                texto_limpio_ia = re.sub(r'[*#_]', '', respuesta_ia)
-                self.terminal_signal.emit(f"[KALIX]: {texto_limpio_ia}")
-                threading.Thread(target=self.voice.speak_blocking, args=(texto_limpio_ia,), daemon=True).start()
-            except Exception as e:
-                self.terminal_signal.emit(f">>> [ERROR MEMORIA LOCAL]: {str(e)}")
-            return
-
-        # ============================================================
-        # 8. DEV AGENT Y AUDITORÍA LOCAL
-        # ============================================================
-        elif any(comando in texto_lower for comando in ["programa un", "desarrolla un", "crea un script", "escribe código"]):
-            self.terminal_signal.emit(">>> [DEV_AGENT] 🟢 Activando modo de desarrollo autónomo...")
-            self.widget_signal.emit("DevAgent", "Programando en entorno seguro...", "💻", 0) 
-            threading.Thread(target=self.voice.speak_blocking, args=("Activando agente de desarrollo.",), daemon=True).start()
-            try:
-                prompt_dev = f"Actúa como un desarrollador experto en Python. {texto}. Devuélveme ÚNICAMENTE el código en Python, sin markdown extra, solo el bloque ```python ... ```"
-                respuesta_ia = self.brain.generate(prompt=prompt_dev, provider="gemini")
-                codigo_puro = self.dev_agent.extract_code(respuesta_ia)
-                if codigo_puro:
-                    ruta = self.dev_agent.save_script(codigo_puro, "script_autonomo.py")
-                    exito, resultado = self.dev_agent.execute_script(ruta)
-                    if exito:
-                        self.terminal_signal.emit(">>> [DEV_AGENT] ✅ Ejecución perfecta.\n" + resultado)
-                        self.widget_signal.emit("DevAgent", "Script ejecutado con éxito.", "✅", 5000)
-                        threading.Thread(target=self.voice.speak_blocking, args=("Código ejecutado con éxito.",), daemon=True).start()
-                    else:
-                        self.terminal_signal.emit(">>> [DEV_AGENT] ❌ El script falló al ejecutarse.\n" + resultado)
-                        self.widget_signal.emit("DevAgent", "El script falló al ejecutarse.", "❌", 6000)
-                        threading.Thread(target=self.voice.speak_blocking, args=("El script falló al ejecutarse.",), daemon=True).start()
-                else:
-                    self.terminal_signal.emit(">>> [DEV_AGENT] ⚠️ No pude extraer código válido de la respuesta.")
-                    self.widget_signal.emit("DevAgent", "No pude extraer código válido.", "⚠️", 6000)
-                    threading.Thread(target=self.voice.speak_blocking, args=("No pude generar código válido para eso.",), daemon=True).start()
-            except Exception as e:
-                self.terminal_signal.emit(f">>> [ERROR DEV]: {str(e)}")
-                self.widget_signal.emit("DevAgent", f"Error: {e}", "❌", 6000)
             return
 
         # ============================================================
