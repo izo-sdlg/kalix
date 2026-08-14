@@ -1,8 +1,10 @@
 import os
 import re
 import json
+import queue
 import threading
 import time
+from dataclasses import dataclass, field
 import pyautogui # <--- IMPORTANTE: Para pausar la música
 from PyQt6.QtCore import QThread, pyqtSignal
 
@@ -68,10 +70,40 @@ PREFIJOS_VENTANA = {
     "cierra la ventana de": "cerrar_ventana",
 }
 
+#: Frases que cortan lo que esté sonando o esperando. Se atienden fuera de
+#: la cola: si entraran en ella, esperarían detrás del comando lento que
+#: precisamente se quiere cortar.
+FRASES_CANCELAR = ("cancelar", "cancela", "olvídalo", "olvidalo", "déjalo",
+                   "dejalo", "para", "calla", "cállate", "callate")
+
+
+class Estado:
+    """Ciclo de vida de un comando, para que la GUI pueda mostrarlo."""
+
+    ENCOLADO = "encolado"
+    EJECUTANDO = "ejecutando"
+    TERMINADO = "terminado"
+    CANCELADO = "cancelado"
+    FALLIDO = "fallido"
+
+
+@dataclass
+class Comando:
+    """Una petición del usuario esperando su turno."""
+
+    texto: str
+    origen: str = "voz"
+    identificador: str = field(default="")
+    estado: str = Estado.ENCOLADO
+
+
 class NeuralThread(QThread):
     terminal_signal = pyqtSignal(str)
     widget_signal = pyqtSignal(str, str, str, int)
     progress_signal = pyqtSignal(str, int)  # (título del widget, porcentaje 0-100)
+    #: (identificador, texto, estado) -- FASE 8.3, para que la GUI pueda
+    #: reflejar qué está pasando en vez de adivinarlo por el espectro.
+    comando_signal = pyqtSignal(str, str, str)
 
     def __init__(self):
         super().__init__()
@@ -126,6 +158,12 @@ class NeuralThread(QThread):
         # de condicionales; ver _construir_registro().
         self.ultima_intencion = None
         self.registro = self._construir_registro()
+
+        # FASE 8.3: cola de comandos. Escuchar y ejecutar dejan de ser lo
+        # mismo, así que KALIX sigue oyendo mientras responde.
+        self._cola = queue.Queue()
+        self._comando_en_curso = None
+        self._comandos_creados = 0
 
     # ============================================================
     # 🗂️ REGISTRO DE INTENCIONES (FASE 8.0)
@@ -1034,8 +1072,14 @@ class NeuralThread(QThread):
             self._responder(f"[KALIX]: {self.terminal.cancelar()}")
         elif self.comms.hay_borrador_pendiente():
             self._responder(f"[KALIX]: {self.comms.cancelar_envio()}")
-        else:
+        elif self._confirmacion_pendiente:
             self._cancelar_confirmacion()
+        else:
+            # Nada pendiente de confirmar: entonces "cancela" se refiere a
+            # lo que haya en la cola. Llegar aquí significa que la cola
+            # estaba vacía cuando se dijo, así que se avisa y ya.
+            self.cancelar_en_curso()
+            self._responder("[KALIX]: No había nada pendiente que cancelar.")
 
     # ------------------------------------------------------------
     # Manejadores: energía, sesión y estado del equipo
@@ -2377,20 +2421,115 @@ class NeuralThread(QThread):
 
         self.terminal_signal.emit(">>> [LECTOR CONTINUO] ⏹️ Detenido.")
 
+    # ============================================================
+    # 📥 COLA DE COMANDOS (FASE 8.3)
+    # ============================================================
+    def encolar(self, texto, origen="voz"):
+        """
+        Punto de entrada de todo lo que pide el usuario.
+
+        Antes, escuchar y ejecutar ocurrían en el mismo hilo: mientras
+        Gemini tardaba cuatro segundos en contestar, KALIX no oía nada.
+        Ahora escuchar solo apunta la petición y un trabajador la atiende.
+
+        Devuelve el Comando encolado, o None si se atendió como corte.
+        """
+        if not texto or len(texto.strip()) <= 2:
+            return None
+
+        if self._es_corte(texto):
+            self.cancelar_en_curso()
+            return None
+
+        self._comandos_creados += 1
+        comando = Comando(texto=texto, origen=origen,
+                          identificador=f"cmd{self._comandos_creados}")
+        self._anunciar(comando, Estado.ENCOLADO)
+        self._cola.put(comando)
+        return comando
+
+    def _es_corte(self, texto):
+        """
+        ¿Es un "cállate" y hay algo que callar?
+
+        Solo cuenta como corte si de verdad hay algo en marcha. Si no,
+        "cancela" sigue significando lo de siempre -descartar la acción
+        pendiente de confirmar- y entra en la cola como un comando más.
+        """
+        if texto.lower().strip() not in FRASES_CANCELAR:
+            return False
+        return bool(self._cola.qsize()
+                    or self._comando_en_curso
+                    or getattr(self.voice, "is_speaking", False))
+
+    def cancelar_en_curso(self):
+        """
+        Corta el dictado y vacía la cola.
+
+        No se puede matar el comando que ya se está ejecutando -un hilo de
+        Python no se interrumpe desde fuera-, pero sí callar lo que está
+        diciendo y tirar lo que venía detrás, que es lo que el usuario
+        quiere cuando dice "para".
+        """
+        descartados = 0
+        while True:
+            try:
+                comando = self._cola.get_nowait()
+            except queue.Empty:
+                break
+            if comando is not None:
+                self._anunciar(comando, Estado.CANCELADO)
+                descartados += 1
+            self._cola.task_done()
+
+        try:
+            self.voice.stop_audio()
+        except Exception:
+            pass
+
+        detalle = f" Descarté {descartados} en espera." if descartados else ""
+        self.terminal_signal.emit(f">>> [SISTEMA] 🛑 Cortado.{detalle}")
+        return descartados
+
+    def _anunciar(self, comando, estado):
+        comando.estado = estado
+        self.comando_signal.emit(comando.identificador, comando.texto, estado)
+
+    def _worker_comandos(self):
+        """Atiende la cola de uno en uno, en su propio hilo."""
+        while self.running:
+            comando = self._cola.get()
+            if comando is None:  # centinela de apagado
+                self._cola.task_done()
+                break
+
+            self._comando_en_curso = comando
+            self._anunciar(comando, Estado.EJECUTANDO)
+            try:
+                self.procesar_comando(comando.texto, origen=comando.origen)
+                self._anunciar(comando, Estado.TERMINADO)
+            except Exception as e:
+                self._anunciar(comando, Estado.FALLIDO)
+                self.terminal_signal.emit(f">>> [ERROR KERNEL]: {e}")
+            finally:
+                self._comando_en_curso = None
+                self._cola.task_done()
+
     def run(self):
         self.terminal_signal.emit(">>> [SISTEMA] Calibrando entorno acústico...")
         with self.voice.microphone as source:
             self.voice.recognizer.adjust_for_ambient_noise(source, duration=1)
-            
+
+        threading.Thread(target=self._worker_comandos, daemon=True).start()
+
         self.terminal_signal.emit(">>> [SISTEMA] Escucha Full-Duplex ACTIVADA.")
         self.terminal_signal.emit(">>> [SISTEMA] Arquitectura Híbrida EN LÍNEA.")
         self.terminal_signal.emit("-" * 40)
 
-        
+        # Este bucle ya solo escucha y apunta. Nunca se queda esperando a
+        # que termine un comando, que es lo que antes dejaba a KALIX sordo.
         while self.running:
-            texto = self.voice.listen(continuous=True)
-            if texto and len(texto.strip()) > 2:
-                self.procesar_comando(texto, origen="voz")
+            self.encolar(self.voice.listen(continuous=True), origen="voz")
     def _trabajo_academico(self, etiqueta, funcion):
         """
         Ejecuta una tarea del modo estudiante en segundo plano.
@@ -2515,12 +2654,13 @@ class NeuralThread(QThread):
 
     def procesar_comando_manual(self, texto):
         """
-        Punto de entrada para comandos escritos desde la barra de texto
-        de la GUI (FASE 6.5). Se procesa en un hilo aparte para no bloquear
-        la GUI ni la escucha de voz -- mismo patron que inyectar_pensamiento
-        para comandos disparados por el Scheduler.
+        Punto de entrada para lo escrito en la barra de comandos (FASE 6.5).
+
+        Va por la misma cola que la voz desde la FASE 8.3. Antes lanzaba su
+        propio hilo, así que un comando escrito y otro hablado podían
+        ejecutarse a la vez y pelearse por el micrófono y el dictado.
         """
-        threading.Thread(target=self.procesar_comando, args=(texto, "texto"), daemon=True).start()
+        self.encolar(texto, origen="texto")
 
 
     def inyectar_pensamiento(self, comando, descripcion, tarea_id):
@@ -2562,5 +2702,9 @@ class NeuralThread(QThread):
 
     def stop(self):
         self.running = False
-        self.centinela_activo = False # Para matar el hilo de la cámara
+        self.centinela_activo = False  # Para matar el hilo de la cámara
+        self.lector_continuo_activo = False
+        # El trabajador está bloqueado en cola.get(); sin este centinela se
+        # quedaría ahí para siempre y wait() no volvería nunca.
+        self._cola.put(None)
         self.wait()
