@@ -2,9 +2,9 @@
   {
     "id": "kalix_despierta",
     "funcion": "procesar_comando",
-    "linea_condicion": 1268,
-    "cuerpo_ini": 1269,
-    "cuerpo_fin": 1271,
+    "linea_condicion": 1472,
+    "cuerpo_ini": 1473,
+    "cuerpo_fin": 1475,
     "frases": [
       "kalix despierta",
       "vuelve a escuchar",
@@ -16,9 +16,9 @@
   {
     "id": "deja_de_escuchar",
     "funcion": "procesar_comando",
-    "linea_condicion": 1273,
-    "cuerpo_ini": 1274,
-    "cuerpo_fin": 1277,
+    "linea_condicion": 1477,
+    "cuerpo_ini": 1478,
+    "cuerpo_fin": 1481,
     "frases": [
       "deja de escuchar",
       "modo silencio",
@@ -30,9 +30,9 @@
   {
     "id": "apagate",
     "funcion": "procesar_comando",
-    "linea_condicion": 1287,
-    "cuerpo_ini": 1288,
-    "cuerpo_fin": 1294,
+    "linea_condicion": 1491,
+    "cuerpo_ini": 1492,
+    "cuerpo_fin": 1498,
     "frases": [
       "apágate",
       "apagar sistema",
@@ -42,146 +42,11 @@
     "n_frases": 4
   },
   {
-    "id": "que_hora_es",
-    "funcion": "procesar_comando",
-    "linea_condicion": 1318,
-    "cuerpo_ini": 1319,
-    "cuerpo_fin": 1323,
-    "frases": [
-      "qué hora es",
-      "que hora es",
-      "dime la hora",
-      "sabes la hora",
-      "qué día es hoy",
-      "que dia es hoy",
-      "qué fecha es",
-      "que fecha es"
-    ],
-    "n_frases": 10
-  },
-  {
-    "id": "sube_el_volumen",
-    "funcion": "procesar_comando",
-    "linea_condicion": 1328,
-    "cuerpo_ini": 1329,
-    "cuerpo_fin": 1342,
-    "frases": [
-      "sube el volumen",
-      "baja el volumen",
-      "silencia el audio",
-      "silencia el volumen",
-      "quita el silencio",
-      "activa el audio",
-      "pon el volumen"
-    ],
-    "n_frases": 7
-  },
-  {
-    "id": "sube_el_brillo",
-    "funcion": "procesar_comando",
-    "linea_condicion": 1344,
-    "cuerpo_ini": 1345,
-    "cuerpo_fin": 1354,
-    "frases": [
-      "sube el brillo",
-      "baja el brillo",
-      "pon el brillo"
-    ],
-    "n_frases": 3
-  },
-  {
-    "id": "luces_rgb",
-    "funcion": "procesar_comando",
-    "linea_condicion": 1359,
-    "cuerpo_ini": 1360,
-    "cuerpo_fin": 1374,
-    "frases": [
-      "luces rgb",
-      "luz rgb",
-      "iluminación rgb",
-      "iluminacion rgb",
-      "color rgb"
-    ],
-    "n_frases": 5
-  },
-  {
-    "id": "que_clima_hace",
-    "funcion": "procesar_comando",
-    "linea_condicion": 1379,
-    "cuerpo_ini": 1380,
-    "cuerpo_fin": 1387,
-    "frases": [
-      "qué clima hace",
-      "que clima hace",
-      "cómo está el clima",
-      "como esta el clima",
-      "reporte del clima",
-      "dime el clima",
-      "el clima en"
-    ],
-    "n_frases": 7
-  },
-  {
-    "id": "ejecuta_la_macro",
-    "funcion": "procesar_comando",
-    "linea_condicion": 1392,
-    "cuerpo_ini": 1393,
-    "cuerpo_fin": 1405,
-    "frases": [
-      "ejecuta la macro",
-      "inicia la macro",
-      "inicia la rutina"
-    ],
-    "n_frases": 3
-  },
-  {
-    "id": "activa_el_piloto_automatico",
-    "funcion": "procesar_comando",
-    "linea_condicion": 1410,
-    "cuerpo_ini": 1411,
-    "cuerpo_fin": 1422,
-    "frases": [
-      "activa el piloto automático",
-      "activa el piloto automatico",
-      "inicia el piloto automático",
-      "inicia el piloto automatico",
-      "inicia el piloto con la macro",
-      "activa el piloto con la macro"
-    ],
-    "n_frases": 6
-  },
-  {
-    "id": "deten_el_piloto_automatico",
-    "funcion": "procesar_comando",
-    "linea_condicion": 1424,
-    "cuerpo_ini": 1425,
-    "cuerpo_fin": 1429,
-    "frases": [
-      "detén el piloto automático",
-      "detén el piloto automatico",
-      "detén el piloto",
-      "para el piloto automático",
-      "para el piloto"
-    ],
-    "n_frases": 5
-  },
-  {
-    "id": "retroarch",
-    "funcion": "procesar_comando",
-    "linea_condicion": 1431,
-    "cuerpo_ini": 1432,
-    "cuerpo_fin": 1448,
-    "frases": [
-      "retroarch"
-    ],
-    "n_frases": 1
-  },
-  {
     "id": "agendar_macro",
     "funcion": "procesar_comando",
-    "linea_condicion": 1457,
-    "cuerpo_ini": 1458,
-    "cuerpo_fin": 1488,
+    "linea_condicion": 1524,
+    "cuerpo_ini": 1525,
+    "cuerpo_fin": 1555,
     "frases": [
       "agend",
       "macro",
@@ -195,9 +60,9 @@
   {
     "id": "ver_macros",
     "funcion": "procesar_comando",
-    "linea_condicion": 1491,
-    "cuerpo_ini": 1492,
-    "cuerpo_fin": 1507,
+    "linea_condicion": 1558,
+    "cuerpo_ini": 1559,
+    "cuerpo_fin": 1574,
     "frases": [
       "ver",
       "macro",
@@ -209,9 +74,9 @@
   {
     "id": "eliminar_macro",
     "funcion": "procesar_comando",
-    "linea_condicion": 1510,
-    "cuerpo_ini": 1511,
-    "cuerpo_fin": 1523,
+    "linea_condicion": 1577,
+    "cuerpo_ini": 1578,
+    "cuerpo_fin": 1590,
     "frases": [
       "elimina",
       "macro",
@@ -223,9 +88,9 @@
   {
     "id": "modo_trabajo",
     "funcion": "procesar_comando",
-    "linea_condicion": 1528,
-    "cuerpo_ini": 1529,
-    "cuerpo_fin": 1537,
+    "linea_condicion": 1595,
+    "cuerpo_ini": 1596,
+    "cuerpo_fin": 1604,
     "frases": [
       "modo trabajo",
       "modo concentración",
@@ -236,9 +101,9 @@
   {
     "id": "activa_el_centinela",
     "funcion": "procesar_comando",
-    "linea_condicion": 1542,
-    "cuerpo_ini": 1543,
-    "cuerpo_fin": 1553,
+    "linea_condicion": 1609,
+    "cuerpo_ini": 1610,
+    "cuerpo_fin": 1620,
     "frases": [
       "activa el centinela",
       "modo centinela",
@@ -249,9 +114,9 @@
   {
     "id": "mira_mi_pantalla",
     "funcion": "procesar_comando",
-    "linea_condicion": 1558,
-    "cuerpo_ini": 1559,
-    "cuerpo_fin": 1573,
+    "linea_condicion": 1625,
+    "cuerpo_ini": 1626,
+    "cuerpo_fin": 1640,
     "frases": [
       "mira mi pantalla",
       "qué hay en la pantalla",
@@ -263,9 +128,9 @@
   {
     "id": "lee_mi_pantalla",
     "funcion": "procesar_comando",
-    "linea_condicion": 1578,
-    "cuerpo_ini": 1580,
-    "cuerpo_fin": 1604,
+    "linea_condicion": 1645,
+    "cuerpo_ini": 1647,
+    "cuerpo_fin": 1671,
     "frases": [
       "lee mi pantalla",
       "lee la pantalla",
@@ -277,9 +142,9 @@
   {
     "id": "que_tengo_pendiente",
     "funcion": "procesar_comando",
-    "linea_condicion": 1609,
-    "cuerpo_ini": 1610,
-    "cuerpo_fin": 1615,
+    "linea_condicion": 1676,
+    "cuerpo_ini": 1677,
+    "cuerpo_fin": 1682,
     "frases": [
       "qué tengo pendiente",
       "mis eventos",
@@ -291,9 +156,9 @@
   {
     "id": "busca_en_mi_drive",
     "funcion": "procesar_comando",
-    "linea_condicion": 1617,
-    "cuerpo_ini": 1618,
-    "cuerpo_fin": 1624,
+    "linea_condicion": 1684,
+    "cuerpo_ini": 1685,
+    "cuerpo_fin": 1691,
     "frases": [
       "busca en mi drive",
       "busca en google drive"
@@ -303,9 +168,9 @@
   {
     "id": "busca_en_internet",
     "funcion": "procesar_comando",
-    "linea_condicion": 1629,
-    "cuerpo_ini": 1630,
-    "cuerpo_fin": 1638,
+    "linea_condicion": 1696,
+    "cuerpo_ini": 1697,
+    "cuerpo_fin": 1705,
     "frases": [
       "busca en internet",
       "busca en google",
@@ -316,9 +181,9 @@
   {
     "id": "navega_a",
     "funcion": "procesar_comando",
-    "linea_condicion": 1640,
-    "cuerpo_ini": 1643,
-    "cuerpo_fin": 1654,
+    "linea_condicion": 1707,
+    "cuerpo_ini": 1710,
+    "cuerpo_fin": 1721,
     "frases": [
       "navega a",
       "abre la página",
@@ -329,9 +194,9 @@
   {
     "id": "recuerda_que",
     "funcion": "procesar_comando",
-    "linea_condicion": 1659,
-    "cuerpo_ini": 1660,
-    "cuerpo_fin": 1666,
+    "linea_condicion": 1726,
+    "cuerpo_ini": 1727,
+    "cuerpo_fin": 1733,
     "frases": [
       "recuerda que ",
       "guarda que "
@@ -341,9 +206,9 @@
   {
     "id": "te_acuerdas",
     "funcion": "procesar_comando",
-    "linea_condicion": 1668,
-    "cuerpo_ini": 1669,
-    "cuerpo_fin": 1677,
+    "linea_condicion": 1735,
+    "cuerpo_ini": 1736,
+    "cuerpo_fin": 1744,
     "frases": [
       "te acuerdas",
       "recuerdas",
@@ -355,9 +220,9 @@
   {
     "id": "programa_un",
     "funcion": "procesar_comando",
-    "linea_condicion": 1682,
-    "cuerpo_ini": 1683,
-    "cuerpo_fin": 1708,
+    "linea_condicion": 1749,
+    "cuerpo_ini": 1750,
+    "cuerpo_fin": 1775,
     "frases": [
       "programa un",
       "desarrolla un",
@@ -369,9 +234,9 @@
   {
     "id": "crea_un_archivo",
     "funcion": "procesar_comando",
-    "linea_condicion": 1713,
-    "cuerpo_ini": 1714,
-    "cuerpo_fin": 1727,
+    "linea_condicion": 1780,
+    "cuerpo_ini": 1781,
+    "cuerpo_fin": 1794,
     "frases": [
       "crea un archivo",
       "crea una nota",
@@ -382,9 +247,9 @@
   {
     "id": "elimina_el_archivo",
     "funcion": "procesar_comando",
-    "linea_condicion": 1729,
-    "cuerpo_ini": 1730,
-    "cuerpo_fin": 1736,
+    "linea_condicion": 1796,
+    "cuerpo_ini": 1797,
+    "cuerpo_fin": 1803,
     "frases": [
       "elimina el archivo",
       "borra el archivo"
@@ -394,9 +259,9 @@
   {
     "id": "renombra_el_archivo",
     "funcion": "procesar_comando",
-    "linea_condicion": 1738,
-    "cuerpo_ini": 1739,
-    "cuerpo_fin": 1744,
+    "linea_condicion": 1805,
+    "cuerpo_ini": 1806,
+    "cuerpo_fin": 1811,
     "frases": [
       "renombra el archivo",
       " a "
@@ -406,9 +271,9 @@
   {
     "id": "mueve_el_archivo",
     "funcion": "procesar_comando",
-    "linea_condicion": 1746,
-    "cuerpo_ini": 1747,
-    "cuerpo_fin": 1752,
+    "linea_condicion": 1813,
+    "cuerpo_ini": 1814,
+    "cuerpo_fin": 1819,
     "frases": [
       "mueve el archivo",
       " a "
@@ -418,9 +283,9 @@
   {
     "id": "agrega_al_inventario",
     "funcion": "procesar_comando",
-    "linea_condicion": 1757,
-    "cuerpo_ini": 1758,
-    "cuerpo_fin": 1766,
+    "linea_condicion": 1824,
+    "cuerpo_ini": 1825,
+    "cuerpo_fin": 1833,
     "frases": [
       "agrega al inventario",
       "añade al inventario"
@@ -430,9 +295,9 @@
   {
     "id": "quita_del_inventario",
     "funcion": "procesar_comando",
-    "linea_condicion": 1768,
-    "cuerpo_ini": 1769,
-    "cuerpo_fin": 1782,
+    "linea_condicion": 1835,
+    "cuerpo_ini": 1836,
+    "cuerpo_fin": 1849,
     "frases": [
       "quita del inventario",
       "elimina del inventario"
@@ -442,9 +307,9 @@
   {
     "id": "cuanto_tengo_de",
     "funcion": "procesar_comando",
-    "linea_condicion": 1784,
-    "cuerpo_ini": 1785,
-    "cuerpo_fin": 1797,
+    "linea_condicion": 1851,
+    "cuerpo_ini": 1852,
+    "cuerpo_fin": 1864,
     "frases": [
       "cuánto tengo de",
       "cuanto tengo de",
@@ -456,9 +321,9 @@
   {
     "id": "muestrame_el_inventario",
     "funcion": "procesar_comando",
-    "linea_condicion": 1799,
-    "cuerpo_ini": 1800,
-    "cuerpo_fin": 1810,
+    "linea_condicion": 1866,
+    "cuerpo_ini": 1867,
+    "cuerpo_fin": 1877,
     "frases": [
       "muéstrame el inventario",
       "muestrame el inventario",
@@ -471,18 +336,18 @@
   {
     "id": "leer_o_abrir_archivo",
     "funcion": "procesar_comando",
-    "linea_condicion": 1813,
-    "cuerpo_ini": 1814,
-    "cuerpo_fin": 1829,
+    "linea_condicion": 1880,
+    "cuerpo_ini": 1881,
+    "cuerpo_fin": 1896,
     "frases": [],
     "n_frases": 0
   },
   {
     "id": "escribe",
     "funcion": "procesar_comando",
-    "linea_condicion": 1834,
-    "cuerpo_ini": 1835,
-    "cuerpo_fin": 1843,
+    "linea_condicion": 1901,
+    "cuerpo_ini": 1902,
+    "cuerpo_fin": 1910,
     "frases": [
       "escribe ",
       "redacta "
@@ -492,9 +357,9 @@
   {
     "id": "presiona",
     "funcion": "procesar_comando",
-    "linea_condicion": 1848,
-    "cuerpo_ini": 1849,
-    "cuerpo_fin": 1856,
+    "linea_condicion": 1915,
+    "cuerpo_ini": 1916,
+    "cuerpo_fin": 1923,
     "frases": [
       "presiona ",
       "pulsa "
@@ -504,9 +369,9 @@
   {
     "id": "iot_dispositivo",
     "funcion": "procesar_comando",
-    "linea_condicion": 1861,
-    "cuerpo_ini": 1862,
-    "cuerpo_fin": 1877,
+    "linea_condicion": 1928,
+    "cuerpo_ini": 1929,
+    "cuerpo_fin": 1944,
     "frases": [
       "enciende",
       "prende",
@@ -517,9 +382,9 @@
   {
     "id": "modo_cine",
     "funcion": "procesar_comando",
-    "linea_condicion": 1879,
-    "cuerpo_ini": 1880,
-    "cuerpo_fin": 1887,
+    "linea_condicion": 1946,
+    "cuerpo_ini": 1947,
+    "cuerpo_fin": 1954,
     "frases": [
       "modo cine",
       "modo película",
@@ -530,9 +395,9 @@
   {
     "id": "nueva_pestana",
     "funcion": "procesar_comando",
-    "linea_condicion": 1896,
-    "cuerpo_ini": 1897,
-    "cuerpo_fin": 1899,
+    "linea_condicion": 1963,
+    "cuerpo_ini": 1964,
+    "cuerpo_fin": 1966,
     "frases": [
       "nueva pestaña",
       "cerrar ventana",
@@ -545,9 +410,9 @@
   {
     "id": "cerrar_programa",
     "funcion": "procesar_comando",
-    "linea_condicion": 1901,
-    "cuerpo_ini": 1902,
-    "cuerpo_fin": 1904,
+    "linea_condicion": 1968,
+    "cuerpo_ini": 1969,
+    "cuerpo_fin": 1971,
     "frases": [
       "cerrar",
       "cierra",
@@ -558,9 +423,9 @@
   {
     "id": "abrir_programa",
     "funcion": "procesar_comando",
-    "linea_condicion": 1906,
-    "cuerpo_ini": 1907,
-    "cuerpo_fin": 1914,
+    "linea_condicion": 1973,
+    "cuerpo_ini": 1974,
+    "cuerpo_fin": 1981,
     "frases": [
       "abre",
       "abrir",
@@ -571,9 +436,9 @@
   {
     "id": "cambia_la_carpeta_de_descargas_a",
     "funcion": "procesar_comando",
-    "linea_condicion": 1919,
-    "cuerpo_ini": 1920,
-    "cuerpo_fin": 1935,
+    "linea_condicion": 1986,
+    "cuerpo_ini": 1987,
+    "cuerpo_fin": 2002,
     "frases": [
       "cambia la carpeta de descargas a",
       "guarda las descargas en",
@@ -584,9 +449,9 @@
   {
     "id": "abre_la_carpeta_de_descargas",
     "funcion": "procesar_comando",
-    "linea_condicion": 1937,
-    "cuerpo_ini": 1938,
-    "cuerpo_fin": 1945,
+    "linea_condicion": 2004,
+    "cuerpo_ini": 2005,
+    "cuerpo_fin": 2012,
     "frases": [
       "abre la carpeta de descargas",
       "muéstrame la carpeta de descargas",
@@ -598,9 +463,9 @@
   {
     "id": "descarga_el_video",
     "funcion": "procesar_comando",
-    "linea_condicion": 1953,
-    "cuerpo_ini": 1954,
-    "cuerpo_fin": 1975,
+    "linea_condicion": 2020,
+    "cuerpo_ini": 2021,
+    "cuerpo_fin": 2042,
     "frases": [
       "descarga el video",
       "descarga un video",
@@ -611,9 +476,9 @@
   {
     "id": "descarga_el_audio",
     "funcion": "procesar_comando",
-    "linea_condicion": 1977,
-    "cuerpo_ini": 1978,
-    "cuerpo_fin": 1997,
+    "linea_condicion": 2044,
+    "cuerpo_ini": 2045,
+    "cuerpo_fin": 2064,
     "frases": [
       "descarga el audio",
       "descarga la música",
@@ -627,9 +492,9 @@
   {
     "id": "convierte_el_archivo",
     "funcion": "procesar_comando",
-    "linea_condicion": 1999,
-    "cuerpo_ini": 2000,
-    "cuerpo_fin": 2009,
+    "linea_condicion": 2066,
+    "cuerpo_ini": 2067,
+    "cuerpo_fin": 2076,
     "frases": [
       "convierte el archivo",
       " a "
@@ -639,9 +504,9 @@
   {
     "id": "spotify",
     "funcion": "procesar_comando",
-    "linea_condicion": 2014,
-    "cuerpo_ini": 2015,
-    "cuerpo_fin": 2020,
+    "linea_condicion": 2081,
+    "cuerpo_ini": 2082,
+    "cuerpo_fin": 2087,
     "frases": [
       "spotify"
     ],
@@ -650,9 +515,9 @@
   {
     "id": "youtube",
     "funcion": "procesar_comando",
-    "linea_condicion": 2022,
-    "cuerpo_ini": 2023,
-    "cuerpo_fin": 2028,
+    "linea_condicion": 2089,
+    "cuerpo_ini": 2090,
+    "cuerpo_fin": 2095,
     "frases": [
       "youtube",
       "reproduce"

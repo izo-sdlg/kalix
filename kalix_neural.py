@@ -589,6 +589,89 @@ class NeuralThread(QThread):
                         "olvida nuestras conversaciones", "limpia el historial"],
                 descripcion="Borra el historial de charla. Pide confirmación.",
             ),
+
+            # --- Reloj y clima ---
+            # Frases completas y no "hora" suelta: "ahora" la contiene dentro.
+            Intencion(
+                id="que_hora_es",
+                prioridad=3010,
+                handler=self._h_que_hora_es,
+                frases=["qué hora es", "que hora es", "dime la hora",
+                        "sabes la hora", "qué día es hoy", "que dia es hoy",
+                        "qué fecha es", "que fecha es", "en qué fecha estamos",
+                        "en que fecha estamos"],
+                descripcion="Dice la hora o la fecha del sistema.",
+            ),
+            Intencion(
+                id="que_clima_hace",
+                prioridad=3050,
+                handler=self._h_que_clima_hace,
+                frases=["qué clima hace", "que clima hace", "cómo está el clima",
+                        "como esta el clima", "reporte del clima", "dime el clima",
+                        "el clima en"],
+                descripcion="Consulta el tiempo, opcionalmente de una ciudad.",
+            ),
+
+            # --- Volumen, brillo e iluminación ---
+            Intencion(
+                id="sube_el_volumen",
+                prioridad=3020,
+                handler=self._h_sube_el_volumen,
+                frases=["sube el volumen", "baja el volumen", "silencia el audio",
+                        "silencia el volumen", "quita el silencio",
+                        "activa el audio", "pon el volumen"],
+                descripcion="Sube, baja, silencia o fija el volumen.",
+            ),
+            Intencion(
+                id="sube_el_brillo",
+                prioridad=3030,
+                handler=self._h_sube_el_brillo,
+                frases=["sube el brillo", "baja el brillo", "pon el brillo"],
+                descripcion="Sube, baja o fija el brillo de la pantalla.",
+            ),
+            Intencion(
+                id="luces_rgb",
+                prioridad=3040,
+                handler=self._h_luces_rgb,
+                frases=["luces rgb", "luz rgb", "iluminación rgb",
+                        "iluminacion rgb", "color rgb"],
+                descripcion="Enciende, apaga o cambia el color de las luces RGB.",
+            ),
+
+            # --- Macros, piloto automático y emulación ---
+            Intencion(
+                id="ejecuta_la_macro",
+                prioridad=3060,
+                handler=self._h_ejecuta_la_macro,
+                frases=["ejecuta la macro", "inicia la macro", "inicia la rutina"],
+                descripcion="Ejecuta una macro guardada.",
+            ),
+            Intencion(
+                id="activa_el_piloto_automatico",
+                prioridad=3070,
+                handler=self._h_activa_el_piloto_automatico,
+                frases=["activa el piloto automático", "activa el piloto automatico",
+                        "inicia el piloto automático", "inicia el piloto automatico",
+                        "inicia el piloto con la macro",
+                        "activa el piloto con la macro"],
+                descripcion="Repite una macro en bucle, con tope de seguridad.",
+            ),
+            Intencion(
+                id="deten_el_piloto_automatico",
+                prioridad=3080,
+                handler=self._h_deten_el_piloto_automatico,
+                frases=["detén el piloto automático", "detén el piloto automatico",
+                        "detén el piloto", "para el piloto automático",
+                        "para el piloto"],
+                descripcion="Detiene el piloto automático.",
+            ),
+            Intencion(
+                id="retroarch",
+                prioridad=3090,
+                handler=self._h_retroarch,
+                frases=["retroarch"],
+                descripcion="Controla RetroArch: pausa, reinicio, estados.",
+            ),
         ])
 
     # ------------------------------------------------------------
@@ -1061,6 +1144,127 @@ class NeuralThread(QThread):
             lambda: self.brain.memory.limpiar_conversaciones()[1]
         )
 
+    # ------------------------------------------------------------
+    # Manejadores: reloj y clima
+    # ------------------------------------------------------------
+    def _h_que_hora_es(self, texto, texto_lower):
+        self.terminal_signal.emit(">>> [SISTEMA] 🕐 Consultando reloj del sistema...")
+        self._responder(f"[KALIX]: {self.manos.obtener_hora_fecha()}")
+
+    def _h_que_clima_hace(self, texto, texto_lower):
+        self.terminal_signal.emit(
+            ">>> [SISTEMA] 🌦️ Consultando servicio meteorológico...")
+        ciudad = None
+        if " en " in texto_lower:
+            ciudad = texto_lower.split(" en ", 1)[1].strip()
+        self._responder(f"[KALIX]: {self.manos.obtener_clima(ciudad)}")
+
+    # ------------------------------------------------------------
+    # Manejadores: volumen, brillo e iluminación
+    # ------------------------------------------------------------
+    def _h_sube_el_volumen(self, texto, texto_lower):
+        numeros = re.findall(r'\d+', texto_lower)
+        if "pon el volumen" in texto_lower and numeros:
+            respuesta = self.manos.controlar_volumen("nivel", int(numeros[0]))
+        elif "sube" in texto_lower:
+            respuesta = self.manos.controlar_volumen("subir")
+        elif "baja" in texto_lower:
+            respuesta = self.manos.controlar_volumen("bajar")
+        elif "silencia" in texto_lower:
+            respuesta = self.manos.controlar_volumen("silenciar")
+        else:
+            respuesta = self.manos.controlar_volumen("activar")
+        self._responder(f"[KALIX]: {respuesta}")
+
+    def _h_sube_el_brillo(self, texto, texto_lower):
+        numeros = re.findall(r'\d+', texto_lower)
+        if "pon el brillo" in texto_lower and numeros:
+            respuesta = self.manos.controlar_brillo("nivel", int(numeros[0]))
+        elif "sube" in texto_lower:
+            respuesta = self.manos.controlar_brillo("subir")
+        else:
+            respuesta = self.manos.controlar_brillo("bajar")
+        self._responder(f"[KALIX]: {respuesta}")
+
+    def _h_luces_rgb(self, texto, texto_lower):
+        self.widget_signal.emit("RGB", "Ajustando iluminación...", "🎨", 4000)
+        if "apaga" in texto_lower:
+            respuesta = self.rgb.apagar()
+        elif "enciende" in texto_lower:
+            respuesta = self.rgb.encender()
+        else:
+            color_pedido = next(
+                (color for color in self.rgb.COLORES.keys() if color in texto_lower),
+                None)
+            respuesta = (self.rgb.set_color(color_pedido) if color_pedido
+                         else "No entendí a qué color quieres cambiar las luces.")
+        self._responder(f"[KALIX]: {respuesta}")
+
+    # ------------------------------------------------------------
+    # Manejadores: macros, piloto automático y emulación
+    # ------------------------------------------------------------
+    def _h_ejecuta_la_macro(self, texto, texto_lower):
+        nombre_macro = texto_lower
+        for basura in ["ejecuta la macro", "inicia la macro", "inicia la rutina"]:
+            nombre_macro = nombre_macro.replace(basura, "")
+        nombre_macro = nombre_macro.strip()
+
+        self.terminal_signal.emit(
+            f">>> [SISTEMA] Buscando habilidad: '{nombre_macro}'...")
+        exito, _ = self.motor_macros.ejecutar_macro(nombre_macro)
+
+        if exito:
+            respuesta = f"Ejecutando protocolo {nombre_macro}, Arquitecto."
+        else:
+            respuesta = (f"Lo siento, no tengo ninguna macro llamada "
+                         f"{nombre_macro} en mi memoria.")
+        self._responder(f"[KALIX]: {respuesta}")
+
+    def _h_activa_el_piloto_automatico(self, texto, texto_lower):
+        resto = texto_lower
+        for basura in ["activa el piloto automático con la macro",
+                       "activa el piloto automatico con la macro",
+                       "inicia el piloto automático con la macro",
+                       "inicia el piloto automatico con la macro",
+                       "inicia el piloto con la macro",
+                       "activa el piloto con la macro"]:
+            resto = resto.replace(basura, "")
+
+        numeros = re.findall(r'\d+', resto)
+        repeticiones = int(numeros[0]) if numeros else None
+        nombre_macro = re.sub(r'\d+', '', resto).replace("veces", "").strip()
+
+        self.widget_signal.emit(
+            "Piloto Automático", f"Iniciando bucle: {nombre_macro}", "🎮", 5000)
+        _, respuesta = self.autopilot.iniciar(nombre_macro, repeticiones=repeticiones)
+        self._responder(f"[KALIX]: {respuesta}")
+
+    def _h_deten_el_piloto_automatico(self, texto, texto_lower):
+        respuesta = self.autopilot.detener()
+        self.widget_signal.emit("Piloto Automático", "Detenido.", "🛑", 4000)
+        self._responder(f"[KALIX]: {respuesta}")
+
+    def _h_retroarch(self, texto, texto_lower):
+        t = texto_lower
+        if "pausa" in t or "reanuda" in t:
+            respuesta = self.retroarch.pausar()
+        elif "reinicia" in t or "resetea" in t:
+            respuesta = self.retroarch.reiniciar()
+        elif "guarda el estado" in t:
+            respuesta = self.retroarch.guardar_estado()
+        elif "carga el estado" in t:
+            respuesta = self.retroarch.cargar_estado()
+        elif "avance rápido" in t or "avance rapido" in t:
+            respuesta = self.retroarch.avance_rapido()
+        elif ("estado de retroarch" in t or "cómo está retroarch" in t
+                or "como esta retroarch" in t):
+            respuesta = self.retroarch.obtener_estado()
+        else:
+            respuesta = ("No entendí qué acción de RetroArch quieres. Puedo "
+                         "pausar, reiniciar, guardar/cargar estado o consultar "
+                         "el estado.")
+        self._responder(f"[KALIX]: {respuesta}")
+
     def _coincide_intencion(self, texto, palabras_clave):
         for raiz in palabras_clave:
             if not re.search(r'\b' + re.escape(raiz) + r'\w*\b', texto):
@@ -1308,143 +1512,6 @@ class NeuralThread(QThread):
         if intencion:
             self.ultima_intencion = intencion.id
             intencion.handler(texto, texto_lower)
-            return
-
-        # ============================================================
-        # 0.5. 🕐 HORA Y FECHA
-        # (Frases exactas, no "hora" suelta, para no chocar con
-        # palabras como "ahora" que la contienen como substring)
-        # ============================================================
-        elif any(frase in texto_lower for frase in ["qué hora es", "que hora es", "dime la hora", "sabes la hora", "qué día es hoy", "que dia es hoy", "qué fecha es", "que fecha es", "en qué fecha estamos", "en que fecha estamos"]):
-            self.terminal_signal.emit(">>> [SISTEMA] 🕐 Consultando reloj del sistema...")
-            respuesta_sistema = self.manos.obtener_hora_fecha()
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        # ============================================================
-        # 0.6. 🔊🔆 VOLUMEN Y BRILLO (FASE 2)
-        # ============================================================
-        elif any(frase in texto_lower for frase in ["sube el volumen", "baja el volumen", "silencia el audio", "silencia el volumen", "quita el silencio", "activa el audio", "pon el volumen"]):
-            numeros = re.findall(r'\d+', texto_lower)
-            if "pon el volumen" in texto_lower and numeros:
-                respuesta_sistema = self.manos.controlar_volumen("nivel", int(numeros[0]))
-            elif "sube" in texto_lower:
-                respuesta_sistema = self.manos.controlar_volumen("subir")
-            elif "baja" in texto_lower:
-                respuesta_sistema = self.manos.controlar_volumen("bajar")
-            elif "silencia" in texto_lower:
-                respuesta_sistema = self.manos.controlar_volumen("silenciar")
-            else:
-                respuesta_sistema = self.manos.controlar_volumen("activar")
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        elif any(frase in texto_lower for frase in ["sube el brillo", "baja el brillo", "pon el brillo"]):
-            numeros = re.findall(r'\d+', texto_lower)
-            if "pon el brillo" in texto_lower and numeros:
-                respuesta_sistema = self.manos.controlar_brillo("nivel", int(numeros[0]))
-            elif "sube" in texto_lower:
-                respuesta_sistema = self.manos.controlar_brillo("subir")
-            else:
-                respuesta_sistema = self.manos.controlar_brillo("bajar")
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        # ============================================================
-        # 0.7. 🎨 CONTROL RGB (OpenRGB) (FASE 2)
-        # ============================================================
-        elif any(frase in texto_lower for frase in ["luces rgb", "luz rgb", "iluminación rgb", "iluminacion rgb", "color rgb"]):
-            self.widget_signal.emit("RGB", "Ajustando iluminación...", "🎨", 4000)
-            if "apaga" in texto_lower:
-                respuesta_sistema = self.rgb.apagar()
-            elif "enciende" in texto_lower:
-                respuesta_sistema = self.rgb.encender()
-            else:
-                color_pedido = None
-                for color in self.rgb.COLORES.keys():
-                    if color in texto_lower:
-                        color_pedido = color
-                        break
-                respuesta_sistema = self.rgb.set_color(color_pedido) if color_pedido else "No entendí a qué color quieres cambiar las luces."
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        # ============================================================
-        # 0.8. 🌦️ CLIMA (FASE 2)
-        # ============================================================
-        elif any(frase in texto_lower for frase in ["qué clima hace", "que clima hace", "cómo está el clima", "como esta el clima", "reporte del clima", "dime el clima", "el clima en"]):
-            self.terminal_signal.emit(">>> [SISTEMA] 🌦️ Consultando servicio meteorológico...")
-            ciudad = None
-            if " en " in texto_lower:
-                ciudad = texto_lower.split(" en ", 1)[1].strip()
-            respuesta_sistema = self.manos.obtener_clima(ciudad)
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        # ==========================================\
-        # COMANDO PARA EJECUTAR MACROS GUARDADAS
-        # ==========================================\
-        elif "ejecuta la macro" in texto_limpio or "inicia la macro" in texto_limpio or "inicia la rutina" in texto_limpio:
-            nombre_macro = texto_limpio.replace("ejecuta la macro", "").replace("inicia la macro", "").replace("inicia la rutina", "").strip()
-            self.terminal_signal.emit(f">>> [SISTEMA] Buscando habilidad: '{nombre_macro}'...")
-                    
-            exito, msj = self.motor_macros.ejecutar_macro(nombre_macro)
-                    
-            if exito:
-                resp = f"Ejecutando protocolo {nombre_macro}, Arquitecto."
-            else:
-                resp = f"Lo siento, no tengo ninguna macro llamada {nombre_macro} en mi memoria."
-                        
-            self.terminal_signal.emit(f"[KALIX]: {resp}")
-            threading.Thread(target=self.voice.speak_blocking, args=(resp,), daemon=True).start()
-            return
-
-        # ============================================================
-        # 0.9. 🎮 PILOTO AUTOMÁTICO Y RETROARCH (FASE 6)
-        # ============================================================
-        elif any(frase in texto_lower for frase in ["activa el piloto automático", "activa el piloto automatico", "inicia el piloto automático", "inicia el piloto automatico", "inicia el piloto con la macro", "activa el piloto con la macro"]):
-            resto = texto_lower
-            for basura in ["activa el piloto automático con la macro", "activa el piloto automatico con la macro", "inicia el piloto automático con la macro", "inicia el piloto automatico con la macro", "inicia el piloto con la macro", "activa el piloto con la macro"]:
-                resto = resto.replace(basura, "")
-            numeros = re.findall(r'\d+', resto)
-            repeticiones = int(numeros[0]) if numeros else None
-            nombre_macro = re.sub(r'\d+', '', resto).replace("veces", "").strip()
-
-            self.widget_signal.emit("Piloto Automático", f"Iniciando bucle: {nombre_macro}", "🎮", 5000)
-            exito, resp = self.autopilot.iniciar(nombre_macro, repeticiones=repeticiones)
-            self.terminal_signal.emit(f"[KALIX]: {resp}")
-            threading.Thread(target=self.voice.speak_blocking, args=(resp,), daemon=True).start()
-            return
-
-        elif any(frase in texto_lower for frase in ["detén el piloto automático", "detén el piloto automatico", "detén el piloto", "para el piloto automático", "para el piloto"]):
-            resp = self.autopilot.detener()
-            self.widget_signal.emit("Piloto Automático", "Detenido.", "🛑", 4000)
-            self.terminal_signal.emit(f"[KALIX]: {resp}")
-            threading.Thread(target=self.voice.speak_blocking, args=(resp,), daemon=True).start()
-            return
-
-        elif "retroarch" in texto_lower:
-            if "pausa" in texto_lower or "reanuda" in texto_lower:
-                resp = self.retroarch.pausar()
-            elif "reinicia" in texto_lower or "resetea" in texto_lower:
-                resp = self.retroarch.reiniciar()
-            elif "guarda el estado" in texto_lower:
-                resp = self.retroarch.guardar_estado()
-            elif "carga el estado" in texto_lower:
-                resp = self.retroarch.cargar_estado()
-            elif "avance rápido" in texto_lower or "avance rapido" in texto_lower:
-                resp = self.retroarch.avance_rapido()
-            elif "estado de retroarch" in texto_lower or "cómo está retroarch" in texto_lower or "como esta retroarch" in texto_lower:
-                resp = self.retroarch.obtener_estado()
-            else:
-                resp = "No entendí qué acción de RetroArch quieres. Puedo pausar, reiniciar, guardar/cargar estado o consultar el estado."
-            self.terminal_signal.emit(f"[KALIX]: {resp}")
-            threading.Thread(target=self.voice.speak_blocking, args=(resp,), daemon=True).start()
             return
 
         # ==========================================
