@@ -100,9 +100,31 @@ class DobleModulo(types.ModuleType):
         return type(nombre, (DobleClase,), {})
 
 
+_MODULOS_PREVIOS = {}
+
+
 def _sembrar_dobles():
     for nombre in MODULOS_DOBLES:
+        _MODULOS_PREVIOS[nombre] = sys.modules.get(nombre)
         sys.modules[nombre] = DobleModulo(nombre)
+
+
+def _restaurar_modulos():
+    """
+    Devuelve sys.modules a como estaba.
+
+    Importante para no contaminar al resto de la suite: sin esto, un test
+    que importe system_controller recibe el doble en vez del módulo de
+    verdad, y falla por razones que no tienen nada que ver con lo que
+    estaba probando. kalix_neural no se entera: ya guardó las referencias
+    a los dobles en sus propias variables al importarse.
+    """
+    for nombre in MODULOS_DOBLES:
+        anterior = _MODULOS_PREVIOS.get(nombre)
+        if anterior is None:
+            sys.modules.pop(nombre, None)
+        else:
+            sys.modules[nombre] = anterior
 
 
 _sembrar_dobles()
@@ -112,6 +134,8 @@ if str(RAIZ) not in sys.path:
     sys.path.insert(0, str(RAIZ))
 
 import kalix_neural  # noqa: E402
+
+_restaurar_modulos()
 
 # El kill switch llama a os._exit(0), que mataría el proceso de pruebas
 # sin que pytest pudiera siquiera informar. Se neutraliza aquí.

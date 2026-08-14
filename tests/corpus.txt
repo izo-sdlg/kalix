@@ -79,12 +79,16 @@ qué ventanas tengo abiertas
 minimiza todo
 muestra el escritorio
 divide la pantalla con chrome y spotify
+divide la pantalla con el navegador y spotify
 qué hay en el portapapeles
 copia al portapapeles esto es una prueba
 nueva pestaña
 cierra spotify
 abre el bloc de notas
 abre chrome
+abre el navegador
+cierra el navegador
+cierra la ventana del navegador
 
 # ---------------------------------------------------------------------
 # Correo y Google

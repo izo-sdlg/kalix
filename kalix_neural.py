@@ -1167,6 +1167,8 @@ class NeuralThread(QThread):
         for prefijo, nombre_metodo in PREFIJOS_VENTANA.items():
             if texto_lower.startswith(prefijo):
                 objetivo = texto_lower[len(prefijo):].strip()
+                # "la ventana del navegador" -> el que tenga por defecto
+                objetivo = self.manos.resolver_alias_navegador(objetivo)
                 metodo = getattr(self.ui_nativa, nombre_metodo)
                 self._responder(f"[KALIX]: {metodo(objetivo)}")
                 return
@@ -1177,8 +1179,11 @@ class NeuralThread(QThread):
     def _h_divide_la_pantalla_con(self, texto, texto_lower):
         resto = texto_lower.split("divide la pantalla con", 1)[1]
         izquierda, derecha = resto.split(" y ", 1)
+        # "divide la pantalla con el navegador y spotify"
+        izquierda = self.manos.resolver_alias_navegador(izquierda.strip())
+        derecha = self.manos.resolver_alias_navegador(derecha.strip())
         self._responder(
-            f"[KALIX]: {self.ui_nativa.dividir_pantalla(izquierda.strip(), derecha.strip())}")
+            f"[KALIX]: {self.ui_nativa.dividir_pantalla(izquierda, derecha)}")
 
     def _h_que_hay_en_el_portapapeles(self, texto, texto_lower):
         contenido = self.ui_nativa.leer_portapapeles()
