@@ -23,6 +23,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import speech_recognition as sr  # noqa: E402
 
+# Se importa aquí y no dentro de la función para que el saludo de pygame
+# -que voice_engine arrastra- salga antes de la tabla y no en mitad de ella.
+from voice_engine import VoiceEngine  # noqa: E402
+
 
 def transcribir_google(reconocedor, audio):
     inicio = time.perf_counter()
@@ -37,7 +41,6 @@ def transcribir_google(reconocedor, audio):
 
 def transcribir_whisper(modelo, audio):
     import numpy as np
-    from voice_engine import VoiceEngine
 
     crudo = audio.get_raw_data(convert_rate=16000, convert_width=2)
     muestras = np.frombuffer(crudo, dtype=np.int16).astype(np.float32) / 32768.0
@@ -104,15 +107,40 @@ def main():
         print("No se grabó nada.")
         return
 
-    media_w = sum(r[1] for r in resultados) / len(resultados)
-    media_g = sum(r[3] for r in resultados) / len(resultados)
-    iguales = sum(1 for r in resultados if r[0].lower() == r[2].lower())
+    # Los turnos que no capturaron voz se cuentan aparte. Promediar su
+    # latencia con la del resto engaña: Whisper tarda 3 ms en no
+    # transcribir silencio, y eso hundía la media hasta parecer que iba
+    # tan rápido como Google cuando en realidad tarda el doble.
+    con_voz = [r for r in resultados if not r[0].startswith("(")]
+    vacios = len(resultados) - len(con_voz)
 
     print("=" * 60)
-    print(f"Frases:            {len(resultados)}")
+    print(f"Turnos grabados:   {len(resultados)}")
+    if vacios:
+        print(f"  sin voz:         {vacios}  (se ignoran en las medias)")
+    print(f"  con voz:         {len(con_voz)}")
+
+    if not con_voz:
+        print("\nNinguno capturó voz. El umbral de ruido está bajo y la")
+        print("grabación se dispara sola. Sube Voice.energy_threshold en")
+        print("kalix_config.json (prueba 400-800) y repite.")
+        print("=" * 60)
+        return
+
+    media_w = sum(r[1] for r in con_voz) / len(con_voz)
+    media_g = sum(r[3] for r in con_voz) / len(con_voz)
+    iguales = sum(1 for r in con_voz if r[0].lower() == r[2].lower())
+
+    print()
     print(f"Latencia whisper:  {media_w:>7.0f} ms")
     print(f"Latencia google:   {media_g:>7.0f} ms")
-    print(f"Coinciden:         {iguales}/{len(resultados)}")
+    print(f"Coinciden:         {iguales}/{len(con_voz)}")
+
+    if vacios >= len(resultados) / 2:
+        print()
+        print(f"AVISO: {vacios} de {len(resultados)} turnos se dispararon sin")
+        print("voz. El umbral de ruido está bajo y estás midiendo con la")
+        print("mitad de la muestra. Sube Voice.energy_threshold y repite.")
     print("=" * 60)
     print("\nEn las que difieren, mira cuál acertó: esa es la comparación")
     print("que decide, no la latencia. Whisper además funciona sin internet")
