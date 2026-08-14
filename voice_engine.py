@@ -1,0 +1,398 @@
+import os
+import asyncio
+import edge_tts
+import pygame
+import speech_recognition as sr
+import time
+import re
+import uuid  # <--- NUEVO: Para generar nombres de archivo únicos
+import threading # NUEVO: Para evitar colisiones de voz
+import glob      # NUEVO: Para encontrar archivos basura
+
+import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
+
+class VoiceEngine:
+    # Filtro anti-eco: mientras KALIX habla, el micrófono capta el audio de
+    # sus propios parlantes. Estas constantes controlan qué tan agresivo es
+    # el filtro para no confundir ese eco con un comando nuevo, sin dejar de
+    # poder interrumpirlo hablando de verdad (más cerca/fuerte que el eco).
+    UMBRAL_MULTIPLICADOR_HABLANDO = 3.5  # antes 1.5: el eco de los parlantes rara vez cruza este umbral
+    SIMILITUD_ECO_HABLANDO = 0.2         # mientras habla activamente, cualquier solapamiento moderado se descarta
+    SIMILITUD_ECO_GRACIA = 0.3           # ventana de gracia posterior: un poco más permisivo
+
+    # Catálogo de voces neuronales en español (Microsoft Edge TTS).
+    # Se usa como respaldo offline del listado en vivo de listar_voces().
+    VOCES_ES = [
+        "es-MX-DaliaNeural",     # México, femenina (por defecto)
+        "es-MX-JorgeNeural",     # México, masculina
+        "es-ES-ElviraNeural",    # España, femenina
+        "es-ES-AlvaroNeural",    # España, masculina
+        "es-AR-ElenaNeural",     # Argentina, femenina
+        "es-AR-TomasNeural",     # Argentina, masculina
+        "es-CO-SalomeNeural",    # Colombia, femenina
+        "es-CO-GonzaloNeural",   # Colombia, masculina
+        "es-CL-CatalinaNeural",  # Chile, femenina
+        "es-CL-LorenzoNeural",   # Chile, masculina
+        "es-PE-CamilaNeural",    # Perú, femenina
+        "es-PE-AlexNeural",      # Perú, masculina
+        "es-VE-PaolaNeural",     # Venezuela, femenina
+        "es-US-PalomaNeural",    # EE.UU., femenina
+        "es-US-AlonsoNeural",    # EE.UU., masculina
+    ]
+
+    def __init__(self, config=None):
+        """
+        Inicializa el motor de audio neuronal y limpia archivos basura previos.
+
+        config: ConfigManager opcional. Si se pasa, la voz, la velocidad, el
+        micrófono y el umbral de escucha salen del Panel de Control en vez de
+        estar quemados en el código.
+        """
+        # 🧹 BARRIDO DE INICIO: Borra cualquier archivo MP3 huérfano de sesiones anteriores
+        for archivo in glob.glob("kalix_temp_*.mp3"):
+            try: os.remove(archivo)
+            except: pass
+
+        pygame.mixer.init()
+
+        self.config = config
+        self.voz_neuronal = "es-MX-DaliaNeural"
+        self.tts_rate = 0     # -50..+50 (% sobre la velocidad natural)
+        self.tts_volume = 0   # -50..+50
+        self.habilitada = True  # respeta System.voice_enabled del Panel de Control
+        self.mic_index = None
+        self.current_audio_file = ""
+
+        self.recognizer = sr.Recognizer()
+        self.microphone = sr.Microphone()
+
+        # Aplicamos las preferencias del usuario (si las hay)
+        if config is not None:
+            self.aplicar_config(config)
+
+        self.is_speaking = False
+        self.last_speech_text = ""
+        self.speech_start_time = 0
+        self.speech_end_time = 0
+
+        # Karaoke: tiempos de cada palabra de la frase que se está diciendo.
+        # speech_id cambia con cada frase nueva; la interfaz lo vigila para
+        # saber cuándo empezar a encender palabras.
+        self.palabras = []
+        self.speech_id = 0
+        self._ventana_gracia = 4.0  # se recalcula tras cada speak_blocking() según su duración
+        
+        # 🔒 EL CANDADO: Evita que dos voces se superpongan
+        self._audio_lock = threading.Lock()
+
+        # FIX #14: antes, cada speak_blocking() llamaba asyncio.run(...), que crea
+        # Y DESTRUYE un event loop nuevo en cada frase. Es costoso y puede chocar con
+        # el loop de eventos de PyQt6. Ahora mantenemos UN solo loop vivo, corriendo
+        # para siempre en su propio hilo daemon, y le mandamos las corutinas con
+        # run_coroutine_threadsafe() -- se reutiliza en cada llamada.
+        self._tts_loop = asyncio.new_event_loop()
+        self._tts_loop_thread = threading.Thread(target=self._tts_loop.run_forever, daemon=True)
+        self._tts_loop_thread.start()
+
+    # ==========================================================
+    # ⚙️ CONFIGURACIÓN EN CALIENTE (FASE 3)
+    # ==========================================================
+    def aplicar_config(self, config):
+        """
+        Relee las preferencias de voz del Panel de Control.
+        Se puede llamar en cualquier momento (al guardar los ajustes) sin
+        reiniciar KALIX: la voz nueva se usa en la siguiente frase.
+        """
+        self.config = config
+        try:
+            self.voz_neuronal = config.get("Voice", "tts_voice") or "es-MX-DaliaNeural"
+            self.tts_rate = int(config.get("Voice", "tts_rate") or 0)
+            self.tts_volume = int(config.get("Voice", "tts_volume") or 0)
+            self.habilitada = bool(config.get("System", "voice_enabled"))
+
+            umbral = int(config.get("Voice", "energy_threshold") or 0)
+            if umbral > 0:
+                # Umbral manual: desactivamos el ajuste dinámico para que no lo pise.
+                self.recognizer.energy_threshold = umbral
+                self.recognizer.dynamic_energy_threshold = False
+
+            indice = int(config.get("Voice", "mic_index", -1))
+            self.seleccionar_microfono(indice)
+        except Exception as e:
+            print(f"[VOICE ENGINE] ⚠️ No pude aplicar la configuración de voz: {e}")
+
+    def seleccionar_microfono(self, indice):
+        """
+        Cambia el micrófono de entrada. indice=-1 usa el predeterminado de Windows.
+        Si el índice ya no existe (desconectaste el micro), se vuelve al default
+        en vez de dejar a KALIX sordo.
+        """
+        try:
+            if indice is None or indice < 0:
+                self.microphone = sr.Microphone()
+                self.mic_index = None
+                return True
+
+            disponibles = sr.Microphone.list_microphone_names()
+            if indice >= len(disponibles):
+                print(f"[VOICE ENGINE] ⚠️ El micrófono #{indice} ya no existe. Uso el predeterminado.")
+                self.microphone = sr.Microphone()
+                self.mic_index = None
+                return False
+
+            self.microphone = sr.Microphone(device_index=indice)
+            self.mic_index = indice
+            return True
+        except Exception as e:
+            print(f"[VOICE ENGINE] ⚠️ Error al seleccionar micrófono: {e}")
+            self.microphone = sr.Microphone()
+            self.mic_index = None
+            return False
+
+    @staticmethod
+    def _reparar_mojibake(nombre):
+        """
+        PyAudio entrega los nombres de dispositivo en bytes UTF-8 pero los
+        decodifica como latin-1, así que "Micrófono" llega como "MicrÃ³fono".
+        Deshacemos ese doble paso; si el nombre ya era correcto, se deja igual.
+        """
+        try:
+            return nombre.encode("latin-1").decode("utf-8")
+        except (UnicodeDecodeError, UnicodeEncodeError):
+            return nombre
+
+    @classmethod
+    def listar_microfonos(cls):
+        """Devuelve [(indice, nombre), ...] de los micrófonos detectados."""
+        try:
+            nombres = sr.Microphone.list_microphone_names()
+            return [(i, cls._reparar_mojibake(n)) for i, n in enumerate(nombres)]
+        except Exception as e:
+            print(f"[VOICE ENGINE] ⚠️ No pude listar micrófonos: {e}")
+            return []
+
+    @classmethod
+    def listar_voces(cls, solo_espanol=True):
+        """
+        Consulta el catálogo en vivo de voces de Edge TTS.
+        Si no hay internet, devuelve la lista curada VOCES_ES para que el
+        Panel de Control nunca aparezca vacío.
+        """
+        try:
+            voces = asyncio.run(edge_tts.list_voices())
+            nombres = [
+                v["ShortName"] for v in voces
+                if not solo_espanol or v.get("Locale", "").startswith("es-")
+            ]
+            return sorted(nombres) if nombres else list(cls.VOCES_ES)
+        except Exception:
+            return list(cls.VOCES_ES)
+
+    def _formato_porcentaje(self, valor):
+        """edge-tts espera los ajustes como '+10%' / '-20%', con signo explícito."""
+        entero = int(valor)
+        return f"+{entero}%" if entero >= 0 else f"{entero}%"
+
+    def _nuevo_communicate(self, text, por_palabra=True):
+        """
+        Crea el generador de voz. `boundary="WordBoundary"` es lo que hace que
+        el servicio nos mande un evento por CADA PALABRA en vez de uno por
+        frase (que es el valor por defecto). Sin eso no hay karaoke posible.
+        """
+        opciones = dict(
+            rate=self._formato_porcentaje(self.tts_rate),
+            volume=self._formato_porcentaje(self.tts_volume),
+        )
+        if por_palabra:
+            opciones["boundary"] = "WordBoundary"
+        return edge_tts.Communicate(text, self.voz_neuronal, **opciones)
+
+    async def _generate_audio(self, text, filepath):
+        """
+        Genera el MP3 y, de paso, se queda con el momento exacto en que suena
+        cada palabra. Devuelve [{texto, inicio_ms, duracion_ms}, ...].
+
+        Se usa stream() en vez de save() porque save() tira los metadatos:
+        escribe solo el audio. Aquí escribimos nosotros los trozos de audio y
+        vamos apuntando los WordBoundary que llegan intercalados.
+
+        Si algo falla en el camino, se cae a la generación de siempre: KALIX
+        habla igual, solo se queda sin karaoke.
+        """
+        palabras = []
+        try:
+            communicate = self._nuevo_communicate(text, por_palabra=True)
+            with open(filepath, "wb") as salida:
+                async for trozo in communicate.stream():
+                    tipo = trozo.get("type")
+                    if tipo == "audio" and trozo.get("data"):
+                        salida.write(trozo["data"])
+                    elif tipo == "WordBoundary":
+                        # El servicio cuenta en unidades de 100 ns.
+                        palabras.append({
+                            "texto": trozo.get("text", ""),
+                            "inicio_ms": float(trozo.get("offset", 0)) / 10000.0,
+                            "duracion_ms": float(trozo.get("duration", 0)) / 10000.0,
+                        })
+            if os.path.getsize(filepath) > 0:
+                return palabras
+            raise ValueError("el servicio no devolvió audio")
+        except Exception as e:
+            print(f"[VOZ] ⚠️ Sin tiempos por palabra ({e}); genero el audio a la antigua.")
+
+        communicate = self._nuevo_communicate(text, por_palabra=False)
+        await communicate.save(filepath)
+        return []
+
+    def _limpiar_texto(self, texto):
+        texto = texto.lower()
+        for a, b in (("á", "a"), ("é", "e"), ("í", "i"), ("ó", "o"), ("ú", "u")):
+            texto = texto.replace(a, b)
+        texto = re.sub(r'[^\w\s]', '', texto)
+        return texto
+
+    def speak_blocking(self, text):
+        """Convierte texto a voz bloqueando el hilo con archivos únicos y seguros."""
+        if not text: return
+
+        # FASE 3: respeta el interruptor "Habilitar respuesta por voz" del Panel
+        # de Control. Antes esta preferencia se guardaba pero no la leía nadie,
+        # así que KALIX seguía hablando aunque la desactivaras.
+        if not self.habilitada:
+            return
+
+
+        # Al usar el candado, si otro hilo intenta hacer hablar a KALIX, 
+        # tendrá que esperar en fila a que termine el actual.
+        with self._audio_lock:
+            self.is_speaking = True
+            self.speech_start_time = time.time()
+            self.last_speech_text = text
+            self.current_audio_file = f"kalix_temp_{uuid.uuid4().hex}.mp3"
+            
+            try:
+                future = asyncio.run_coroutine_threadsafe(
+                    self._generate_audio(text, self.current_audio_file), self._tts_loop
+                )
+                palabras = future.result()  # bloquea este hilo hasta que el audio esté generado
+
+                # La interfaz lee esto para encender el texto al ritmo de la voz.
+                # El id se incrementa AL FINAL, y hace de bandera: cuando cambia,
+                # el resto de los datos ya está completo.
+                self.palabras = palabras or []
+                self.speech_id += 1
+
+                pygame.mixer.music.load(self.current_audio_file)
+                pygame.mixer.music.play()
+
+                while pygame.mixer.music.get_busy() and self.is_speaking:
+                    pygame.time.Clock().tick(10)
+
+            except Exception as e:
+                print(f"[ERROR DE AUDIO]: {e}")
+                
+            finally:
+                self.is_speaking = False
+                self.speech_end_time = time.time()
+                # Ventana de gracia proporcional a lo que duró la respuesta:
+                # una respuesta larga deja más reverberación/eco en el ambiente
+                # que una frase corta, así que le damos más margen después.
+                duracion_habla = self.speech_end_time - self.speech_start_time
+                self._ventana_gracia = min(max(duracion_habla * 0.6, 2.5), 8.0)
+
+                try: pygame.mixer.music.unload()
+                except AttributeError: pass 
+                    
+                # Le damos a Windows 0.1s para soltar el archivo completamente
+                time.sleep(0.1) 
+                if os.path.exists(self.current_audio_file):
+                    try: os.remove(self.current_audio_file)
+                    except Exception: pass
+
+    def posicion_ms(self):
+        """
+        Milisegundos ya reproducidos de la frase actual, o -1 si no hay ninguna.
+
+        Es lo que se compara contra los tiempos de cada palabra para encender
+        el texto justo cuando suena.
+        """
+        if not self.is_speaking:
+            return -1
+        try:
+            posicion = pygame.mixer.music.get_pos()
+        except Exception:
+            return -1
+        return posicion if posicion >= 0 else -1
+
+    def shutdown(self):
+        """Detiene el event loop persistente de TTS de forma limpia (llamar al apagar KALIX)."""
+        if self._tts_loop.is_running():
+            self._tts_loop.call_soon_threadsafe(self._tts_loop.stop)
+        self._tts_loop_thread.join(timeout=2)
+
+    def stop_audio(self):
+        """Corta la voz de KALIX al instante."""
+        if pygame.mixer.music.get_busy():
+            pygame.mixer.music.stop()
+        self.is_speaking = False
+        self.speech_end_time = time.time()
+        
+        # Soltamos el archivo si se interrumpe
+        try:
+            pygame.mixer.music.unload()
+        except AttributeError:
+            pass
+
+    def listen(self, continuous=False):
+        """Escucha con Full-Duplex y Filtro Acústico V4 (anti-eco reforzado)."""
+        with self.microphone as source:
+            if not continuous:
+                self.recognizer.adjust_for_ambient_noise(source, duration=0.5)
+            
+            umbral_normal = self.recognizer.energy_threshold
+
+            if self.is_speaking:
+                self.recognizer.energy_threshold = umbral_normal * self.UMBRAL_MULTIPLICADOR_HABLANDO
+
+            try:
+                limite_tiempo = 3 if self.is_speaking else 10
+                audio = self.recognizer.listen(source, timeout=1, phrase_time_limit=limite_tiempo)
+
+                text = self.recognizer.recognize_google(audio, language="es-ES")
+
+                # ==========================================
+                # FILTRO V4 (Ventana de Gracia dinámica)
+                # ==========================================
+                is_recently_speaking = self.is_speaking or (time.time() - self.speech_end_time < self._ventana_gracia)
+
+                if is_recently_speaking and text:
+                    texto_limpio = self._limpiar_texto(text)
+                    guion_limpio = self._limpiar_texto(self.last_speech_text)
+
+                    palabras_escuchadas = set(texto_limpio.split())
+                    palabras_dichas = set(guion_limpio.split())
+
+                    if len(palabras_escuchadas) > 0:
+                        comunes = palabras_escuchadas.intersection(palabras_dichas)
+                        similitud = len(comunes) / len(palabras_escuchadas)
+                        umbral_similitud = self.SIMILITUD_ECO_HABLANDO if self.is_speaking else self.SIMILITUD_ECO_GRACIA
+
+                        if similitud >= umbral_similitud:
+                            return ""
+                            
+                    if len(text.strip()) < 4:
+                        return ""
+
+                    self.stop_audio()
+                    return text.lower() 
+
+                return text.lower()
+                
+            except sr.WaitTimeoutError:
+                return "" 
+            except sr.UnknownValueError:
+                return "" 
+            except Exception:
+                return ""
+            finally:
+                self.recognizer.energy_threshold = umbral_normal

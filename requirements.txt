@@ -1,0 +1,103 @@
+# =====================================================================
+# KALIX - Dependencias del Sistema
+# =====================================================================
+# Instalación completa:
+#     venv\Scripts\python.exe -m pip install -r requirements.txt
+#
+# Verificar el entorno después de instalar:
+#     venv\Scripts\python.exe verify_env.py
+#
+# Nota: las versiones son las probadas y funcionando en este equipo.
+# Se usa >= para permitir parches de seguridad sin romper la API.
+# =====================================================================
+
+# ---------------------------------------------------------------------
+# FASE 1.1 - Núcleo de Machine Learning
+# ---------------------------------------------------------------------
+torch>=2.13.0
+scikit-learn>=1.9.0
+spacy>=3.8.14
+nltk>=3.10.0
+numpy>=2.4.0
+# TensorFlow es OPCIONAL en KALIX: ningún módulo lo importa hoy y su
+# instalación puede forzar un downgrade de numpy que rompe torch/easyocr.
+# Instálalo aparte solo si vas a entrenar modelos propios:
+#     pip install tensorflow
+
+# ---------------------------------------------------------------------
+# FASE 1.1 - Interfaz Gráfica
+# ---------------------------------------------------------------------
+PyQt6>=6.11.0
+pyqtdarktheme>=2.1.0
+
+# ---------------------------------------------------------------------
+# FASE 1.2 - Capa LLM Híbrida (Gemini / OpenRouter / Ollama)
+# ---------------------------------------------------------------------
+google-genai>=2.14.0
+requests>=2.34.0
+python-dotenv>=1.2.0
+
+# ---------------------------------------------------------------------
+# FASE 1.3 - Canal de Voz (STT + TTS)
+# ---------------------------------------------------------------------
+edge-tts>=7.2.8
+pygame>=2.6.1
+SpeechRecognition>=3.17.0
+PyAudio>=0.2.14
+
+# ---------------------------------------------------------------------
+# FASE 2 - Control del Sistema y Hardware
+# ---------------------------------------------------------------------
+psutil>=7.2.2
+pyautogui>=0.9.54
+pynput>=1.8.2
+pywhatkit>=5.4
+pyperclip>=1.11.0
+PyGetWindow>=0.0.9
+pycaw>=20251023
+comtypes>=1.4.0
+screen_brightness_control>=0.24.0
+pywin32>=312
+WMI>=1.5.1
+openrgb-python>=0.3.6
+
+# ---------------------------------------------------------------------
+# FASE 2 - Archivos e Inventario
+# ---------------------------------------------------------------------
+Send2Trash>=2.1.0
+PyPDF2>=3.0.1
+python-docx>=1.2.0
+
+# ---------------------------------------------------------------------
+# FASE 3 - Ecosistema Google Cloud
+# ---------------------------------------------------------------------
+google-api-python-client>=2.198.0
+google-auth-oauthlib>=1.2.0
+google-auth-httplib2>=0.2.0
+
+# ---------------------------------------------------------------------
+# FASE 4 - Visión Computarizada
+# ---------------------------------------------------------------------
+mss>=10.2.0
+easyocr>=1.7.2
+opencv-contrib-python>=4.10.0
+pillow>=12.3.0
+
+# ---------------------------------------------------------------------
+# FASE 5 - Memoria Vectorial a Largo Plazo
+# ---------------------------------------------------------------------
+chromadb>=1.5.9
+
+# ---------------------------------------------------------------------
+# FASE 6 - Multimedia
+# ---------------------------------------------------------------------
+yt-dlp>=2026.7.4
+# ffmpeg NO es un paquete de Python: instálalo en el sistema y ponlo en el PATH.
+#     winget install Gyan.FFmpeg
+# Se usa para convertir formatos y para unir video+audio en las descargas.
+
+# ---------------------------------------------------------------------
+# Extras opcionales
+# ---------------------------------------------------------------------
+spotipy>=2.26.0
+beautifulsoup4>=4.15.0

@@ -1,0 +1,10 @@
+# Normaliza los finales de línea al guardar en el repositorio.
+# Evita que el proyecto entero aparezca como modificado al clonarlo
+# en otra máquina o al cambiar de editor.
+* text=auto
+
+# Archivos binarios: git no debe tocarlos nunca.
+*.jpg binary
+*.png binary
+*.ico binary
+*.db  binary

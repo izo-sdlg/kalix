@@ -1,0 +1,56 @@
+# =====================================================================
+# KALIX - Archivos fuera del control de versiones
+# =====================================================================
+
+# ---------------------------------------------------------------------
+# SECRETOS - nunca deben entrar en un commit
+# ---------------------------------------------------------------------
+.env
+credentials.json
+token.json
+
+# ---------------------------------------------------------------------
+# Configuración local de la máquina
+# config_manager.load_config() regenera kalix_config.json con los valores
+# de fábrica si no existe, así que no hace falta versionarlo: contiene
+# rutas propias de este equipo (fondos, carpeta de capturas).
+# ---------------------------------------------------------------------
+kalix_config.json
+*.corrupto
+.claude/settings.local.json
+
+# ---------------------------------------------------------------------
+# Entorno y artefactos de compilación (~3,4 GB en total)
+# ---------------------------------------------------------------------
+venv/
+build/
+dist/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# ---------------------------------------------------------------------
+# Datos generados en tiempo de ejecución
+# dev_agent.py recrea kalix_scripts/ y kalix_backups/ al arrancar.
+# ---------------------------------------------------------------------
+kalix_brain/
+kalix_scripts/
+kalix_backups/
+*.db
+*.log
+
+# ---------------------------------------------------------------------
+# Copia previa a la migración: contiene un credentials.json duplicado
+# ---------------------------------------------------------------------
+_backup_pre_upgrade/
+
+# ---------------------------------------------------------------------
+# Capturas de depuración (pueden contener imágenes de la cámara)
+# ---------------------------------------------------------------------
+kalix_debug_camara.jpg
+
+# ---------------------------------------------------------------------
+# Sistema operativo
+# ---------------------------------------------------------------------
+Thumbs.db
+desktop.ini

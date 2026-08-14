@@ -1,0 +1,6 @@
+{
+    "luces": {
+        "on": "luces_encender",
+        "off": "luces_apagar"
+    }
+}

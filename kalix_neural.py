@@ -1,0 +1,1656 @@
+import os
+import re
+import json
+import threading
+import time
+import pyautogui # <--- IMPORTANTE: Para pausar la música
+from PyQt6.QtCore import QThread, pyqtSignal
+
+# Importamos los módulos originales
+from voice_engine import VoiceEngine
+from llm_router import LLMRouter 
+from system_controller import SystemController
+from dev_agent import DevAgent
+from file_reader import FileReader
+from vision_engine import VisionEngine
+from google_agent import GoogleAgent # <--- Agente Cloud
+from iot_controller import IoTController
+from datetime import datetime
+from kalix_database import KalixDatabase # Necesario para interactuar con la DB
+from macro_engine import MacroEngine # <--- FASE 5: El Córtex Motor
+from rgb_controller import RGBController # <--- FASE 2: Control estético RGB
+from file_controller import FileController # <--- FASE 2: CRUD de archivos
+from inventory_manager import InventoryManager # <--- FASE 2: Inventario local
+from media_downloader import MediaDownloader # <--- FASE 6: Descarga de video/audio
+from file_processor import FileProcessor # <--- FASE 6: Conversión multimedia
+from autopilot_engine import AutopilotEngine # <--- FASE 6: Piloto automático (bucle de macros)
+from retroarch_controller import RetroArchController # <--- FASE 6: Puente hacia RetroArch
+from config_manager import ConfigManager # <--- FASE 6.6: Carpeta de descargas configurable
+
+# --- Módulos nuevos (Fases 3, 5 y 7) ---
+from comms_manager import CommsManager        # <--- FASE 3.4: Mensajería unificada
+from student_mode import StudentMode          # <--- FASE 3.5: Suite académica
+from task_simplifier import TaskSimplifier    # <--- FASE 5.3: Simplificación de tareas
+from terminal_agent import TerminalAgent      # <--- FASE 7.2: Consola controlada
+from native_ui import NativeUI                # <--- FASE 7.2: Control de ventanas
+from kalix_scan_ip import SecurityAuditor     # <--- FASE 7.3: Auditoría de exposición
+from kalix_heart import SystemMonitor         # <--- FASE 7.3: Reporte puntual del núcleo
+
+import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
+
+# texto_lower rompe las URLs (los IDs de YouTube son sensibles a mayúsculas),
+# así que cuando el comando trae una URL la recuperamos del texto ORIGINAL.
+_URL_RE = re.compile(r'https?://\S+')
+
+class NeuralThread(QThread):
+    terminal_signal = pyqtSignal(str)
+    widget_signal = pyqtSignal(str, str, str, int)
+    progress_signal = pyqtSignal(str, int)  # (título del widget, porcentaje 0-100)
+
+    def __init__(self):
+        super().__init__()
+        self.config = ConfigManager()  # se crea primero: los demás módulos leen de él
+
+        self.voice = VoiceEngine(config=self.config)  # FASE 3: voz configurable
+        self.brain = LLMRouter()
+        self.manos = SystemController()
+
+        self.dev_agent = DevAgent(timeout=int(self.config.get("Automation", "script_timeout") or 15))
+        self.file_reader = FileReader()
+        self.vision = VisionEngine()
+        self.google = GoogleAgent()
+        self.iot = IoTController() # <--- NUEVA LÍNEA: Puente al mundo físico
+        self.db = KalixDatabase() # <--- INYECTAMOS LA BASE DE DATOS
+        self.motor_macros = MacroEngine() # <--- FASE 5: Control de teclado/ratón avanzado
+        self.rgb = RGBController() # <--- FASE 2: Puente hacia OpenRGB
+        self.file_controller = FileController() # <--- FASE 2: CRUD de archivos
+        self.inventory = InventoryManager() # <--- FASE 2: Inventario local
+        carpeta_descargas_config = self.config.get("Paths", "download_folder") or None
+        self.media_downloader = MediaDownloader(carpeta_descargas=carpeta_descargas_config) # <--- FASE 6: Descarga de video/audio
+        self.file_processor = FileProcessor() # <--- FASE 6: Conversión multimedia
+        self.autopilot = AutopilotEngine(
+            self.motor_macros,
+            tope_seguridad=int(self.config.get("Automation", "autopilot_max_loops") or 100)
+        )  # <--- FASE 6: Piloto automático
+        self.retroarch = RetroArchController() # <--- FASE 6: Puente hacia RetroArch
+
+        # --- Módulos nuevos ---
+        self.comms = CommsManager(google_agent=self.google)          # FASE 3.4
+        self.estudiante = StudentMode(                               # FASE 3.5
+            brain=self.brain, file_reader=self.file_reader, vision_engine=self.vision
+        )
+        self.simplificador = TaskSimplifier(brain=self.brain, db=self.db)  # FASE 5.3
+        self.terminal = TerminalAgent(                               # FASE 7.2
+            nivel_seguridad=self.config.get("System", "security_level") or "normal"
+        )
+        self.ui_nativa = NativeUI()                                  # FASE 7.2
+        self.auditor = SecurityAuditor()                             # FASE 7.3
+
+        self.running = True
+        self.modo_silencio = False
+        self.centinela_activo = False # <--- Estado del Modo Centinela
+        self.lector_continuo_activo = False  # FASE 4: blind reader en bucle
+
+        # Cola de confirmación para acciones irreversibles (apagar, borrar,
+        # enviar mensajes). Guarda una función a ejecutar solo si el usuario
+        # confirma de viva voz. Ver _pedir_confirmacion() y _confirmar().
+        self._confirmacion_pendiente = None
+
+    def _coincide_intencion(self, texto, palabras_clave):
+        for raiz in palabras_clave:
+            if not re.search(r'\b' + re.escape(raiz) + r'\w*\b', texto):
+                return False
+        return True
+
+    # ============================================================
+    # 🗣️ SALIDA UNIFICADA
+    # ============================================================
+    def _responder(self, texto_consola, texto_voz=None, widget=None):
+        """
+        Atajo para el patrón que se repite en todo el router: escribir en la
+        consola visual, hablar en un hilo aparte (para no bloquear la escucha)
+        y opcionalmente mostrar un widget.
+
+        widget: (titulo, descripcion, icono, duracion_ms)
+        """
+        if widget:
+            self.widget_signal.emit(*widget)
+        if texto_consola:
+            self.terminal_signal.emit(texto_consola)
+
+        dictado = texto_voz if texto_voz is not None else texto_consola
+        if dictado:
+            # Los símbolos de formato se leen fatal en voz alta.
+            limpio = re.sub(r'[*#_`•▸→]', '', str(dictado))
+            threading.Thread(target=self.voice.speak_blocking, args=(limpio,), daemon=True).start()
+
+    # ============================================================
+    # ⚠️ SISTEMA DE CONFIRMACIÓN PARA ACCIONES IRREVERSIBLES
+    # ============================================================
+    def _pedir_confirmacion(self, descripcion, accion):
+        """
+        Deja una acción en espera hasta que el usuario la confirme.
+
+        Existe porque el reconocimiento de voz se equivoca: "apaga el equipo"
+        puede salir de una frase que no era esa. Para lo que no tiene deshacer
+        (apagar, vaciar la papelera, enviar un correo), pedimos una segunda
+        señal explícita antes de actuar.
+        """
+        self._confirmacion_pendiente = {
+            "descripcion": descripcion,
+            "accion": accion,
+            "creado": time.time(),
+        }
+        self._responder(
+            f">>> [CONFIRMACIÓN] ⚠️ {descripcion}\n"
+            "Di 'confirmar' para continuar, o 'cancelar' para descartarlo.",
+            f"{descripcion}. ¿Confirmas? Di confirmar o cancelar."
+        )
+
+    def _confirmacion_vigente(self):
+        """¿Hay una acción esperando y todavía dentro del plazo?"""
+        if not self._confirmacion_pendiente:
+            return False
+        limite = int(self.config.get("Automation", "confirm_timeout") or 60)
+        if time.time() - self._confirmacion_pendiente["creado"] > limite:
+            self._confirmacion_pendiente = None
+            return False
+        return True
+
+    def _confirmar(self):
+        """Ejecuta la acción pendiente."""
+        if not self._confirmacion_vigente():
+            self._responder("[KALIX]: No hay nada pendiente de confirmar.")
+            return
+
+        pendiente = self._confirmacion_pendiente
+        self._confirmacion_pendiente = None  # se consume: nunca se ejecuta dos veces
+
+        self.terminal_signal.emit(f">>> [SISTEMA] ✅ Confirmado: {pendiente['descripcion']}")
+        try:
+            resultado = pendiente["accion"]()
+            if resultado:
+                self._responder(f"[KALIX]: {resultado}")
+        except Exception as e:
+            self._responder(f"[KALIX]: No pude completar la acción: {e}")
+
+    def _cancelar_confirmacion(self):
+        """Descarta la acción pendiente."""
+        if not self._confirmacion_pendiente:
+            self._responder("[KALIX]: No hay nada pendiente que cancelar.")
+            return
+        descripcion = self._confirmacion_pendiente["descripcion"]
+        self._confirmacion_pendiente = None
+        self._responder(f"[KALIX]: Cancelado. No hice nada.", f"Cancelado. No hice nada.")
+        self.terminal_signal.emit(f">>> [SISTEMA] 🚫 Descartado: {descripcion}")
+
+    # ============================================================
+    # 🛡️ HILO EN SEGUNDO PLANO: MODO CENTINELA (CAMERA BUS)
+    # ============================================================
+    def _sentinel_worker(self):
+        self.terminal_signal.emit(">>> [CENTINELA] 👁️ Vigilancia de presencia activada.")
+        self.vision.start_camera() 
+        ausente_previo = False
+        ausencia_contador = 0 # <--- NUEVO: Sistema de tolerancia
+        while self.centinela_activo and self.running:
+            presente = self.vision.check_presence()
+            if not presente:
+                ausencia_contador += 1 # Si no te ve, suma 1 al contador de sospecha
+            else:
+                ausencia_contador = 0  # Si te ve aunque sea un segundo, se relaja y vuelve a 0
+            # Si no te ve por 3 ciclos seguidos (9 segundos) y antes estabas -> Pausar música
+            if ausencia_contador >= 3 and not ausente_previo:
+                self.terminal_signal.emit(">>> [CENTINELA] Ausencia confirmada. Pausando multimedia...")
+                pyautogui.press('playpause')
+                ausente_previo = True
+            # Si te ve y estabas ausente -> Reanudar música al instante
+            elif presente and ausente_previo:
+                self.terminal_signal.emit(">>> [CENTINELA] Usuario regresó. Reanudando multimedia...")
+                pyautogui.press('playpause')
+                self.widget_signal.emit("Modo Centinela", "¡Bienvenido de vuelta! Reanudando sesión.", "👋", 4000)
+                threading.Thread(target=self.voice.speak_blocking, args=("Bienvenido de vuelta, Arquitecto.",), daemon=True).start()
+                ausente_previo = False
+            time.sleep(3)
+        self.vision.stop_camera()
+
+    # ============================================================
+    # 📖 HILO EN SEGUNDO PLANO: BLIND READER CONTINUO (FASE 4.2)
+    # ============================================================
+    def _lector_continuo_worker(self, intervalo=4):
+        """
+        Lee la pantalla en voz alta cada vez que su contenido cambia.
+
+        El OCR tarda segundos, así que no se puede ejecutar en bucle cerrado.
+        En su lugar se compara una miniatura de 32x32 de la pantalla (barato,
+        instantáneo) y solo se gasta un ciclo de OCR cuando de verdad hubo un
+        cambio visual. Así el lector puede quedarse encendido sin freír la CPU.
+        """
+        self.terminal_signal.emit(">>> [LECTOR CONTINUO] 📖 Vigilando cambios en pantalla...")
+        firma = None
+        primera_pasada = True
+
+        while self.lector_continuo_activo and self.running:
+            try:
+                hubo_cambio, firma = self.vision.pantalla_cambio(firma)
+
+                if hubo_cambio and not primera_pasada:
+                    texto = self.vision.read_screen(1)
+                    if texto and not texto.startswith("Error") and "No detecté" not in texto:
+                        # Solo el principio: leer una pantalla entera en voz
+                        # alta es interminable y el usuario pierde el hilo.
+                        fragmento = texto.strip()[:400]
+                        self.terminal_signal.emit(f">>> [LECTOR] {fragmento}")
+                        self.voice.speak_blocking(fragmento)
+
+                primera_pasada = False
+            except Exception as e:
+                self.terminal_signal.emit(f">>> [ERROR LECTOR CONTINUO]: {e}")
+
+            # Espera troceada para que apagarlo sea inmediato
+            for _ in range(intervalo):
+                if not self.lector_continuo_activo or not self.running:
+                    break
+                time.sleep(1)
+
+        self.terminal_signal.emit(">>> [LECTOR CONTINUO] ⏹️ Detenido.")
+
+    def run(self):
+        self.terminal_signal.emit(">>> [SISTEMA] Calibrando entorno acústico...")
+        with self.voice.microphone as source:
+            self.voice.recognizer.adjust_for_ambient_noise(source, duration=1)
+            
+        self.terminal_signal.emit(">>> [SISTEMA] Escucha Full-Duplex ACTIVADA.")
+        self.terminal_signal.emit(">>> [SISTEMA] Arquitectura Híbrida EN LÍNEA.")
+        self.terminal_signal.emit("-" * 40)
+
+        
+        while self.running:
+            texto = self.voice.listen(continuous=True)
+            if texto and len(texto.strip()) > 2:
+                self.procesar_comando(texto, origen="voz")
+
+
+    # ============================================================
+    # 🆕 DESPACHADOR DE LOS MÓDULOS NUEVOS (Fases 3, 4, 5 y 7)
+    # ============================================================
+    def _despachar_modulos_nuevos(self, texto, texto_lower):
+        """
+        Atiende los comandos de los módulos añadidos.
+        Devuelve True si consumió el comando, False para dejarlo seguir
+        hacia el resto del router.
+
+        Todas las comparaciones usan frases específicas ("apaga el equipo",
+        "cierra la ventana de") en lugar de verbos sueltos, para no robarle
+        comandos a los módulos que ya existían (IoT usa "apaga la luz",
+        SystemController usa "cierra spotify").
+        """
+        t = texto_lower
+
+        # --------------------------------------------------------
+        # ✅ CONFIRMACIÓN / CANCELACIÓN (lo primero de todo)
+        # --------------------------------------------------------
+        if any(f in t for f in ["confirmar envío", "confirmar envio", "confirma el envío", "confirma el envio"]):
+            self._responder(f"[KALIX]: {self.comms.confirmar_envio()}")
+            return True
+
+        if any(f in t for f in ["confirmar comando", "confirma el comando"]):
+            self._responder(f"[KALIX]: {self.terminal.confirmar()}")
+            return True
+
+        if t.strip() in ("confirmar", "confirmo", "sí confirmo", "si confirmo", "adelante", "sí, confirmo"):
+            if self.terminal.hay_pendiente():
+                self._responder(f"[KALIX]: {self.terminal.confirmar()}")
+            elif self.comms.hay_borrador_pendiente():
+                self._responder(f"[KALIX]: {self.comms.confirmar_envio()}")
+            else:
+                self._confirmar()
+            return True
+
+        if t.strip() in ("cancelar", "cancela", "olvídalo", "olvidalo", "no, cancela", "déjalo", "dejalo"):
+            if self.terminal.hay_pendiente():
+                self._responder(f"[KALIX]: {self.terminal.cancelar()}")
+            elif self.comms.hay_borrador_pendiente():
+                self._responder(f"[KALIX]: {self.comms.cancelar_envio()}")
+            else:
+                self._cancelar_confirmacion()
+            return True
+
+        # --------------------------------------------------------
+        # ⚙️ FASE 2: COMPUTER SETTINGS (control contextual del PC)
+        # --------------------------------------------------------
+        if any(f in t for f in ["bloquea la pantalla", "bloquea el equipo", "bloquea la sesión",
+                                "bloquea la sesion", "bloquea la pc"]):
+            self._responder(f"[KALIX]: {self.manos.bloquear_pc()}")
+            return True
+
+        if any(f in t for f in ["cancela el apagado", "cancela el reinicio", "no apagues"]):
+            self._responder(f"[KALIX]: {self.manos.cancelar_apagado()}")
+            return True
+
+        if any(f in t for f in ["apaga el equipo", "apaga la computadora", "apaga la pc", "apaga el ordenador"]):
+            self._pedir_confirmacion(
+                "Voy a apagar el equipo en 30 segundos",
+                lambda: self.manos.apagar_pc(30)
+            )
+            return True
+
+        if any(f in t for f in ["reinicia el equipo", "reinicia la computadora", "reinicia la pc", "reinicia el ordenador"]):
+            self._pedir_confirmacion(
+                "Voy a reiniciar el equipo en 30 segundos",
+                lambda: self.manos.reiniciar_pc(30)
+            )
+            return True
+
+        if any(f in t for f in ["suspende el equipo", "suspende la pc", "modo reposo", "pon a dormir el equipo"]):
+            self._responder(f"[KALIX]: {self.manos.suspender_pc()}")
+            return True
+
+        if any(f in t for f in ["cierra la sesión", "cierra la sesion", "cerrar sesión de windows"]):
+            self._pedir_confirmacion("Voy a cerrar tu sesión de Windows", self.manos.cerrar_sesion)
+            return True
+
+        if any(f in t for f in ["vacía la papelera", "vacia la papelera", "vaciar la papelera"]):
+            self._pedir_confirmacion(
+                "Voy a vaciar la papelera de reciclaje de forma permanente",
+                self.manos.vaciar_papelera
+            )
+            return True
+
+        if any(f in t for f in ["toma una captura", "captura la pantalla", "haz una captura", "screenshot"]):
+            carpeta = self.config.get("Paths", "screenshot_folder")
+            mensaje, _ = self.manos.capturar_pantalla(carpeta)
+            self._responder(f"[KALIX]: {mensaje}", widget=("Captura", mensaje, "📸", 4000))
+            return True
+
+        if any(f in t for f in ["cuánta batería", "cuanta bateria", "nivel de batería", "nivel de bateria",
+                                "cómo está la batería", "como esta la bateria"]):
+            self._responder(f"[KALIX]: {self.manos.estado_bateria()}")
+            return True
+
+        if any(f in t for f in ["activa el wifi", "enciende el wifi", "activa el wi-fi"]):
+            self._responder(f"[KALIX]: {self.manos.controlar_wifi(True)}")
+            return True
+
+        if any(f in t for f in ["desactiva el wifi", "apaga el wifi", "desactiva el wi-fi"]):
+            self._responder(f"[KALIX]: {self.manos.controlar_wifi(False)}")
+            return True
+
+        # --------------------------------------------------------
+        # 🖥️ FASE 7.3: ESTADO DEL NÚCLEO Y CIBERSEGURIDAD
+        # --------------------------------------------------------
+        if any(f in t for f in ["estado del sistema", "cómo está el sistema", "como esta el sistema",
+                                "estado del núcleo", "estado del nucleo", "signos vitales"]):
+            reporte = SystemMonitor.reporte_completo()
+            self._responder(f"[KALIX]: {reporte}", widget=("Núcleo", "Signos vitales leídos", "💓", 5000))
+            return True
+
+        if any(f in t for f in ["escanea mis puertos", "analiza mi seguridad", "auditoría de seguridad",
+                                "auditoria de seguridad", "qué puertos tengo abiertos", "que puertos tengo abiertos",
+                                "escaneo de vulnerabilidades"]):
+            self.terminal_signal.emit(">>> [SEGURIDAD] 🔐 Escaneando puertos locales...")
+            self.widget_signal.emit("Seguridad", "Auditando exposición...", "🔐", 0)
+
+            def auditar():
+                reporte = self.auditor.reporte_legible("127.0.0.1")
+                resumen = self.auditor.resumen_hablado("127.0.0.1")
+                self.terminal_signal.emit(f"[KALIX (Seguridad)]:\n{reporte}")
+                self.widget_signal.emit("Seguridad", "Auditoría completada", "✅", 5000)
+                self.voice.speak_blocking(resumen)
+
+            threading.Thread(target=auditar, daemon=True).start()
+            return True
+
+        if any(f in t for f in ["qué hay en mi red", "que hay en mi red", "escanea la red",
+                                "qué equipos hay conectados", "que equipos hay conectados"]):
+            self.terminal_signal.emit(">>> [SEGURIDAD] 📡 Barriendo la red local...")
+
+            def barrer():
+                equipos = self.auditor.descubrir_equipos()
+                if equipos:
+                    self.terminal_signal.emit("[KALIX (Red)]: Equipos detectados:\n  " + "\n  ".join(equipos))
+                    self.voice.speak_blocking(f"Encontré {len(equipos)} equipos conectados a tu red.")
+                else:
+                    self._responder("[KALIX]: No detecté otros equipos en tu red local.")
+
+            threading.Thread(target=barrer, daemon=True).start()
+            return True
+
+        # --------------------------------------------------------
+        # 💻 FASE 7.2: TERMINAL
+        # --------------------------------------------------------
+        if any(t.startswith(p) for p in ["ejecuta en la terminal", "ejecuta el comando", "corre el comando",
+                                         "en la consola ejecuta"]):
+            comando = texto  # usamos el original: la consola distingue mayúsculas
+            for basura in ["ejecuta en la terminal", "ejecuta el comando", "corre el comando", "en la consola ejecuta"]:
+                if texto_lower.startswith(basura):
+                    comando = texto[len(basura):].strip()
+                    break
+
+            self.terminal.actualizar_nivel_seguridad(self.config.get("System", "security_level") or "normal")
+            estado, mensaje = self.terminal.ejecutar(comando)
+
+            icono = {"ok": "💻", "confirmar": "⚠️", "bloqueado": "🛑"}.get(estado, "💻")
+            self.terminal_signal.emit(f"[KALIX (Terminal)]:\n{mensaje}")
+            self.widget_signal.emit("Terminal", f"{estado}: {comando[:40]}", icono, 5000)
+
+            # La salida cruda de un comando no se dicta: puede ser enorme.
+            if estado == "ok":
+                self.voice.speak_blocking("Comando ejecutado. Te dejo la salida en la consola.")
+            else:
+                threading.Thread(target=self.voice.speak_blocking, args=(mensaje,), daemon=True).start()
+            return True
+
+        if any(f in t for f in ["historial de comandos", "qué comandos has ejecutado", "que comandos has ejecutado"]):
+            self.terminal_signal.emit(f"[KALIX]:\n{self.terminal.ver_historial()}")
+            return True
+
+        # --------------------------------------------------------
+        # 🪟 FASE 7.2: CONTROL DE VENTANAS (UI NATIVA)
+        # --------------------------------------------------------
+        if any(f in t for f in ["qué ventanas tengo", "que ventanas tengo", "lista las ventanas",
+                                "ventanas abiertas"]):
+            resumen = self.ui_nativa.resumen_ventanas()
+            self.terminal_signal.emit(f"[KALIX]:\n{resumen}")
+            threading.Thread(
+                target=self.voice.speak_blocking,
+                args=(f"Tienes {len(self.ui_nativa.listar_ventanas())} ventanas abiertas. Te las listo en pantalla.",),
+                daemon=True
+            ).start()
+            return True
+
+        for prefijo, metodo in [
+            ("enfoca la ventana de", self.ui_nativa.enfocar_ventana),
+            ("cambia a la ventana de", self.ui_nativa.enfocar_ventana),
+            ("minimiza la ventana de", self.ui_nativa.minimizar_ventana),
+            ("maximiza la ventana de", self.ui_nativa.maximizar_ventana),
+            ("restaura la ventana de", self.ui_nativa.restaurar_ventana),
+            ("cierra la ventana de", self.ui_nativa.cerrar_ventana),
+        ]:
+            if t.startswith(prefijo):
+                objetivo = texto_lower[len(prefijo):].strip()
+                self._responder(f"[KALIX]: {metodo(objetivo)}")
+                return True
+
+        if any(f in t for f in ["minimiza todo", "muestra el escritorio", "minimiza las ventanas"]):
+            self._responder(f"[KALIX]: {self.ui_nativa.minimizar_todo()}")
+            return True
+
+        if "divide la pantalla con" in t and " y " in t:
+            resto = t.split("divide la pantalla con", 1)[1]
+            izquierda, derecha = resto.split(" y ", 1)
+            self._responder(f"[KALIX]: {self.ui_nativa.dividir_pantalla(izquierda.strip(), derecha.strip())}")
+            return True
+
+        if any(f in t for f in ["qué hay en el portapapeles", "que hay en el portapapeles", "lee el portapapeles"]):
+            contenido = self.ui_nativa.leer_portapapeles()
+            self.terminal_signal.emit(f"[KALIX (Portapapeles)]: {contenido}")
+            threading.Thread(target=self.voice.speak_blocking, args=(contenido[:300],), daemon=True).start()
+            return True
+
+        if t.startswith("copia al portapapeles"):
+            contenido = texto[len("copia al portapapeles"):].strip()
+            self._responder(f"[KALIX]: {self.ui_nativa.escribir_portapapeles(contenido)}")
+            return True
+
+        # --------------------------------------------------------
+        # 📧 FASE 3.4: MENSAJERÍA UNIFICADA
+        # --------------------------------------------------------
+        if any(f in t for f in ["tengo correos", "revisa mi correo", "lee mis correos",
+                                "correos sin leer", "revisa mi bandeja", "tengo algún correo",
+                                "tengo algun correo"]):
+            self.terminal_signal.emit(">>> [SISTEMA] 📧 Consultando Gmail...")
+            self.widget_signal.emit("Gmail", "Revisando bandeja...", "📧", 4000)
+            resumen = self.comms.resumen_bandeja()
+            self._responder(f"[KALIX (Gmail)]:\n{resumen}", resumen)
+            return True
+
+        if t.startswith("busca en mi correo") or t.startswith("busca correos de"):
+            for basura in ["busca en mi correo", "busca correos de"]:
+                if t.startswith(basura):
+                    consulta = texto_lower[len(basura):].strip()
+                    break
+            resultado = self.comms.buscar_mensajes(consulta)
+            self._responder(f"[KALIX (Gmail)]:\n{resultado}", resultado)
+            return True
+
+        # "manda un correo a juan diciendo que llego tarde"
+        patron_correo = re.search(
+            r'(?:manda|envía|envia|escribe)\s+(?:un\s+)?(correo|email|whatsapp|mensaje)\s+a\s+(.+?)\s+'
+            r'(?:diciendo|que diga|con el mensaje|diciéndole|diciendole)\s+(.+)',
+            texto_lower
+        )
+        if patron_correo:
+            tipo = patron_correo.group(1)
+            destino = patron_correo.group(2).strip()
+            mensaje = patron_correo.group(3).strip()
+            canal = "whatsapp" if tipo == "whatsapp" else "correo"
+
+            listo, revision = self.comms.preparar_envio(canal, destino, mensaje)
+            self.terminal_signal.emit(f"[KALIX (Mensajería)]:\n{revision}")
+            threading.Thread(target=self.voice.speak_blocking, args=(revision,), daemon=True).start()
+            return True
+
+        if any(f in t for f in ["estado de mensajería", "estado de mensajeria", "qué canales tienes"]):
+            self._responder(f"[KALIX]: {self.comms.estado()}")
+            return True
+
+        if any(f in t for f in ["conecta mi cuenta de google", "autoriza google", "conecta google",
+                                "vincula mi cuenta de google"]):
+            self._responder(
+                ">>> [GOOGLE] 🔐 Abriendo la ventana de autorización...",
+                "Abriendo el navegador para que autorices tu cuenta de Google.",
+            )
+
+            def autorizar():
+                # En un hilo aparte: run_local_server() se queda esperando a
+                # que el usuario complete el consentimiento en el navegador.
+                exito, mensaje = self.google.reautorizar()
+                self.terminal_signal.emit(f"[KALIX (Google)]: {mensaje}")
+                self.widget_signal.emit("Google", "Cuenta conectada" if exito else "Sin autorizar",
+                                        "✅" if exito else "⚠️", 6000)
+                self.voice.speak_blocking(mensaje)
+
+            threading.Thread(target=autorizar, daemon=True).start()
+            return True
+
+        if any(f in t for f in ["estado de google", "estás conectado a google", "estas conectado a google"]):
+            self._responder(f"[KALIX]: {self.google.estado_conexion()}")
+            return True
+
+        # --------------------------------------------------------
+        # 🎓 FASE 3.5: MODO ESTUDIANTE
+        # --------------------------------------------------------
+        if any(f in t for f in ["activa el modo estudiante", "modo estudiante", "activa modo estudiante",
+                                "desactiva el modo estudiante"]):
+            mensaje = self.estudiante.desactivar() if "desactiva" in t else self.estudiante.alternar()
+            icono = "🎓" if self.estudiante.activo else "📴"
+            self._responder(f"[KALIX]: {mensaje}", widget=("Modo Estudiante", mensaje, icono, 6000))
+            return True
+
+        if t.startswith(("parafrasea", "reescribe")):
+            contenido = texto
+            for basura in ["parafrasea esto", "parafrasea", "reescribe esto", "reescribe"]:
+                if texto_lower.startswith(basura):
+                    contenido = texto[len(basura):].strip()
+                    break
+            desde_pantalla = not contenido or "la pantalla" in t
+            self._trabajo_academico(
+                "Parafraseando",
+                lambda: self.estudiante.parafrasear(
+                    texto=None if desde_pantalla else contenido, desde_pantalla=desde_pantalla
+                )
+            )
+            return True
+
+        if t.startswith(("resume", "resúmeme", "resumeme")) and "archivo" not in t:
+            contenido = texto
+            for basura in ["resúmeme esto", "resumeme esto", "resume esto", "resúmeme", "resumeme", "resume"]:
+                if texto_lower.startswith(basura):
+                    contenido = texto[len(basura):].strip()
+                    break
+            desde_pantalla = not contenido or "la pantalla" in t
+            self._trabajo_academico(
+                "Resumiendo",
+                lambda: self.estudiante.resumir(
+                    texto=None if desde_pantalla else contenido, desde_pantalla=desde_pantalla
+                )
+            )
+            return True
+
+        if t.startswith(("explícame", "explicame", "explica")):
+            for basura in ["explícame", "explicame", "explica"]:
+                if texto_lower.startswith(basura):
+                    tema = texto[len(basura):].strip()
+                    break
+            nivel = "niño" if any(f in t for f in ["como si fuera un niño", "como a un niño", "simple"]) else "medio"
+            self._trabajo_academico("Explicando", lambda: self.estudiante.explicar(tema, nivel))
+            return True
+
+        if any(f in t for f in ["genera un cuestionario", "hazme preguntas", "genera preguntas",
+                                "hazme un cuestionario"]):
+            self._trabajo_academico(
+                "Cuestionario",
+                lambda: self.estudiante.generar_cuestionario(desde_pantalla=True)
+            )
+            return True
+
+        if any(f in t for f in ["resuelve paso a paso", "resuélvelo paso a paso", "resuelve este ejercicio"]):
+            for basura in ["resuelve paso a paso", "resuélvelo paso a paso", "resuelve este ejercicio"]:
+                if basura in texto_lower:
+                    problema = texto_lower.split(basura, 1)[1].strip()
+                    break
+            self._trabajo_academico("Resolviendo", lambda: self.estudiante.resolver_paso_a_paso(problema))
+            return True
+
+        if t.startswith(("traduce", "tradúceme")):
+            for basura in ["tradúceme", "traduce"]:
+                if texto_lower.startswith(basura):
+                    resto = texto[len(basura):].strip()
+                    break
+            idioma = "inglés"
+            coincidencia_idioma = re.search(r'\ba[l]?\s+(inglés|ingles|francés|frances|alemán|aleman|portugués|portugues|italiano|japonés|japones)\b', texto_lower)
+            if coincidencia_idioma:
+                idioma = coincidencia_idioma.group(1)
+                resto = re.sub(r'\ba[l]?\s+' + coincidencia_idioma.group(1) + r'\b', '', resto, flags=re.IGNORECASE).strip()
+            desde_pantalla = not resto
+            self._trabajo_academico(
+                "Traduciendo",
+                lambda: self.estudiante.traducir(
+                    texto=None if desde_pantalla else resto, idioma=idioma, desde_pantalla=desde_pantalla
+                )
+            )
+            return True
+
+        if any(f in t for f in ["genera una cita", "cita en apa", "hazme una cita", "referencia bibliográfica",
+                                "referencia bibliografica"]):
+            for basura in ["genera una cita de", "genera una cita", "cita en apa de", "cita en apa",
+                           "hazme una cita de", "hazme una cita"]:
+                if basura in texto_lower:
+                    datos = texto_lower.split(basura, 1)[1].strip()
+                    break
+            else:
+                datos = texto
+            self._trabajo_academico("Cita", lambda: self.estudiante.generar_cita(datos))
+            return True
+
+        # --------------------------------------------------------
+        # 🧩 FASE 5.3: SIMPLIFICACIÓN DE TAREAS
+        # --------------------------------------------------------
+        if any(f in t for f in ["simplifica la tarea", "ayúdame a organizar", "ayudame a organizar",
+                                "divide la tarea", "por dónde empiezo", "por donde empiezo",
+                                "descompón la tarea", "descompon la tarea"]):
+            tarea = texto
+            for basura in ["simplifica la tarea de", "simplifica la tarea", "ayúdame a organizar",
+                           "ayudame a organizar", "divide la tarea de", "divide la tarea",
+                           "descompón la tarea de", "descompon la tarea de", "por dónde empiezo con",
+                           "por donde empiezo con", "por dónde empiezo", "por donde empiezo"]:
+                if basura in texto_lower:
+                    tarea = texto_lower.split(basura, 1)[1].strip()
+                    break
+
+            self.widget_signal.emit("Tareas", "Dividiendo en pasos...", "🧩", 0)
+
+            def descomponer():
+                exito, mensaje = self.simplificador.iniciar_guia(tarea)
+                self.widget_signal.emit("Tareas", "Guía lista" if exito else "No pude dividirla",
+                                        "✅" if exito else "⚠️", 5000)
+                self.terminal_signal.emit(f"[KALIX (Tareas)]: {mensaje}")
+                if exito:
+                    self.terminal_signal.emit(self.simplificador.ver_todos_los_pasos())
+                self.voice.speak_blocking(mensaje)
+
+            threading.Thread(target=descomponer, daemon=True).start()
+            return True
+
+        if self.simplificador.activa:
+            if any(f in t for f in ["siguiente paso", "siguiente", "ya lo hice", "listo el paso"]):
+                self._responder(f"[KALIX]: {self.simplificador.siguiente_paso()}")
+                return True
+            if any(f in t for f in ["paso anterior", "vuelve atrás", "vuelve atras", "el anterior"]):
+                self._responder(f"[KALIX]: {self.simplificador.paso_anterior()}")
+                return True
+            if any(f in t for f in ["repite el paso", "repíteme el paso", "repiteme el paso", "cuál era el paso"]):
+                self._responder(f"[KALIX]: {self.simplificador.repetir_paso()}")
+                return True
+            if any(f in t for f in ["cómo voy", "como voy", "cuánto falta", "cuanto falta"]):
+                self._responder(f"[KALIX]: {self.simplificador.progreso()}")
+                return True
+            if any(f in t for f in ["cancela la tarea", "deja la tarea", "termina la guía", "termina la guia"]):
+                self.simplificador.finalizar()
+                self._responder("[KALIX]: Guía de tarea cerrada.")
+                return True
+
+        # --------------------------------------------------------
+        # 📖 FASE 4.2: LECTOR CONTINUO DE PANTALLA
+        # --------------------------------------------------------
+        if any(f in t for f in ["lectura continua", "lee la pantalla continuamente",
+                                "activa el lector continuo", "modo lector"]):
+            if not self.lector_continuo_activo:
+                self.lector_continuo_activo = True
+                self._responder(
+                    ">>> [LECTOR CONTINUO] 📖 Activado.",
+                    "Lector continuo activado. Te leeré la pantalla cada vez que cambie.",
+                    widget=("Lector Continuo", "Vigilando cambios en pantalla", "📖", 5000)
+                )
+                threading.Thread(target=self._lector_continuo_worker, daemon=True).start()
+            else:
+                self.lector_continuo_activo = False
+                self._responder(">>> [LECTOR CONTINUO] ⏹️ Desactivado.", "Lector continuo desactivado.")
+            return True
+
+        if any(f in t for f in ["detén el lector", "deten el lector", "para de leer", "desactiva el lector"]):
+            self.lector_continuo_activo = False
+            self._responder("[KALIX]: Lector continuo detenido.")
+            return True
+
+        # --------------------------------------------------------
+        # 🧬 FASE 7.1: AUTO-EDICIÓN Y ANÁLISIS DE CÓDIGO PROPIO
+        # --------------------------------------------------------
+        if any(f in t for f in ["analiza tu código", "analiza tu codigo", "analiza el archivo de código",
+                                "analiza el modulo", "analiza el módulo"]):
+            for basura in ["analiza tu código", "analiza tu codigo", "analiza el módulo", "analiza el modulo"]:
+                if basura in texto_lower:
+                    objetivo = texto_lower.split(basura, 1)[1].strip()
+                    break
+            else:
+                objetivo = ""
+            if not objetivo:
+                self._responder("[KALIX]: Dime qué módulo quieres que analice, por ejemplo 'analiza el módulo voice_engine'.")
+                return True
+            if not objetivo.endswith(".py"):
+                objetivo += ".py"
+            self.terminal_signal.emit(f"[KALIX (DevAgent)]:\n{self.dev_agent.analizar_archivo(objetivo)}")
+            threading.Thread(target=self.voice.speak_blocking,
+                             args=(f"Analicé {objetivo}. Te dejo el desglose en la consola.",), daemon=True).start()
+            return True
+
+        if any(f in t for f in ["tus copias de seguridad", "backups de código", "backups de codigo",
+                                "qué respaldos tienes", "que respaldos tienes"]):
+            self.terminal_signal.emit(f"[KALIX]:\n{self.dev_agent.resumen_backups()}")
+            return True
+
+        if t.startswith("restaura el archivo"):
+            objetivo = texto_lower[len("restaura el archivo"):].strip()
+            if not objetivo.endswith(".py"):
+                objetivo += ".py"
+            self._pedir_confirmacion(
+                f"Voy a restaurar {objetivo} desde su última copia de seguridad",
+                lambda: self.dev_agent.restaurar_backup(objetivo)[1]
+            )
+            return True
+
+        # --------------------------------------------------------
+        # 🧠 FASE 5.1: GESTIÓN DE LA MEMORIA
+        # --------------------------------------------------------
+        if any(f in t for f in ["qué recuerdas", "que recuerdas", "estado de tu memoria",
+                                "cuánto recuerdas", "cuanto recuerdas"]):
+            self._responder(f"[KALIX]: {self.brain.memory.estadisticas()}")
+            return True
+
+        if t.startswith(("olvida que", "olvida lo de", "borra el recuerdo")):
+            for basura in ["olvida que", "olvida lo de", "borra el recuerdo de", "borra el recuerdo"]:
+                if texto_lower.startswith(basura):
+                    dato = texto_lower[len(basura):].strip()
+                    break
+            exito, mensaje = self.brain.memory.olvidar(dato)
+            self._responder(f"[KALIX]: {mensaje}")
+            return True
+
+        if any(f in t for f in ["borra el historial de conversaciones", "olvida nuestras conversaciones",
+                                "limpia el historial"]):
+            self._pedir_confirmacion(
+                "Voy a borrar todo el historial de conversaciones (los datos que me pediste guardar se conservan)",
+                lambda: self.brain.memory.limpiar_conversaciones()[1]
+            )
+            return True
+
+        return False
+
+    def _trabajo_academico(self, etiqueta, funcion):
+        """
+        Ejecuta una tarea del modo estudiante en segundo plano.
+        Estas operaciones llaman al LLM y tardan varios segundos: hacerlas en
+        el hilo del router congelaría la escucha del micrófono mientras tanto.
+        """
+        self.widget_signal.emit("Modo Estudiante", f"{etiqueta}...", "🎓", 0)
+        self.terminal_signal.emit(f">>> [ESTUDIANTE] {etiqueta}...")
+
+        def ejecutar():
+            try:
+                resultado = funcion()
+            except Exception as e:
+                resultado = f"No pude completar la tarea académica: {e}"
+            self.widget_signal.emit("Modo Estudiante", f"{etiqueta} listo", "✅", 5000)
+            self.terminal_signal.emit(f"[KALIX (Estudiante)]:\n{resultado}")
+            self.voice.speak_blocking(re.sub(r'[*#_`]', '', resultado))
+
+        threading.Thread(target=ejecutar, daemon=True).start()
+
+    def procesar_comando(self, texto, origen="voz"):
+        """
+        Motor central de interpretacion de comandos de KALIX.
+        FASE 6.5: unificado para aceptar tanto texto transcrito por voz
+        como texto escrito manualmente desde la barra de comandos de la
+        GUI, asi KALIX no depende exclusivamente del microfono.
+        """
+        texto_lower = texto.lower().strip()
+
+        if origen == "voz":
+            if self.modo_silencio:
+                if any(frase in texto_lower for frase in ["kalix despierta", "vuelve a escuchar", "actívate", "reanudar escucha"]):
+                    self.modo_silencio = False
+                    self.terminal_signal.emit(">>> [KALIX]: 🟢 Sistema reactivado.")
+                    threading.Thread(target=self.voice.speak_blocking, args=("Sistemas en línea, te escucho.",), daemon=True).start()
+                return
+            if any(frase in texto_lower for frase in ["deja de escuchar", "modo silencio", "suspender escucha", "vete a dormir"]):
+                self.modo_silencio = True
+                self.terminal_signal.emit(">>> [KALIX]: 🔴 Modo Silencio ACTIVADO.")
+                threading.Thread(target=self.voice.speak_blocking, args=("Micrófono silenciado.",), daemon=True).start()
+                return
+
+        self.terminal_signal.emit(f"[USER]: {texto}")
+        if texto_lower.startswith("kalix "):
+            texto_lower = texto_lower.replace("kalix ", "", 1)
+        texto_limpio = texto_lower
+
+        # ============================================================
+        # 0. KILL SWITCH 
+        # ============================================================
+        if any(comando in texto_lower for comando in ["apágate", "apagar sistema", "desconéctate", "cierra el sistema"]):
+            self.terminal_signal.emit(">>> [SISTEMA] ⚠️ Iniciando secuencia de apagado...")
+            self.voice.speak_blocking("Desconectando sistemas centrales. Hasta luego, Arquitecto.")
+            # <--- NUEVO: Desbloqueamos el hardware antes de morir --->
+            self.centinela_activo = False 
+            self.vision.stop_camera() 
+                    
+            os._exit(0)
+
+        # ============================================================
+        # 0.4. 🆕 MÓDULOS NUEVOS (Fases 3, 4, 5 y 7)
+        # Se consultan AQUÍ, temprano, a propósito: más abajo hay reglas muy
+        # genéricas ("abre X", "apaga X", "cierra X", cualquier frase con
+        # "youtube") que capturarían estos comandos antes de que llegaran a
+        # su módulo. Devuelve True si ya atendió la petición.
+        # ============================================================
+        if self._despachar_modulos_nuevos(texto, texto_lower):
+            return
+
+        # ============================================================
+        # 0.5. 🕐 HORA Y FECHA
+        # (Frases exactas, no "hora" suelta, para no chocar con
+        # palabras como "ahora" que la contienen como substring)
+        # ============================================================
+        elif any(frase in texto_lower for frase in ["qué hora es", "que hora es", "dime la hora", "sabes la hora", "qué día es hoy", "que dia es hoy", "qué fecha es", "que fecha es", "en qué fecha estamos", "en que fecha estamos"]):
+            self.terminal_signal.emit(">>> [SISTEMA] 🕐 Consultando reloj del sistema...")
+            respuesta_sistema = self.manos.obtener_hora_fecha()
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        # ============================================================
+        # 0.6. 🔊🔆 VOLUMEN Y BRILLO (FASE 2)
+        # ============================================================
+        elif any(frase in texto_lower for frase in ["sube el volumen", "baja el volumen", "silencia el audio", "silencia el volumen", "quita el silencio", "activa el audio", "pon el volumen"]):
+            numeros = re.findall(r'\d+', texto_lower)
+            if "pon el volumen" in texto_lower and numeros:
+                respuesta_sistema = self.manos.controlar_volumen("nivel", int(numeros[0]))
+            elif "sube" in texto_lower:
+                respuesta_sistema = self.manos.controlar_volumen("subir")
+            elif "baja" in texto_lower:
+                respuesta_sistema = self.manos.controlar_volumen("bajar")
+            elif "silencia" in texto_lower:
+                respuesta_sistema = self.manos.controlar_volumen("silenciar")
+            else:
+                respuesta_sistema = self.manos.controlar_volumen("activar")
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        elif any(frase in texto_lower for frase in ["sube el brillo", "baja el brillo", "pon el brillo"]):
+            numeros = re.findall(r'\d+', texto_lower)
+            if "pon el brillo" in texto_lower and numeros:
+                respuesta_sistema = self.manos.controlar_brillo("nivel", int(numeros[0]))
+            elif "sube" in texto_lower:
+                respuesta_sistema = self.manos.controlar_brillo("subir")
+            else:
+                respuesta_sistema = self.manos.controlar_brillo("bajar")
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        # ============================================================
+        # 0.7. 🎨 CONTROL RGB (OpenRGB) (FASE 2)
+        # ============================================================
+        elif any(frase in texto_lower for frase in ["luces rgb", "luz rgb", "iluminación rgb", "iluminacion rgb", "color rgb"]):
+            self.widget_signal.emit("RGB", "Ajustando iluminación...", "🎨", 4000)
+            if "apaga" in texto_lower:
+                respuesta_sistema = self.rgb.apagar()
+            elif "enciende" in texto_lower:
+                respuesta_sistema = self.rgb.encender()
+            else:
+                color_pedido = None
+                for color in self.rgb.COLORES.keys():
+                    if color in texto_lower:
+                        color_pedido = color
+                        break
+                respuesta_sistema = self.rgb.set_color(color_pedido) if color_pedido else "No entendí a qué color quieres cambiar las luces."
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        # ============================================================
+        # 0.8. 🌦️ CLIMA (FASE 2)
+        # ============================================================
+        elif any(frase in texto_lower for frase in ["qué clima hace", "que clima hace", "cómo está el clima", "como esta el clima", "reporte del clima", "dime el clima", "el clima en"]):
+            self.terminal_signal.emit(">>> [SISTEMA] 🌦️ Consultando servicio meteorológico...")
+            ciudad = None
+            if " en " in texto_lower:
+                ciudad = texto_lower.split(" en ", 1)[1].strip()
+            respuesta_sistema = self.manos.obtener_clima(ciudad)
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        # ==========================================\
+        # COMANDO PARA EJECUTAR MACROS GUARDADAS
+        # ==========================================\
+        elif "ejecuta la macro" in texto_limpio or "inicia la macro" in texto_limpio or "inicia la rutina" in texto_limpio:
+            nombre_macro = texto_limpio.replace("ejecuta la macro", "").replace("inicia la macro", "").replace("inicia la rutina", "").strip()
+            self.terminal_signal.emit(f">>> [SISTEMA] Buscando habilidad: '{nombre_macro}'...")
+                    
+            exito, msj = self.motor_macros.ejecutar_macro(nombre_macro)
+                    
+            if exito:
+                resp = f"Ejecutando protocolo {nombre_macro}, Arquitecto."
+            else:
+                resp = f"Lo siento, no tengo ninguna macro llamada {nombre_macro} en mi memoria."
+                        
+            self.terminal_signal.emit(f"[KALIX]: {resp}")
+            threading.Thread(target=self.voice.speak_blocking, args=(resp,), daemon=True).start()
+            return
+
+        # ============================================================
+        # 0.9. 🎮 PILOTO AUTOMÁTICO Y RETROARCH (FASE 6)
+        # ============================================================
+        elif any(frase in texto_lower for frase in ["activa el piloto automático", "activa el piloto automatico", "inicia el piloto automático", "inicia el piloto automatico", "inicia el piloto con la macro", "activa el piloto con la macro"]):
+            resto = texto_lower
+            for basura in ["activa el piloto automático con la macro", "activa el piloto automatico con la macro", "inicia el piloto automático con la macro", "inicia el piloto automatico con la macro", "inicia el piloto con la macro", "activa el piloto con la macro"]:
+                resto = resto.replace(basura, "")
+            numeros = re.findall(r'\d+', resto)
+            repeticiones = int(numeros[0]) if numeros else None
+            nombre_macro = re.sub(r'\d+', '', resto).replace("veces", "").strip()
+
+            self.widget_signal.emit("Piloto Automático", f"Iniciando bucle: {nombre_macro}", "🎮", 5000)
+            exito, resp = self.autopilot.iniciar(nombre_macro, repeticiones=repeticiones)
+            self.terminal_signal.emit(f"[KALIX]: {resp}")
+            threading.Thread(target=self.voice.speak_blocking, args=(resp,), daemon=True).start()
+            return
+
+        elif any(frase in texto_lower for frase in ["detén el piloto automático", "detén el piloto automatico", "detén el piloto", "para el piloto automático", "para el piloto"]):
+            resp = self.autopilot.detener()
+            self.widget_signal.emit("Piloto Automático", "Detenido.", "🛑", 4000)
+            self.terminal_signal.emit(f"[KALIX]: {resp}")
+            threading.Thread(target=self.voice.speak_blocking, args=(resp,), daemon=True).start()
+            return
+
+        elif "retroarch" in texto_lower:
+            if "pausa" in texto_lower or "reanuda" in texto_lower:
+                resp = self.retroarch.pausar()
+            elif "reinicia" in texto_lower or "resetea" in texto_lower:
+                resp = self.retroarch.reiniciar()
+            elif "guarda el estado" in texto_lower:
+                resp = self.retroarch.guardar_estado()
+            elif "carga el estado" in texto_lower:
+                resp = self.retroarch.cargar_estado()
+            elif "avance rápido" in texto_lower or "avance rapido" in texto_lower:
+                resp = self.retroarch.avance_rapido()
+            elif "estado de retroarch" in texto_lower or "cómo está retroarch" in texto_lower or "como esta retroarch" in texto_lower:
+                resp = self.retroarch.obtener_estado()
+            else:
+                resp = "No entendí qué acción de RetroArch quieres. Puedo pausar, reiniciar, guardar/cargar estado o consultar el estado."
+            self.terminal_signal.emit(f"[KALIX]: {resp}")
+            threading.Thread(target=self.voice.speak_blocking, args=(resp,), daemon=True).start()
+            return
+
+        # ==========================================
+        # 1. SISTEMA DE TIEMPO Y AGENDAMIENTO (NATIVO)
+        # (Reubicado aquí, ANTES de atajos/spotify/youtube, para que
+        # palabras dentro del nombre de la macro -como "escritorio"
+        # o "spotify"- no sean interceptadas por esos bloques genéricos)
+        # ==========================================
+        # A. AGENDAR MACRO
+        elif self._coincide_intencion(texto_lower, ["agend", "macro"]) and not any(palabra in texto_lower for palabra in ["ver", "elimina", "cancela", "tengo"]):
+            try:
+                match = re.search(r"agenda\w* la macro (.+?) para las (\d{1,2}:\d{2})\s*(am|pm|a\.m\.|p\.m\.|de la tarde|de la noche|de la mañana)?", texto, re.IGNORECASE)
+                if match:
+                    nombre_macro = match.group(1).strip()
+                    hora_texto = match.group(2).strip()
+                    indicador = match.group(3) if match.group(3) else ""
+                            
+                    hora_obj = datetime.strptime(hora_texto, "%H:%M")
+                    indicador_lower = indicador.lower()
+                            
+                    if "pm" in indicador_lower or "p.m." in indicador_lower or "tarde" in indicador_lower or "noche" in indicador_lower:
+                        if hora_obj.hour < 12:
+                            hora_obj = hora_obj.replace(hour=hora_obj.hour + 12)
+                    elif "am" in indicador_lower or "a.m." in indicador_lower or "mañana" in indicador_lower:
+                        if hora_obj.hour == 12:
+                            hora_obj = hora_obj.replace(hour=0)
+                            
+                    hora_24 = hora_obj.strftime("%H:%M")
+                    comando_interno = f"macro:{nombre_macro}"
+                    desc = f"Ejecutar macro {nombre_macro}"
+                            
+                    self.db.agregar_tarea(desc, comando_interno, hora_24)
+                    resp = f"Hecho, Arquitecto. La macro {nombre_macro} ha sido enlazada a la línea temporal a las {hora_24}."
+                else:
+                    resp = "No entendí la hora. Dímelo por ejemplo: agenda la macro mate para las 8:30 pm."
+                        
+                self.terminal_signal.emit(f"[KALIX]: {resp}")
+                threading.Thread(target=self.voice.speak_blocking, args=(resp,), daemon=True).start()
+            except Exception as e:
+                self.terminal_signal.emit(f">>> [ERROR SCHEDULER]: {str(e)}")
+            return
+
+        # B. VER MACROS AGENDADAS
+        elif self._coincide_intencion(texto_lower, ["ver", "macro"]) or self._coincide_intencion(texto_lower, ["macro", "tengo"]):
+            tareas = self.db.obtener_tareas_pendientes()
+            if tareas:
+                resp = "Tienes los siguientes eventos en el cronograma:\n"
+                dictado = "Tienes las siguientes rutinas pendientes: "
+                for t in tareas:
+                    t_id, t_comando, t_desc, t_hora = t
+                    resp += f"  - [ID {t_id}] {t_desc} a las {t_hora}\n"
+                    dictado += f"Macro {t_id}, {t_desc.replace('Ejecutar macro', '')} a las {t_hora}. "
+                        
+                self.terminal_signal.emit(f"[KALIX]:\n{resp}")
+                threading.Thread(target=self.voice.speak_blocking, args=(dictado,), daemon=True).start()
+            else:
+                resp = "La línea temporal está despejada. No hay macros agendadas."
+                self.terminal_signal.emit(f"[KALIX]: {resp}")
+                threading.Thread(target=self.voice.speak_blocking, args=(resp,), daemon=True).start()
+            return
+
+        # C. ELIMINAR MACRO AGENDADA
+        elif self._coincide_intencion(texto_lower, ["elimina", "macro"]) or self._coincide_intencion(texto_lower, ["cancela", "macro"]):
+            numeros = [int(s) for s in texto.split() if s.isdigit()]
+            if numeros:
+                id_borrar = numeros[0]
+                if self.db.eliminar_tarea(id_borrar):
+                    resp = f"Evento {id_borrar} borrado de la línea temporal de forma permanente."
+                else:
+                    resp = f"No encontré ningún evento activo con el ID {id_borrar}."
+            else:
+                resp = "Por favor, indícame el ID numérico exacto de la macro que deseas cancelar."
+                    
+            self.terminal_signal.emit(f"[KALIX]: {resp}")
+            threading.Thread(target=self.voice.speak_blocking, args=(resp,), daemon=True).start()
+            return
+
+        # ============================================================
+        # 2. MODO TRABAJO
+        # ============================================================
+        elif any(comando in texto_lower for comando in ["modo trabajo", "modo concentración", "prepara el entorno"]):
+            self.terminal_signal.emit(">>> [SISTEMA] 🛡️ Iniciando Protocolo de Concentración...")
+            self.widget_signal.emit("Modo Trabajo", "Cerrando distracciones. Iniciando IDE.", "💼", 7000)
+            threading.Thread(target=self.voice.speak_blocking, args=("Activando modo trabajo. Preparando tu entorno.",), daemon=True).start()
+            try:
+                respuesta_trabajo = self.manos.activar_modo_trabajo()
+                self.terminal_signal.emit(f">>> [SISTEMA] ✅ {respuesta_trabajo}")
+            except Exception as e:
+                self.terminal_signal.emit(f">>> [ERROR MODO TRABAJO]: {str(e)}")
+            return
+
+        # ============================================================
+        # 3. 🛡️ MODO CENTINELA (NUEVO)
+        # ============================================================
+        elif any(comando in texto_lower for comando in ["activa el centinela", "modo centinela", "vigila mi presencia"]):
+            if not self.centinela_activo:
+                self.centinela_activo = True
+                self.widget_signal.emit("Modo Centinela", "Cámara activa. Pausaré la música si te vas.", "🛡️", 5000)
+                threading.Thread(target=self.voice.speak_blocking, args=("Modo centinela activado. Vigilaré tu presencia.",), daemon=True).start()
+                # Arrancamos el hilo de vigilancia para que no congele a KALIX
+                threading.Thread(target=self._sentinel_worker, daemon=True).start()
+            else:
+                self.centinela_activo = False
+                self.widget_signal.emit("Modo Centinela", "Vigilancia desactivada.", "🛑", 5000)
+                threading.Thread(target=self.voice.speak_blocking, args=("Modo centinela desactivado.",), daemon=True).start()
+            return
+
+        # ============================================================
+        # 4. 👁️ VISIÓN IA (GEMINI VISION)
+        # ============================================================
+        elif any(comando in texto_lower for comando in ["mira mi pantalla", "qué hay en la pantalla", "que ves", "analiza mi pantalla"]):
+            self.terminal_signal.emit(f">>> [SISTEMA] 👁️ Activando Nervio Óptico...")
+            self.widget_signal.emit("Visión IA", f"Analizando la pantalla...", "👁️", 5000)
+            threading.Thread(target=self.voice.speak_blocking, args=("Enfocando mi visión.",), daemon=True).start()
+            try:
+                ruta_imagen = self.vision.capture_screen(1)
+                if ruta_imagen:
+                    prompt_vision = texto if len(texto_lower.split()) > 4 else "Describe de forma concisa qué estás viendo en esta imagen."
+                    respuesta_ia = self.brain.query_vision(prompt=prompt_vision, image_path=ruta_imagen)
+                    texto_limpio_ia = re.sub(r'[*#_]', '', respuesta_ia)
+                    self.terminal_signal.emit(f"[KALIX (Visión)]: {texto_limpio_ia}")
+                    threading.Thread(target=self.voice.speak_blocking, args=(texto_limpio_ia,), daemon=True).start()
+                    self.vision.clean_vision()
+            except Exception as e:
+                self.terminal_signal.emit(f">>> [ERROR VISIÓN]: {str(e)}")
+            return
+
+        # ============================================================
+        # 5. 📖 BLIND READER (OCR MULTI-MONITOR)
+        # ============================================================
+        elif any(comando in texto_lower for comando in ["lee mi pantalla", "lee la pantalla", "qué dice la pantalla", "extrae el texto"]):
+            # 💡 DEDUCCIÓN DE PANTALLA
+            screen_idx = 1
+            pantalla_nom = "la pantalla principal"
+            if any(p in texto_lower for p in ["pantalla 1", "pantalla uno"]):
+                screen_idx = 1
+                pantalla_nom = "la pantalla 1"
+            elif any(p in texto_lower for p in ["pantalla 2", "pantalla dos"]):
+                screen_idx = 2
+                pantalla_nom = "la pantalla 2"
+            self.terminal_signal.emit(f">>> [SISTEMA] 📖 Activando Córtex Visual (OCR) en {pantalla_nom}...")
+            self.widget_signal.emit("Blind Reader", f"Extrayendo texto de {pantalla_nom}...", "📖", 5000)
+            try:
+                texto_extraido = self.vision.read_screen(screen_idx)
+                if "No detecté" in texto_extraido or "Error" in texto_extraido:
+                    self.terminal_signal.emit(f">>> [OCR]: {texto_extraido}")
+                    threading.Thread(target=self.voice.speak_blocking, args=("No logré encontrar texto legible en la pantalla.",), daemon=True).start()
+                else:
+                    self.terminal_signal.emit(">>> [OCR] Texto extraído. Enviando a Gemini para resumen contextual...")
+                    prompt_ocr = f"He extraído este texto de mi pantalla usando OCR. Resúmelo de forma conversacional y dímelo de manera natural. Si es código o muy largo, dame solo el contexto general:\n\n{texto_extraido}"
+                    respuesta_ia = self.brain.generate(prompt=prompt_ocr, provider="gemini")
+                    texto_limpio_ia = re.sub(r'[*#_]', '', respuesta_ia)
+                    self.terminal_signal.emit(f"[KALIX (OCR)]: {texto_limpio_ia}")
+                    threading.Thread(target=self.voice.speak_blocking, args=(texto_limpio_ia,), daemon=True).start()
+            except Exception as e:
+                self.terminal_signal.emit(f">>> [ERROR OCR]: {str(e)}")
+            return
+
+        # ============================================================
+        # 6. GOOGLE CALENDAR & GOOGLE DRIVE
+        # ============================================================
+        elif any(comando in texto_lower for comando in ["qué tengo pendiente", "mis eventos", "mi agenda", "revisa mi agenda"]):
+            self.terminal_signal.emit(">>> [SISTEMA] 📅 Consultando Google Calendar...")
+            self.widget_signal.emit("Google Calendar", "Sincronizando eventos...", "📅", 5000)
+            respuesta = self.google.get_upcoming_events()
+            self.terminal_signal.emit(f"[KALIX (Calendar)]: {respuesta}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta,), daemon=True).start()
+            return
+
+        elif "busca en mi drive" in texto_lower or "busca en google drive" in texto_lower:
+            query = texto_lower.replace("busca en mi drive", "").replace("busca en google drive", "").strip()
+            if query:
+                self.widget_signal.emit("Google Drive", f"Buscando: {query}...", "☁️", 5000)
+                respuesta = self.google.search_drive_files(query)
+                self.terminal_signal.emit(f"[KALIX (Drive)]: {respuesta}")
+                threading.Thread(target=self.voice.speak_blocking, args=(respuesta,), daemon=True).start()
+            return
+
+        # ============================================================
+        # 6.5. 🌐 BÚSQUEDA WEB GENÉRICA / CONTROL DE NAVEGADOR (FASE 2)
+        # ============================================================
+        elif "busca en internet" in texto_lower or "busca en google" in texto_lower or "búscame" in texto_lower:
+            query = texto_lower
+            for basura in ["busca en internet", "busca en google", "búscame", "por favor"]:
+                query = query.replace(basura, "")
+            query = query.strip()
+            self.widget_signal.emit("Búsqueda Web", f"Buscando: {query}...", "🌐", 5000)
+            respuesta_sistema = self.manos.buscar_en_internet(query)
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        elif texto_lower.startswith("navega a") or texto_lower.startswith("abre la página") or texto_lower.startswith("abre la pagina"):
+            # Igual que con las descargas: recortamos por longitud sobre el
+            # texto ORIGINAL (no texto_lower) para no romper mayúsculas de la URL.
+            url = texto
+            for basura in ["navega a", "abre la página", "abre la pagina"]:
+                if texto_lower.startswith(basura):
+                    url = texto[len(basura):].strip()
+                    break
+            url_original = _URL_RE.search(texto)
+            if url_original:
+                url = url_original.group(0)
+            respuesta_sistema = self.manos.abrir_url(url.strip())
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        # ============================================================
+        # 7. MEMORIA A LARGO PLAZO Y CORTA (CHROMADB)
+        # ============================================================
+        elif "recuerda que " in texto_lower or "guarda que " in texto_lower:
+            dato = texto_lower.split("recuerda que ", 1)[1] if "recuerda que " in texto_lower else texto_lower.split("guarda que ", 1)[1]
+            exito, msj = self.brain.memory.remember(dato.capitalize())
+            if exito:
+                self.widget_signal.emit("Hipocampo", "Recuerdo inyectado.", "🧠", 4000)
+                self.terminal_signal.emit(f">>> [HIPOCAMPO] ✅ Vector almacenado: '{dato}'")
+                threading.Thread(target=self.voice.speak_blocking, args=("Dato guardado en mi memoria permanente.",), daemon=True).start()
+            return
+
+        elif any(frase in texto_lower for frase in ["te acuerdas", "recuerdas", "cuál es mi", "quién soy"]):
+            self.terminal_signal.emit(">>> [SISTEMA] 🧠 Consultando Hipocampo Local (Ollama)...")
+            try:
+                respuesta_ia = self.brain.generate(prompt=texto, provider="ollama")
+                texto_limpio_ia = re.sub(r'[*#_]', '', respuesta_ia)
+                self.terminal_signal.emit(f"[KALIX]: {texto_limpio_ia}")
+                threading.Thread(target=self.voice.speak_blocking, args=(texto_limpio_ia,), daemon=True).start()
+            except Exception as e:
+                self.terminal_signal.emit(f">>> [ERROR MEMORIA LOCAL]: {str(e)}")
+            return
+
+        # ============================================================
+        # 8. DEV AGENT Y AUDITORÍA LOCAL
+        # ============================================================
+        elif any(comando in texto_lower for comando in ["programa un", "desarrolla un", "crea un script", "escribe código"]):
+            self.terminal_signal.emit(">>> [DEV_AGENT] 🟢 Activando modo de desarrollo autónomo...")
+            self.widget_signal.emit("DevAgent", "Programando en entorno seguro...", "💻", 0) 
+            threading.Thread(target=self.voice.speak_blocking, args=("Activando agente de desarrollo.",), daemon=True).start()
+            try:
+                prompt_dev = f"Actúa como un desarrollador experto en Python. {texto}. Devuélveme ÚNICAMENTE el código en Python, sin markdown extra, solo el bloque ```python ... ```"
+                respuesta_ia = self.brain.generate(prompt=prompt_dev, provider="gemini")
+                codigo_puro = self.dev_agent.extract_code(respuesta_ia)
+                if codigo_puro:
+                    ruta = self.dev_agent.save_script(codigo_puro, "script_autonomo.py")
+                    exito, resultado = self.dev_agent.execute_script(ruta)
+                    if exito:
+                        self.terminal_signal.emit(">>> [DEV_AGENT] ✅ Ejecución perfecta.\n" + resultado)
+                        self.widget_signal.emit("DevAgent", "Script ejecutado con éxito.", "✅", 5000)
+                        threading.Thread(target=self.voice.speak_blocking, args=("Código ejecutado con éxito.",), daemon=True).start()
+                    else:
+                        self.terminal_signal.emit(">>> [DEV_AGENT] ❌ El script falló al ejecutarse.\n" + resultado)
+                        self.widget_signal.emit("DevAgent", "El script falló al ejecutarse.", "❌", 6000)
+                        threading.Thread(target=self.voice.speak_blocking, args=("El script falló al ejecutarse.",), daemon=True).start()
+                else:
+                    self.terminal_signal.emit(">>> [DEV_AGENT] ⚠️ No pude extraer código válido de la respuesta.")
+                    self.widget_signal.emit("DevAgent", "No pude extraer código válido.", "⚠️", 6000)
+                    threading.Thread(target=self.voice.speak_blocking, args=("No pude generar código válido para eso.",), daemon=True).start()
+            except Exception as e:
+                self.terminal_signal.emit(f">>> [ERROR DEV]: {str(e)}")
+                self.widget_signal.emit("DevAgent", f"Error: {e}", "❌", 6000)
+            return
+
+        # ============================================================
+        # 7.5. 📁 CRUD DE ARCHIVOS (FASE 2)
+        # ============================================================
+        elif texto_lower.startswith(("crea un archivo", "crea una nota", "crea el archivo")):
+            resto = texto_lower
+            for basura in ["crea un archivo llamado", "crea una nota llamada", "crea el archivo llamado", "crea un archivo", "crea una nota", "crea el archivo"]:
+                resto = resto.replace(basura, "")
+            resto = resto.strip()
+            if " con el contenido " in resto:
+                nombre_archivo, contenido = resto.split(" con el contenido ", 1)
+            elif " que diga " in resto:
+                nombre_archivo, contenido = resto.split(" que diga ", 1)
+            else:
+                nombre_archivo, contenido = resto, ""
+            respuesta_sistema = self.file_controller.crear_archivo(nombre_archivo.strip(), contenido.strip())
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        elif any(frase in texto_lower for frase in ["elimina el archivo", "borra el archivo"]):
+            query = texto_lower
+            for basura in ["elimina el archivo", "borra el archivo", "llamado"]:
+                query = query.replace(basura, "")
+            respuesta_sistema = self.file_controller.eliminar_archivo(query.strip())
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        elif "renombra el archivo" in texto_lower and " a " in texto_lower:
+            resto = texto_lower.replace("renombra el archivo", "").strip()
+            query, nuevo_nombre = resto.rsplit(" a ", 1)
+            respuesta_sistema = self.file_controller.renombrar_archivo(query.strip(), nuevo_nombre.strip())
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        elif "mueve el archivo" in texto_lower and " a " in texto_lower:
+            resto = texto_lower.replace("mueve el archivo", "").strip()
+            query, carpeta_destino = resto.rsplit(" a ", 1)
+            respuesta_sistema = self.file_controller.mover_archivo(query.strip(), carpeta_destino.strip())
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        # ============================================================
+        # 7.6. 📦 INVENTARIO LOCAL (FASE 2)
+        # ============================================================
+        elif texto_lower.startswith("agrega al inventario") or texto_lower.startswith("añade al inventario"):
+            resto = texto_lower.replace("agrega al inventario", "").replace("añade al inventario", "").strip()
+            numeros = re.findall(r'\d+', resto)
+            cantidad = int(numeros[0]) if numeros else 1
+            nombre_item = re.sub(r'\d+', '', resto).strip()
+            nueva_cantidad = self.inventory.agregar_item(nombre_item, cantidad)
+            respuesta_sistema = f"Añadidos {cantidad} de '{nombre_item}' al inventario. Total actual: {nueva_cantidad}."
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        elif texto_lower.startswith("quita del inventario") or texto_lower.startswith("elimina del inventario"):
+            resto = texto_lower.replace("quita del inventario", "").replace("elimina del inventario", "").strip()
+            numeros = re.findall(r'\d+', resto)
+            if numeros:
+                cantidad = int(numeros[0])
+                nombre_item = re.sub(r'\d+', '', resto).strip()
+                resultado = self.inventory.quitar_item(nombre_item, cantidad)
+                respuesta_sistema = f"Quedan {resultado} de '{nombre_item}' en el inventario." if resultado else f"'{nombre_item}' ya no está en el inventario."
+            else:
+                nombre_item = resto.strip()
+                eliminado = self.inventory.eliminar_item(nombre_item)
+                respuesta_sistema = f"'{nombre_item}' eliminado del inventario." if eliminado else f"No encontré '{nombre_item}' en el inventario."
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        elif any(frase in texto_lower for frase in ["cuánto tengo de", "cuanto tengo de", "cuántos tengo de", "cuantos tengo de"]):
+            for basura in ["cuánto tengo de", "cuanto tengo de", "cuántos tengo de", "cuantos tengo de"]:
+                if basura in texto_lower:
+                    nombre_item = texto_lower.split(basura, 1)[1].strip()
+                    break
+            resultados = self.inventory.buscar_item(nombre_item)
+            if resultados:
+                respuesta_sistema = "; ".join(f"{cant} de {nom}" for nom, cant, cat, ubi in resultados)
+                respuesta_sistema = f"Tienes {respuesta_sistema} en el inventario."
+            else:
+                respuesta_sistema = f"No tengo registrado '{nombre_item}' en el inventario."
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        elif any(frase in texto_lower for frase in ["muéstrame el inventario", "muestrame el inventario", "qué hay en el inventario", "que hay en el inventario", "ver inventario"]):
+            inventario = self.inventory.listar_inventario()
+            if inventario:
+                respuesta_texto = "\n".join(f"  - {nom}: {cant}" for nom, cant, cat, ubi in inventario)
+                respuesta_dictado = ", ".join(f"{cant} de {nom}" for nom, cant, cat, ubi in inventario)
+                self.terminal_signal.emit(f"[KALIX]:\n{respuesta_texto}")
+                threading.Thread(target=self.voice.speak_blocking, args=(f"En el inventario tienes: {respuesta_dictado}.",), daemon=True).start()
+            else:
+                respuesta_sistema = "El inventario está vacío."
+                self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+                threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        comandos_archivo = ["lee el archivo", "resumen del archivo", "abre el archivo", "analiza el archivo"]
+        if any(comando in texto_lower for comando in comandos_archivo):
+            intent_abrir = "abre" in texto_lower
+            texto_limpio = texto_lower
+            for basura in comandos_archivo + ["llamado", "descargas", "documentos", "escritorio", "por favor", "kalix"]:
+                texto_limpio = texto_limpio.replace(basura, " ")
+            archivo_objetivo = texto_limpio.strip()
+            if archivo_objetivo:
+                if intent_abrir:
+                    filepath = self.file_reader.find_file(archivo_objetivo)
+                    if filepath: os.startfile(filepath)
+                else:
+                    contenido = self.file_reader.extract_text(archivo_objetivo)
+                    if "Error" not in contenido:
+                        respuesta_ia = self.brain.generate(prompt=f"Resume:\n{contenido}", provider="ollama")
+                        self.terminal_signal.emit(f"[KALIX (Ollama)]: {respuesta_ia}")
+                        threading.Thread(target=self.voice.speak_blocking, args=(re.sub(r'[*#_]', '', respuesta_ia),), daemon=True).start()
+            return
+
+        # ============================================================
+        # 8.5. ⌨️ ESCRIBIR / REDACTAR (faltaba portar de kalix_gui.py)
+        # ============================================================
+        elif "escribe " in texto_lower or "redacta " in texto_lower:
+            self.terminal_signal.emit(">>> [SISTEMA] ⌨️ Usando teclado virtual...")
+            if "escribe " in texto_lower:
+                texto_a_escribir = texto_lower.split("escribe ", 1)[1]
+            else:
+                texto_a_escribir = texto_lower.split("redacta ", 1)[1]
+            respuesta_sistema = self.manos.escribir_texto(texto_a_escribir.strip().capitalize())
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        # ============================================================
+        # 8.6. ⌨️ PRESIONAR TECLAS (faltaba portar de kalix_gui.py)
+        # ============================================================
+        elif "presiona " in texto_lower or "pulsa " in texto_lower:
+            self.terminal_signal.emit(">>> [SISTEMA] ⌨️ Ejecutando pulsación...")
+            tecla = texto_lower
+            for palabra in ["presiona", "pulsa", "la tecla", "la", "tecla", "porfa", "por favor"]:
+                tecla = tecla.replace(palabra, "")
+            respuesta_sistema = self.manos.presionar_tecla(tecla.strip())
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        # ============================================================
+        # 8.7. 🏠 SMART HOME DINÁMICO (IoT)
+        # ============================================================
+        elif texto_lower.startswith(("enciende", "prende", "apaga")):
+            estado = "on" if texto_lower.startswith(("enciende", "prende")) else "off"
+                    
+            # Filtramos las palabras para aislar el nombre del aparato
+            dispositivo = texto_lower
+            for palabra in ["enciende", "prende", "apaga", "las", "los", "la", "el", "por favor"]:
+                dispositivo = dispositivo.replace(palabra, "")
+            dispositivo = dispositivo.strip()
+                    
+            if dispositivo:
+                self.terminal_signal.emit(f">>> [SISTEMA] 💡 Enviando pulso IoT ({estado.upper()}) a {dispositivo}...")
+                self.widget_signal.emit("Smart Home", f"Comando IoT: {estado.upper()} -> {dispositivo}", "🔌", 4000)
+                        
+                respuesta = self.iot.control_device(dispositivo, estado)
+                self.terminal_signal.emit(f"[KALIX (IoT)]: {respuesta}")
+                threading.Thread(target=self.voice.speak_blocking, args=(respuesta,), daemon=True).start()
+            return
+
+        elif any(comando in texto_lower for comando in ["modo cine", "modo película", "buenos días"]):
+            escena = "cine" if "cine" in texto_lower or "película" in texto_lower else "buenos días"
+            self.terminal_signal.emit(f">>> [SISTEMA] 🎬 Activando Macro IoT: {escena.upper()}...")
+            self.widget_signal.emit("Smart Home", f"Ejecutando escena: {escena.capitalize()}", "🏠", 5000)
+                    
+            respuesta = self.iot.activate_scene(escena)
+            self.terminal_signal.emit(f"[KALIX (IoT)]: {respuesta}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta,), daemon=True).start()
+            return
+
+        # ============================================================
+        # 9. ATAJOS Y CONTROL DE PROGRAMAS
+        # IMPORTANTE: estos verbos de sistema (cerrar/abrir) SIEMPRE
+        # antes que Spotify/YouTube. Si no, "abre spotify" o "cierra
+        # youtube" se malinterpretan como búsquedas dentro del propio
+        # servicio, porque "spotify"/"youtube" son substring de la frase.
+        # ============================================================
+        elif any(frase in texto_lower for frase in ["nueva pestaña", "cerrar ventana", "cierra esta ventana", "cerrar pestaña", "escritorio"]):
+            atajo = "nueva pestaña" if "nueva pestaña" in texto_lower else "cerrar ventana" if "ventana" in texto_lower else "cerrar pestaña" if "pestaña" in texto_lower else "mostrar escritorio"
+            self.terminal_signal.emit(f"[KALIX]: {self.manos.ejecutar_atajo(atajo)}")
+            return
+
+        elif any(palabra in texto_lower for palabra in ["cerrar", "cierra", "mata"]):
+            programa = texto_lower.replace("cerrar", "").replace("cierra", "").replace("mata", "").replace("el", "").replace("la", "").strip()
+            if programa: self.terminal_signal.emit(f"[KALIX]: {self.manos.cerrar_programa(programa)}")
+            return
+
+        elif texto_lower.startswith(("abre", "abrir", "inicia")):
+            programa = texto_lower.replace("abrir", "").replace("abre", "").replace("inicia", "").replace("la", "").strip()
+            if programa:
+                resp = "Abriendo YouTube" if "youtube" in programa else "Abriendo Google" if "google" in programa else self.manos.abrir_programa(programa)
+                if "youtube" in programa: os.system("start https://www.youtube.com")
+                elif "google" in programa: os.system("start https://www.google.com")
+                self.terminal_signal.emit(f"[KALIX]: {resp}")
+                threading.Thread(target=self.voice.speak_blocking, args=(resp,), daemon=True).start()
+            return
+
+        # ============================================================
+        # 9.4. 📂 CARPETA DE DESCARGAS (FASE 6.6)
+        # ============================================================
+        elif texto_lower.startswith(("cambia la carpeta de descargas a", "guarda las descargas en", "descarga las cosas en")):
+            for basura in ["cambia la carpeta de descargas a", "guarda las descargas en", "descarga las cosas en"]:
+                if texto_lower.startswith(basura):
+                    ruta = texto[len(basura):].strip().strip('"')
+                    break
+            if not ruta:
+                respuesta_sistema = "No entendí a qué carpeta quieres que descargue."
+            else:
+                try:
+                    self.media_downloader.set_carpeta_descargas(ruta)
+                    self.config.set("Paths", "download_folder", ruta)
+                    respuesta_sistema = f"Listo. A partir de ahora descargaré en {ruta}."
+                except Exception as e:
+                    respuesta_sistema = f"No pude usar esa carpeta: {e}"
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        elif any(frase in texto_lower for frase in ["abre la carpeta de descargas", "muéstrame la carpeta de descargas", "muestrame la carpeta de descargas", "abre mis descargas"]):
+            try:
+                os.startfile(self.media_downloader.carpeta_descargas)
+                respuesta_sistema = "Ahí la tienes."
+            except Exception as e:
+                respuesta_sistema = f"No pude abrir la carpeta: {e}"
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        # ============================================================
+        # 9.5. ⬇️ DESCARGA Y CONVERSIÓN MULTIMEDIA (FASE 6)
+        # IMPORTANTE: va ANTES de la sección 10 (Spotify/YouTube) porque
+        # esa sección captura cualquier frase que contenga "youtube", y
+        # "descarga el video de youtube X" caería ahí si no se intercepta primero.
+        # ============================================================
+        elif any(frase in texto_lower for frase in ["descarga el video", "descarga un video", "descarga video"]):
+            query = texto_lower
+            for basura in ["descarga el video de youtube", "descarga el video de", "descarga un video de", "descarga video de", "descarga el video", "descarga un video", "descarga video"]:
+                query = query.replace(basura, "")
+            query = query.strip()
+            # texto_lower rompe las URLs (mayúsculas importan en los IDs de YouTube):
+            # si el comando original traía una URL, usamos esa, no la versión en minúsculas.
+            url_original = _URL_RE.search(texto)
+            if url_original:
+                query = url_original.group(0)
+            self.widget_signal.emit("Descarga", f"Descargando video: {query}...", "⬇️", 0)
+            threading.Thread(target=self.voice.speak_blocking, args=("Iniciando descarga del video, esto puede tardar.",), daemon=True).start()
+            self.terminal_signal.emit(f">>> [DOWNLOADER] Descargando video: '{query}'...")
+            try:
+                exito, respuesta_sistema = self.media_downloader.descargar_video(
+                    query, on_progreso=lambda pct: self.progress_signal.emit("Descarga", pct)
+                )
+            except Exception as e:
+                exito, respuesta_sistema = False, f"Error al descargar el video: {e}"
+            self.widget_signal.emit("Descarga", respuesta_sistema, "✅" if exito else "❌", 6000)
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        elif any(frase in texto_lower for frase in ["descarga el audio", "descarga la música", "descarga la musica", "descarga mp3", "descarga la canción", "descarga la cancion"]):
+            query = texto_lower
+            for basura in ["descarga el audio de youtube", "descarga el audio de", "descarga la música de", "descarga la musica de", "descarga mp3 de", "descarga la canción de", "descarga la cancion de", "descarga el audio", "descarga la música", "descarga la musica", "descarga mp3", "descarga la canción", "descarga la cancion"]:
+                query = query.replace(basura, "")
+            query = query.strip()
+            url_original = _URL_RE.search(texto)
+            if url_original:
+                query = url_original.group(0)
+            self.widget_signal.emit("Descarga", f"Descargando audio: {query}...", "🎧", 0)
+            threading.Thread(target=self.voice.speak_blocking, args=("Iniciando descarga del audio, esto puede tardar.",), daemon=True).start()
+            self.terminal_signal.emit(f">>> [DOWNLOADER] Descargando audio: '{query}'...")
+            try:
+                exito, respuesta_sistema = self.media_downloader.descargar_audio(
+                    query, on_progreso=lambda pct: self.progress_signal.emit("Descarga", pct)
+                )
+            except Exception as e:
+                exito, respuesta_sistema = False, f"Error al descargar el audio: {e}"
+            self.widget_signal.emit("Descarga", respuesta_sistema, "✅" if exito else "❌", 6000)
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        elif "convierte el archivo" in texto_lower and " a " in texto_lower:
+            resto = texto_lower.replace("convierte el archivo", "").strip()
+            query, formato_destino = resto.rsplit(" a ", 1)
+            self.terminal_signal.emit(f">>> [FILE_PROCESSOR] Convirtiendo '{query.strip()}' a {formato_destino.strip()}...")
+            try:
+                respuesta_sistema = self.file_processor.convertir_archivo(query.strip(), formato_destino.strip())
+            except Exception as e:
+                respuesta_sistema = f"Error al convertir el archivo: {e}"
+            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
+            return
+
+        # ============================================================
+        # 10. SPOTIFY Y YOUTUBE (búsquedas específicas dentro del servicio)
+        # ============================================================
+        elif "spotify" in texto_lower:
+            busqueda = texto_lower.replace("reproduce", "").replace("pon ", "").replace("en spotify", "").replace("spotify", "").strip()
+            self.widget_signal.emit("Spotify", f"Buscando: {busqueda}...", "🎵", 6000)
+            respuesta = self.manos.reproducir_en_spotify(busqueda)
+            self.terminal_signal.emit(f"[KALIX]: {respuesta}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta,), daemon=True).start()
+            return
+
+        elif "youtube" in texto_lower or "reproduce" in texto_lower:
+            busqueda = texto_lower.replace("busca en youtube", "").replace("reproduce", "").replace("pon ", "").replace("en youtube", "").strip()
+            self.widget_signal.emit("YouTube", f"Reproduciendo: {busqueda}", "▶️", 6000)
+            respuesta = self.manos.reproducir_en_youtube(busqueda)
+            self.terminal_signal.emit(f"[KALIX]: {respuesta}")
+            threading.Thread(target=self.voice.speak_blocking, args=(respuesta,), daemon=True).start()
+            return
+
+        # ==========================================
+        # 11. CHAT NORMAL CON LA IA (FALLBACK)
+        # ==========================================
+        # FASE 1.2: ya no se fuerza "gemini". Se usa el proveedor que el
+        # usuario eligió en el Panel de Control, con respaldo automático a los
+        # demás si ese falla.
+        proveedor = self.config.get("IA", "provider") or "gemini"
+        self.terminal_signal.emit(f">>> [SISTEMA] Procesando con IA ({proveedor})...")
+        try:
+            respuesta_ia = self.brain.generate(
+                prompt=texto,
+                provider=proveedor,
+                con_respaldo=bool(self.config.get("IA", "auto_fallback")),
+            )
+            texto_limpio = re.sub(r'[*#_]', '', respuesta_ia)
+            self.terminal_signal.emit(f"[KALIX]: {texto_limpio}")
+            threading.Thread(target=self.voice.speak_blocking, args=(texto_limpio,), daemon=True).start()
+
+            # FASE 5.1: archivamos el turno en la memoria vectorial para que
+            # KALIX pueda recordar de qué se habló en sesiones anteriores.
+            # Va en un hilo aparte porque generar el embedding tarda y no
+            # debe retrasar la respuesta hablada.
+            if self.config.get("IA", "save_history"):
+                threading.Thread(
+                    target=self.brain.memory.guardar_conversacion,
+                    args=(texto, texto_limpio),
+                    daemon=True
+                ).start()
+        except Exception as e:
+            self.terminal_signal.emit(f">>> [ERROR KERNEL]: {str(e)}")
+
+    def procesar_comando_manual(self, texto):
+        """
+        Punto de entrada para comandos escritos desde la barra de texto
+        de la GUI (FASE 6.5). Se procesa en un hilo aparte para no bloquear
+        la GUI ni la escucha de voz -- mismo patron que inyectar_pensamiento
+        para comandos disparados por el Scheduler.
+        """
+        threading.Thread(target=self.procesar_comando, args=(texto, "texto"), daemon=True).start()
+
+
+    def inyectar_pensamiento(self, comando, descripcion, tarea_id):
+        """
+        PUERTO DE INYECCIÓN NEURAL (FASE 5):
+        Recibe comandos autónomos del Scheduler y los procesa en segundo plano
+        sin interrumpir la escucha del micrófono.
+        """
+        self.terminal_signal.emit(f"\n>>> [RELOJ BIOLÓGICO] ⏱️ HORA ALCANZADA: {descripcion}")
+        
+        def procesar_inyeccion():
+            comando_lower = comando.lower().strip()
+            
+            # --- CORRECCIÓN: Ahora entiende la sintaxis "macro:nombre" de tu DB ---
+            if comando_lower.startswith("macro:"):
+                nombre_macro = comando_lower.replace("macro:", "").strip()
+                resultado = self.db.cargar_macro(nombre_macro)
+                
+                if resultado:
+                    eventos = json.loads(resultado[0])
+                    self.terminal_signal.emit(f"[KALIX]: Iniciando secuencia motriz autónoma '{nombre_macro}'...")
+                    self.motor_macros._reproducir(eventos) 
+                else:
+                    self.terminal_signal.emit(f"[KALIX]: ⚠️ Macro '{nombre_macro}' no encontrada.")
+            
+            # Lógica 2: Si el scheduler manda un comando normal (ej: "abre spotify")
+            else:
+                self.terminal_signal.emit(f">>> [SISTEMA] Redirigiendo comando autónomo al núcleo lógico...")
+                try:
+                    # Inyectamos el texto directo al LLM o módulos sin usar voz
+                    respuesta = self.brain.generate(prompt=comando_lower, provider="gemini")
+                    texto_limpio = re.sub(r'[*#_]', '', respuesta)
+                    self.terminal_signal.emit(f"[KALIX]: {texto_limpio}")
+                    self.voice.speak_blocking(texto_limpio)
+                except Exception as e:
+                    self.terminal_signal.emit(f">>> [ERROR KERNEL]: Fallo en tarea programada: {str(e)}")
+                    
+        threading.Thread(target=procesar_inyeccion, daemon=True).start()
+
+    def stop(self):
+        self.running = False
+        self.centinela_activo = False # Para matar el hilo de la cámara
+        self.wait()
