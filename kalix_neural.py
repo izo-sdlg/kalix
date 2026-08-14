@@ -1101,9 +1101,10 @@ class NeuralThread(QThread):
         def auditar():
             reporte = self.auditor.reporte_legible("127.0.0.1")
             resumen = self.auditor.resumen_hablado("127.0.0.1")
-            self.terminal_signal.emit(f"[KALIX (Seguridad)]:\n{reporte}")
-            self.widget_signal.emit("Seguridad", "Auditoría completada", "✅", 5000)
-            self.voice.speak_blocking(resumen)
+            self._responder(
+                f"[KALIX (Seguridad)]:\n{reporte}", resumen,
+                widget=("Seguridad", "Auditoría completada", "✅", 5000),
+                bloqueante=True)
 
         threading.Thread(target=auditar, daemon=True).start()
 
@@ -1113,12 +1114,13 @@ class NeuralThread(QThread):
         def barrer():
             equipos = self.auditor.descubrir_equipos()
             if equipos:
-                self.terminal_signal.emit(
-                    "[KALIX (Red)]: Equipos detectados:\n  " + "\n  ".join(equipos))
-                self.voice.speak_blocking(
-                    f"Encontré {len(equipos)} equipos conectados a tu red.")
+                self._responder(
+                    "[KALIX (Red)]: Equipos detectados:\n  " + "\n  ".join(equipos),
+                    f"Encontré {len(equipos)} equipos conectados a tu red.",
+                    bloqueante=True)
             else:
-                self._responder("[KALIX]: No detecté otros equipos en tu red local.")
+                self._responder("[KALIX]: No detecté otros equipos en tu red local.",
+                                bloqueante=True)
 
         threading.Thread(target=barrer, daemon=True).start()
 
@@ -1138,16 +1140,12 @@ class NeuralThread(QThread):
         estado, mensaje = self.terminal.ejecutar(comando)
 
         icono = {"ok": "💻", "confirmar": "⚠️", "bloqueado": "🛑"}.get(estado, "💻")
-        self.terminal_signal.emit(f"[KALIX (Terminal)]:\n{mensaje}")
-        self.widget_signal.emit("Terminal", f"{estado}: {comando[:40]}", icono, 5000)
 
         # La salida cruda de un comando no se dicta: puede ser enorme.
-        if estado == "ok":
-            self.voice.speak_blocking(
-                "Comando ejecutado. Te dejo la salida en la consola.")
-        else:
-            threading.Thread(target=self.voice.speak_blocking,
-                             args=(mensaje,), daemon=True).start()
+        dictado = ("Comando ejecutado. Te dejo la salida en la consola."
+                   if estado == "ok" else mensaje)
+        self._responder(f"[KALIX (Terminal)]:\n{mensaje}", dictado,
+                        widget=("Terminal", f"{estado}: {comando[:40]}", icono, 5000))
 
     def _h_historial_de_comandos(self, texto, texto_lower):
         self.terminal_signal.emit(f"[KALIX]:\n{self.terminal.ver_historial()}")
@@ -1157,13 +1155,10 @@ class NeuralThread(QThread):
     # ------------------------------------------------------------
     def _h_que_ventanas_tengo(self, texto, texto_lower):
         resumen = self.ui_nativa.resumen_ventanas()
-        self.terminal_signal.emit(f"[KALIX]:\n{resumen}")
-        threading.Thread(
-            target=self.voice.speak_blocking,
-            args=(f"Tienes {len(self.ui_nativa.listar_ventanas())} ventanas "
-                  f"abiertas. Te las listo en pantalla.",),
-            daemon=True
-        ).start()
+        cuantas = len(self.ui_nativa.listar_ventanas())
+        self._responder(
+            f"[KALIX]:\n{resumen}",
+            f"Tienes {cuantas} ventanas abiertas. Te las listo en pantalla.")
 
     def _h_control_de_ventana(self, texto, texto_lower):
         for prefijo, nombre_metodo in PREFIJOS_VENTANA.items():
@@ -1189,9 +1184,9 @@ class NeuralThread(QThread):
 
     def _h_que_hay_en_el_portapapeles(self, texto, texto_lower):
         contenido = self.ui_nativa.leer_portapapeles()
-        self.terminal_signal.emit(f"[KALIX (Portapapeles)]: {contenido}")
-        threading.Thread(target=self.voice.speak_blocking,
-                         args=(contenido[:300],), daemon=True).start()
+        # Se escribe entero pero solo se dictan los primeros 300 caracteres:
+        # el portapapeles puede traer una parrafada.
+        self._responder(f"[KALIX (Portapapeles)]: {contenido}", contenido[:300])
 
     def _h_copia_al_portapapeles(self, texto, texto_lower):
         contenido = texto[len("copia al portapapeles"):].strip()
@@ -1222,10 +1217,8 @@ class NeuralThread(QThread):
         mensaje = coincidencia.group(3).strip()
         canal = "whatsapp" if tipo == "whatsapp" else "correo"
 
-        listo, revision = self.comms.preparar_envio(canal, destino, mensaje)
-        self.terminal_signal.emit(f"[KALIX (Mensajería)]:\n{revision}")
-        threading.Thread(target=self.voice.speak_blocking,
-                         args=(revision,), daemon=True).start()
+        _listo, revision = self.comms.preparar_envio(canal, destino, mensaje)
+        self._responder(f"[KALIX (Mensajería)]:\n{revision}", revision)
 
     def _h_estado_de_mensajeria(self, texto, texto_lower):
         self._responder(f"[KALIX]: {self.comms.estado()}")
@@ -1240,11 +1233,11 @@ class NeuralThread(QThread):
             # En un hilo aparte: run_local_server() se queda esperando a
             # que el usuario complete el consentimiento en el navegador.
             exito, mensaje = self.google.reautorizar()
-            self.terminal_signal.emit(f"[KALIX (Google)]: {mensaje}")
-            self.widget_signal.emit(
-                "Google", "Cuenta conectada" if exito else "Sin autorizar",
-                "✅" if exito else "⚠️", 6000)
-            self.voice.speak_blocking(mensaje)
+            self._responder(
+                f"[KALIX (Google)]: {mensaje}",
+                widget=("Google", "Cuenta conectada" if exito else "Sin autorizar",
+                        "✅" if exito else "⚠️", 6000),
+                bloqueante=True)
 
         threading.Thread(target=autorizar, daemon=True).start()
 
@@ -1376,13 +1369,14 @@ class NeuralThread(QThread):
 
         def descomponer():
             exito, mensaje = self.simplificador.iniciar_guia(tarea)
-            self.widget_signal.emit(
-                "Tareas", "Guía lista" if exito else "No pude dividirla",
-                "✅" if exito else "⚠️", 5000)
             self.terminal_signal.emit(f"[KALIX (Tareas)]: {mensaje}")
             if exito:
                 self.terminal_signal.emit(self.simplificador.ver_todos_los_pasos())
-            self.voice.speak_blocking(mensaje)
+            self._responder(
+                texto_voz=mensaje,
+                widget=("Tareas", "Guía lista" if exito else "No pude dividirla",
+                        "✅" if exito else "⚠️", 5000),
+                bloqueante=True)
 
         threading.Thread(target=descomponer, daemon=True).start()
 
@@ -1445,12 +1439,9 @@ class NeuralThread(QThread):
 
         if not objetivo.endswith(".py"):
             objetivo += ".py"
-        self.terminal_signal.emit(
-            f"[KALIX (DevAgent)]:\n{self.dev_agent.analizar_archivo(objetivo)}")
-        threading.Thread(
-            target=self.voice.speak_blocking,
-            args=(f"Analicé {objetivo}. Te dejo el desglose en la consola.",),
-            daemon=True).start()
+        self._responder(
+            f"[KALIX (DevAgent)]:\n{self.dev_agent.analizar_archivo(objetivo)}",
+            f"Analicé {objetivo}. Te dejo el desglose en la consola.")
 
     def _h_tus_copias_de_seguridad(self, texto, texto_lower):
         self.terminal_signal.emit(f"[KALIX]:\n{self.dev_agent.resumen_backups()}")
@@ -1680,14 +1671,11 @@ class NeuralThread(QThread):
     # Manejadores: modos de entorno
     # ------------------------------------------------------------
     def _h_modo_trabajo(self, texto, texto_lower):
-        self.terminal_signal.emit(
-            ">>> [SISTEMA] 🛡️ Iniciando Protocolo de Concentración...")
-        self.widget_signal.emit(
-            "Modo Trabajo", "Cerrando distracciones. Iniciando IDE.", "💼", 7000)
-        threading.Thread(
-            target=self.voice.speak_blocking,
-            args=("Activando modo trabajo. Preparando tu entorno.",),
-            daemon=True).start()
+        self._responder(
+            ">>> [SISTEMA] 🛡️ Iniciando Protocolo de Concentración...",
+            "Activando modo trabajo. Preparando tu entorno.",
+            widget=("Modo Trabajo", "Cerrando distracciones. Iniciando IDE.",
+                    "💼", 7000))
         try:
             self.terminal_signal.emit(
                 f">>> [SISTEMA] ✅ {self.manos.activar_modo_trabajo()}")
@@ -1697,31 +1685,27 @@ class NeuralThread(QThread):
     def _h_activa_el_centinela(self, texto, texto_lower):
         if not self.centinela_activo:
             self.centinela_activo = True
-            self.widget_signal.emit(
-                "Modo Centinela", "Cámara activa. Pausaré la música si te vas.",
-                "🛡️", 5000)
-            threading.Thread(
-                target=self.voice.speak_blocking,
-                args=("Modo centinela activado. Vigilaré tu presencia.",),
-                daemon=True).start()
+            self._responder(
+                texto_voz="Modo centinela activado. Vigilaré tu presencia.",
+                widget=("Modo Centinela",
+                        "Cámara activa. Pausaré la música si te vas.",
+                        "🛡️", 5000))
             # El hilo de vigilancia aparte, para no congelar a KALIX
             threading.Thread(target=self._sentinel_worker, daemon=True).start()
         else:
             self.centinela_activo = False
-            self.widget_signal.emit(
-                "Modo Centinela", "Vigilancia desactivada.", "🛑", 5000)
-            threading.Thread(target=self.voice.speak_blocking,
-                             args=("Modo centinela desactivado.",),
-                             daemon=True).start()
+            self._responder(
+                texto_voz="Modo centinela desactivado.",
+                widget=("Modo Centinela", "Vigilancia desactivada.", "🛑", 5000))
 
     # ------------------------------------------------------------
     # Manejadores: visión y lectura de pantalla
     # ------------------------------------------------------------
     def _h_mira_mi_pantalla(self, texto, texto_lower):
-        self.terminal_signal.emit(">>> [SISTEMA] 👁️ Activando Nervio Óptico...")
-        self.widget_signal.emit("Visión IA", "Analizando la pantalla...", "👁️", 5000)
-        threading.Thread(target=self.voice.speak_blocking,
-                         args=("Enfocando mi visión.",), daemon=True).start()
+        self._responder(
+            ">>> [SISTEMA] 👁️ Activando Nervio Óptico...",
+            "Enfocando mi visión.",
+            widget=("Visión IA", "Analizando la pantalla...", "👁️", 5000))
         try:
             ruta_imagen = self.vision.capture_screen(1)
             if ruta_imagen:
@@ -1751,11 +1735,9 @@ class NeuralThread(QThread):
         try:
             texto_extraido = self.vision.read_screen(screen_idx)
             if "No detecté" in texto_extraido or "Error" in texto_extraido:
-                self.terminal_signal.emit(f">>> [OCR]: {texto_extraido}")
-                threading.Thread(
-                    target=self.voice.speak_blocking,
-                    args=("No logré encontrar texto legible en la pantalla.",),
-                    daemon=True).start()
+                self._responder(
+                    f">>> [OCR]: {texto_extraido}",
+                    "No logré encontrar texto legible en la pantalla.")
                 return
 
             self.terminal_signal.emit(
@@ -1839,13 +1821,10 @@ class NeuralThread(QThread):
     # Manejadores: agente de desarrollo
     # ------------------------------------------------------------
     def _h_programa_un(self, texto, texto_lower):
-        self.terminal_signal.emit(
-            ">>> [DEV_AGENT] 🟢 Activando modo de desarrollo autónomo...")
-        self.widget_signal.emit("DevAgent", "Programando en entorno seguro...",
-                                "💻", 0)
-        threading.Thread(target=self.voice.speak_blocking,
-                         args=("Activando agente de desarrollo.",),
-                         daemon=True).start()
+        self._responder(
+            ">>> [DEV_AGENT] 🟢 Activando modo de desarrollo autónomo...",
+            "Activando agente de desarrollo.",
+            widget=("DevAgent", "Programando en entorno seguro...", "💻", 0))
         try:
             prompt = (f"Actúa como un desarrollador experto en Python. {texto}. "
                       f"Devuélveme ÚNICAMENTE el código en Python, sin markdown "
@@ -1854,35 +1833,25 @@ class NeuralThread(QThread):
             codigo = self.dev_agent.extract_code(respuesta)
 
             if not codigo:
-                self.terminal_signal.emit(
-                    ">>> [DEV_AGENT] ⚠️ No pude extraer código válido de la respuesta.")
-                self.widget_signal.emit("DevAgent", "No pude extraer código válido.",
-                                        "⚠️", 6000)
-                threading.Thread(
-                    target=self.voice.speak_blocking,
-                    args=("No pude generar código válido para eso.",),
-                    daemon=True).start()
+                self._responder(
+                    ">>> [DEV_AGENT] ⚠️ No pude extraer código válido de la respuesta.",
+                    "No pude generar código válido para eso.",
+                    widget=("DevAgent", "No pude extraer código válido.", "⚠️", 6000))
                 return
 
             ruta = self.dev_agent.save_script(codigo, "script_autonomo.py")
             exito, resultado = self.dev_agent.execute_script(ruta)
 
             if exito:
-                self.terminal_signal.emit(
-                    ">>> [DEV_AGENT] ✅ Ejecución perfecta.\n" + resultado)
-                self.widget_signal.emit("DevAgent", "Script ejecutado con éxito.",
-                                        "✅", 5000)
-                threading.Thread(target=self.voice.speak_blocking,
-                                 args=("Código ejecutado con éxito.",),
-                                 daemon=True).start()
+                self._responder(
+                    ">>> [DEV_AGENT] ✅ Ejecución perfecta.\n" + resultado,
+                    "Código ejecutado con éxito.",
+                    widget=("DevAgent", "Script ejecutado con éxito.", "✅", 5000))
             else:
-                self.terminal_signal.emit(
-                    ">>> [DEV_AGENT] ❌ El script falló al ejecutarse.\n" + resultado)
-                self.widget_signal.emit("DevAgent", "El script falló al ejecutarse.",
-                                        "❌", 6000)
-                threading.Thread(target=self.voice.speak_blocking,
-                                 args=("El script falló al ejecutarse.",),
-                                 daemon=True).start()
+                self._responder(
+                    ">>> [DEV_AGENT] ❌ El script falló al ejecutarse.\n" + resultado,
+                    "El script falló al ejecutarse.",
+                    widget=("DevAgent", "El script falló al ejecutarse.", "❌", 6000))
         except Exception as e:
             self.terminal_signal.emit(f">>> [ERROR DEV]: {str(e)}")
             self.widget_signal.emit("DevAgent", f"Error: {e}", "❌", 6000)
@@ -2158,14 +2127,10 @@ class NeuralThread(QThread):
             "descarga un video de", "descarga video de", "descarga el video",
             "descarga un video", "descarga video"])
 
-        self.widget_signal.emit("Descarga", f"Descargando video: {consulta}...",
-                                "⬇️", 0)
-        threading.Thread(
-            target=self.voice.speak_blocking,
-            args=("Iniciando descarga del video, esto puede tardar.",),
-            daemon=True).start()
-        self.terminal_signal.emit(
-            f">>> [DOWNLOADER] Descargando video: '{consulta}'...")
+        self._responder(
+            f">>> [DOWNLOADER] Descargando video: '{consulta}'...",
+            "Iniciando descarga del video, esto puede tardar.",
+            widget=("Descarga", f"Descargando video: {consulta}...", "⬇️", 0))
 
         try:
             exito, respuesta = self.media_downloader.descargar_video(
@@ -2186,14 +2151,10 @@ class NeuralThread(QThread):
             "descarga el audio", "descarga la música", "descarga la musica",
             "descarga mp3", "descarga la canción", "descarga la cancion"])
 
-        self.widget_signal.emit("Descarga", f"Descargando audio: {consulta}...",
-                                "🎧", 0)
-        threading.Thread(
-            target=self.voice.speak_blocking,
-            args=("Iniciando descarga del audio, esto puede tardar.",),
-            daemon=True).start()
-        self.terminal_signal.emit(
-            f">>> [DOWNLOADER] Descargando audio: '{consulta}'...")
+        self._responder(
+            f">>> [DOWNLOADER] Descargando audio: '{consulta}'...",
+            "Iniciando descarga del audio, esto puede tardar.",
+            widget=("Descarga", f"Descargando audio: {consulta}...", "🎧", 0))
 
         try:
             exito, respuesta = self.media_downloader.descargar_audio(
@@ -2244,13 +2205,27 @@ class NeuralThread(QThread):
     # ============================================================
     # 🗣️ SALIDA UNIFICADA
     # ============================================================
-    def _responder(self, texto_consola, texto_voz=None, widget=None):
-        """
-        Atajo para el patrón que se repite en todo el router: escribir en la
-        consola visual, hablar en un hilo aparte (para no bloquear la escucha)
-        y opcionalmente mostrar un widget.
+    #: Símbolos de formato que se leen fatal en voz alta.
+    _RUIDO_AL_DICTAR = re.compile(r'[*#_`•▸→]')
 
-        widget: (titulo, descripcion, icono, duracion_ms)
+    def _responder(self, texto_consola=None, texto_voz=None, widget=None,
+                   bloqueante=False):
+        """
+        Única salida de KALIX hacia el usuario (FASE 8.1).
+
+        Escribe en la consola visual, habla y opcionalmente muestra un
+        widget. Que todo pase por aquí es lo que permitirá cambiar el
+        dictado a streaming -empezar a hablar en la primera coma en vez de
+        esperar la respuesta entera- tocando un solo sitio.
+
+        texto_consola: qué se escribe. None para hablar sin escribir.
+        texto_voz:     qué se dice, si difiere de lo escrito.
+                       Cadena vacía para escribir sin hablar.
+        widget:        (titulo, descripcion, icono, duracion_ms)
+        bloqueante:    hablar en este hilo en vez de lanzar uno nuevo.
+                       Se usa desde tareas que YA corren en segundo plano:
+                       allí un hilo más solo consigue que el audio se
+                       solape con el paso siguiente.
         """
         if widget:
             self.widget_signal.emit(*widget)
@@ -2258,10 +2233,15 @@ class NeuralThread(QThread):
             self.terminal_signal.emit(texto_consola)
 
         dictado = texto_voz if texto_voz is not None else texto_consola
-        if dictado:
-            # Los símbolos de formato se leen fatal en voz alta.
-            limpio = re.sub(r'[*#_`•▸→]', '', str(dictado))
-            threading.Thread(target=self.voice.speak_blocking, args=(limpio,), daemon=True).start()
+        if not dictado:
+            return
+
+        limpio = self._RUIDO_AL_DICTAR.sub('', str(dictado))
+        if bloqueante:
+            self.voice.speak_blocking(limpio)
+        else:
+            threading.Thread(target=self.voice.speak_blocking,
+                             args=(limpio,), daemon=True).start()
 
     # ============================================================
     # ⚠️ SISTEMA DE CONFIRMACIÓN PARA ACCIONES IRREVERSIBLES
@@ -2346,8 +2326,10 @@ class NeuralThread(QThread):
             elif presente and ausente_previo:
                 self.terminal_signal.emit(">>> [CENTINELA] Usuario regresó. Reanudando multimedia...")
                 pyautogui.press('playpause')
-                self.widget_signal.emit("Modo Centinela", "¡Bienvenido de vuelta! Reanudando sesión.", "👋", 4000)
-                threading.Thread(target=self.voice.speak_blocking, args=("Bienvenido de vuelta, Arquitecto.",), daemon=True).start()
+                self._responder(
+                    texto_voz="Bienvenido de vuelta, Arquitecto.",
+                    widget=("Modo Centinela",
+                            "¡Bienvenido de vuelta! Reanudando sesión.", "👋", 4000))
                 ausente_previo = False
             time.sleep(3)
         self.vision.stop_camera()
@@ -2378,8 +2360,10 @@ class NeuralThread(QThread):
                         # Solo el principio: leer una pantalla entera en voz
                         # alta es interminable y el usuario pierde el hilo.
                         fragmento = texto.strip()[:400]
-                        self.terminal_signal.emit(f">>> [LECTOR] {fragmento}")
-                        self.voice.speak_blocking(fragmento)
+                        # Bloqueante: este bucle ya corre en su propio hilo, y
+                        # tiene que terminar de leer antes de mirar otra vez.
+                        self._responder(f">>> [LECTOR] {fragmento}",
+                                        bloqueante=True)
 
                 primera_pasada = False
             except Exception as e:
@@ -2421,9 +2405,10 @@ class NeuralThread(QThread):
                 resultado = funcion()
             except Exception as e:
                 resultado = f"No pude completar la tarea académica: {e}"
-            self.widget_signal.emit("Modo Estudiante", f"{etiqueta} listo", "✅", 5000)
-            self.terminal_signal.emit(f"[KALIX (Estudiante)]:\n{resultado}")
-            self.voice.speak_blocking(re.sub(r'[*#_`]', '', resultado))
+            self._responder(
+                f"[KALIX (Estudiante)]:\n{resultado}",
+                widget=("Modo Estudiante", f"{etiqueta} listo", "✅", 5000),
+                bloqueante=True)
 
         threading.Thread(target=ejecutar, daemon=True).start()
 
@@ -2445,15 +2430,17 @@ class NeuralThread(QThread):
 
         if origen == "voz":
             if self.modo_silencio:
-                if any(frase in texto_lower for frase in ["kalix despierta", "vuelve a escuchar", "actívate", "reanudar escucha"]):
+                if any(f in texto_lower for f in ["kalix despierta", "vuelve a escuchar",
+                                                  "actívate", "reanudar escucha"]):
                     self.modo_silencio = False
-                    self.terminal_signal.emit(">>> [KALIX]: 🟢 Sistema reactivado.")
-                    threading.Thread(target=self.voice.speak_blocking, args=("Sistemas en línea, te escucho.",), daemon=True).start()
+                    self._responder(">>> [KALIX]: 🟢 Sistema reactivado.",
+                                    "Sistemas en línea, te escucho.")
                 return
-            if any(frase in texto_lower for frase in ["deja de escuchar", "modo silencio", "suspender escucha", "vete a dormir"]):
+            if any(f in texto_lower for f in ["deja de escuchar", "modo silencio",
+                                              "suspender escucha", "vete a dormir"]):
                 self.modo_silencio = True
-                self.terminal_signal.emit(">>> [KALIX]: 🔴 Modo Silencio ACTIVADO.")
-                threading.Thread(target=self.voice.speak_blocking, args=("Micrófono silenciado.",), daemon=True).start()
+                self._responder(">>> [KALIX]: 🔴 Modo Silencio ACTIVADO.",
+                                "Micrófono silenciado.")
                 return
 
         self.terminal_signal.emit(f"[USER]: {texto}")
@@ -2465,10 +2452,12 @@ class NeuralThread(QThread):
         # tabla esté mal, y mata el proceso en vez de devolver una respuesta.
         if any(c in texto_lower for c in ["apágate", "apagar sistema",
                                           "desconéctate", "cierra el sistema"]):
-            self.terminal_signal.emit(
-                ">>> [SISTEMA] ⚠️ Iniciando secuencia de apagado...")
-            self.voice.speak_blocking(
-                "Desconectando sistemas centrales. Hasta luego, Arquitecto.")
+            # Bloqueante y no en un hilo: si no, os._exit() mata el proceso
+            # antes de que dé tiempo a decir nada.
+            self._responder(
+                ">>> [SISTEMA] ⚠️ Iniciando secuencia de apagado...",
+                "Desconectando sistemas centrales. Hasta luego, Arquitecto.",
+                bloqueante=True)
             # Se libera el hardware antes de morir.
             self.centinela_activo = False
             self.vision.stop_camera()
@@ -2555,9 +2544,9 @@ class NeuralThread(QThread):
                 try:
                     # Inyectamos el texto directo al LLM o módulos sin usar voz
                     respuesta = self.brain.generate(prompt=comando_lower, provider="gemini")
-                    texto_limpio = re.sub(r'[*#_]', '', respuesta)
-                    self.terminal_signal.emit(f"[KALIX]: {texto_limpio}")
-                    self.voice.speak_blocking(texto_limpio)
+                    # Bloqueante: procesar_inyeccion ya corre en su propio hilo.
+                    self._responder(f"[KALIX]: {re.sub(r'[*#_]', '', respuesta)}",
+                                    bloqueante=True)
                 except Exception as e:
                     self.terminal_signal.emit(f">>> [ERROR KERNEL]: Fallo en tarea programada: {str(e)}")
                     
