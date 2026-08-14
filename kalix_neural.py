@@ -2467,7 +2467,15 @@ class NeuralThread(QThread):
         intencion = self.registro.resolver(texto_lower, origen=origen)
         if intencion:
             self.ultima_intencion = intencion.id
-            intencion.handler(texto, texto_lower)
+            try:
+                intencion.handler(texto, texto_lower)
+            except Exception as e:
+                # Un manejador que revienta no puede llevarse por delante el
+                # hilo de escucha: sin esto, un fallo en una sola intención
+                # deja a KALIX sordo hasta reiniciarlo.
+                self._responder(
+                    f">>> [ERROR] La intención '{intencion.id}' falló: {e}",
+                    "Algo falló al ejecutar ese comando.")
             return
 
         # --- Salida por defecto: nadie la reclamó, va a la IA ---

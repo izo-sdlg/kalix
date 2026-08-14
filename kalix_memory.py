@@ -76,9 +76,11 @@ class MemoryBank:
         if not pregunta or not respuesta:
             return False, "Turno vacío, no se archiva."
 
-        # No archivamos los mensajes de error del propio sistema.
-        if respuesta.strip().startswith("[Error"):
-            return False, "Respuesta con error, no se archiva."
+        # Aquí había un filtro que descartaba lo que empezara por "[Error",
+        # porque los fallos del router llegaban disfrazados de respuesta.
+        # Desde la FASE 8.2 el router lanza una excepción, así que a esta
+        # función ya solo llegan respuestas de verdad — y el filtro se
+        # habría comido una legítima que empezara con esa palabra.
 
         respuesta_limpia = respuesta.strip()
         if len(respuesta_limpia) > limite_respuesta:
