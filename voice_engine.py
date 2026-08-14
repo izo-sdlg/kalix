@@ -9,6 +9,7 @@ import uuid  # <--- NUEVO: Para generar nombres de archivo únicos
 import threading # NUEVO: Para evitar colisiones de voz
 import glob      # NUEVO: Para encontrar archivos basura
 
+import wake_word  # FASE 8.5: palabra de activación en local
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
 
 class VoiceEngine:
@@ -74,6 +75,12 @@ class VoiceEngine:
         self._whisper = None
         self._whisper_lock = threading.Lock()
         self._whisper_roto = False  # si falla una vez, no se reintenta en bucle
+
+        # FASE 8.5: puerta de la palabra de activación. Apagada por defecto:
+        # encenderla cambia cómo se le habla a KALIX y eso lo decide el
+        # usuario, no una actualización.
+        self.palabra_clave_activa = False
+        self._detector_palabra = None
 
         # Aplicamos las preferencias del usuario (si las hay)
         if config is not None:
@@ -141,6 +148,8 @@ class VoiceEngine:
             self.motor_stt = motor
             self.whisper_modelo = modelo
             self.whisper_computo = computo
+
+            self._aplicar_palabra_clave(config)
         except Exception as e:
             print(f"[VOICE ENGINE] ⚠️ No pude aplicar la configuración de voz: {e}")
 
@@ -460,9 +469,75 @@ class VoiceEngine:
 
         return self.recognizer.recognize_google(audio, language="es-ES")
 
+    # ==========================================================
+    # 👂 PALABRA DE ACTIVACIÓN (FASE 8.5)
+    # ==========================================================
+    def _aplicar_palabra_clave(self, config):
+        """
+        Monta o desmonta la puerta según el Panel de Control.
+
+        El detector se crea aquí pero su modelo se carga en la primera
+        escucha, igual que Whisper: pulsar Guardar no debe congelar la
+        ventana de ajustes mientras se descarga un modelo.
+        """
+        activa = bool(config.get("Voice", "palabra_clave_activa"))
+        modelo = config.get("Voice", "palabra_clave_modelo") or "hey_jarvis"
+        umbral = float(config.get("Voice", "palabra_clave_umbral") or 0.5)
+        umbral_vad = float(config.get("Voice", "palabra_clave_vad") or 0.5)
+
+        self.palabra_clave_activa = activa
+        if not activa:
+            self._detector_palabra = None
+            return
+
+        actual = self._detector_palabra
+        if (actual is None or actual.modelo != modelo
+                or actual.umbral != umbral or actual.umbral_vad != umbral_vad):
+            self._detector_palabra = wake_word.DetectorPalabraClave(
+                modelo=modelo, umbral=umbral, umbral_vad=umbral_vad)
+
+
+    def _esperar_palabra_clave(self, source, limite_segundos=1.0):
+        """
+        Retiene el micrófono hasta oír la palabra, o hasta agotar el plazo.
+
+        El plazo es corto a propósito: quien llama está en un bucle que
+        vigila si KALIX sigue vivo, y con una espera larga tardaría todo
+        eso en enterarse de que hay que apagarse.
+
+        Devuelve True si se puede pasar al reconocimiento.
+        """
+        if not self.palabra_clave_activa:
+            return True
+
+        detector = self._detector_palabra
+        if detector is None or not detector.disponible:
+            return True  # sin detector no hay puerta; mejor eso que sordo
+
+        fin = time.time() + limite_segundos
+        while time.time() < fin:
+            try:
+                fotograma = source.stream.read(wake_word.MUESTRAS_POR_FOTOGRAMA)
+            except Exception:
+                return True  # si no se puede leer, no se bloquea la escucha
+
+            if detector.escuchar(fotograma):
+                detector.reiniciar()
+                # Si estaba hablando, decir la palabra es pedirle que calle.
+                if self.is_speaking:
+                    self.stop_audio()
+                print("[PALABRA CLAVE] 🟢 Despierto.")
+                return True
+
+        return False
+
     def listen(self, continuous=False):
         """Escucha con Full-Duplex y Filtro Acústico V4 (anti-eco reforzado)."""
         with self.microphone as source:
+            # La puerta va antes de todo: si no ha sonado la palabra, no se
+            # graba ni se transcribe nada.
+            if not self._esperar_palabra_clave(source):
+                return ""
             if not continuous:
                 self.recognizer.adjust_for_ambient_noise(source, duration=0.5)
             
