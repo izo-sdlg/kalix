@@ -23,7 +23,9 @@ RAIZ = Path(__file__).resolve().parent.parent
 ORIGEN = RAIZ / "kalix_neural.py"
 DESTINO = Path(__file__).parent / "inventario_intenciones.json"
 
-DESPACHADORES = ("procesar_comando", "_despachar_modulos_nuevos")
+# _despachar_modulos_nuevos ya no está: sus 49 ramas viven en el registro
+# de intenciones desde el Paso 2. Solo queda una cascada por migrar.
+DESPACHADORES = ("procesar_comando",)
 
 # Ramas cuya condición no tiene literales de los que sacar un nombre.
 # La clave es la primera línea del cuerpo.
@@ -55,9 +57,8 @@ NOMBRES_MANUALES = {
 # son cuerpos de una o dos líneas que se ejecutan casi siempre, así que por
 # "rango más estrecho" le ganarían a la rama de verdad.
 EXCLUIDAS = (
-    "texto_lower.startswith('kalix ')",              # quita el prefijo
-    "self._despachar_modulos_nuevos(texto, texto_lower)",
-    "intencion",                                     # consulta al registro
+    "texto_lower.startswith('kalix ')",  # quita el prefijo
+    "intencion",                         # consulta al registro
 )
 
 # Envoltorios: no son intenciones, pero dentro llevan intenciones anidadas

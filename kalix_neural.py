@@ -421,6 +421,174 @@ class NeuralThread(QThread):
                         "estas conectado a google"],
                 descripcion="Informa del estado de la conexión con Google.",
             ),
+
+            # --- Modo estudiante ---
+            Intencion(
+                id="activa_el_modo_estudiante",
+                prioridad=2550,
+                handler=self._h_activa_el_modo_estudiante,
+                frases=["activa el modo estudiante", "modo estudiante",
+                        "activa modo estudiante", "desactiva el modo estudiante"],
+                descripcion="Enciende o apaga la suite académica.",
+            ),
+            Intencion(
+                id="parafrasea",
+                prioridad=2560,
+                handler=self._h_parafrasea,
+                modo="empieza",
+                frases=["parafrasea", "reescribe"],
+                descripcion="Reescribe un texto con otras palabras.",
+            ),
+            Intencion(
+                id="resume_texto",
+                prioridad=2570,
+                handler=self._h_resume_texto,
+                modo="empieza",
+                frases=["resume", "resúmeme", "resumeme"],
+                excluye=["archivo"],  # "resume el archivo X" es otra intención
+                descripcion="Resume un texto o lo que hay en pantalla.",
+            ),
+            Intencion(
+                id="explicame",
+                prioridad=2580,
+                handler=self._h_explicame,
+                modo="empieza",
+                frases=["explícame", "explicame", "explica"],
+                descripcion="Explica un tema, con nivel adaptable.",
+            ),
+            Intencion(
+                id="genera_un_cuestionario",
+                prioridad=2590,
+                handler=self._h_genera_un_cuestionario,
+                frases=["genera un cuestionario", "hazme preguntas",
+                        "genera preguntas", "hazme un cuestionario"],
+                descripcion="Genera preguntas de repaso desde la pantalla.",
+            ),
+            Intencion(
+                id="resuelve_paso_a_paso",
+                prioridad=2600,
+                handler=self._h_resuelve_paso_a_paso,
+                frases=["resuelve paso a paso", "resuélvelo paso a paso",
+                        "resuelve este ejercicio"],
+                descripcion="Resuelve un problema mostrando el razonamiento.",
+            ),
+            Intencion(
+                id="traduce",
+                prioridad=2610,
+                handler=self._h_traduce,
+                modo="empieza",
+                frases=["traduce", "tradúceme"],
+                descripcion="Traduce un texto o la pantalla a otro idioma.",
+            ),
+            Intencion(
+                id="genera_una_cita",
+                prioridad=2620,
+                handler=self._h_genera_una_cita,
+                frases=["genera una cita", "cita en apa", "hazme una cita",
+                        "referencia bibliográfica", "referencia bibliografica"],
+                descripcion="Genera una referencia bibliográfica.",
+            ),
+
+            # --- Simplificador de tareas ---
+            Intencion(
+                id="simplifica_la_tarea",
+                prioridad=2630,
+                handler=self._h_simplifica_la_tarea,
+                frases=["simplifica la tarea", "ayúdame a organizar",
+                        "ayudame a organizar", "divide la tarea",
+                        "por dónde empiezo", "por donde empiezo",
+                        "descompón la tarea", "descompon la tarea"],
+                descripcion="Descompone una tarea grande en pasos guiados.",
+            ),
+            # Las dos condiciones se exigen a la vez: que haya una guía en
+            # curso Y que la frase sea de navegación. Con la guía activa pero
+            # otra frase cualquiera, el original NO consumía el comando y lo
+            # dejaba seguir; declararlo solo por estado se lo tragaría todo.
+            Intencion(
+                id="simplificador_en_curso",
+                prioridad=2640,
+                handler=self._h_simplificador_en_curso,
+                condicion=lambda t: bool(self.simplificador.activa),
+                frases=["siguiente paso", "siguiente", "ya lo hice", "listo el paso",
+                        "paso anterior", "vuelve atrás", "vuelve atras", "el anterior",
+                        "repite el paso", "repíteme el paso", "repiteme el paso",
+                        "cuál era el paso", "cómo voy", "como voy", "cuánto falta",
+                        "cuanto falta", "cancela la tarea", "deja la tarea",
+                        "termina la guía", "termina la guia"],
+                descripcion="Navega por los pasos de la guía de tarea en curso.",
+            ),
+
+            # --- Lector continuo ---
+            Intencion(
+                id="lectura_continua",
+                prioridad=2650,
+                handler=self._h_lectura_continua,
+                frases=["lectura continua", "lee la pantalla continuamente",
+                        "activa el lector continuo", "modo lector"],
+                descripcion="Enciende o apaga la lectura de pantalla en bucle.",
+            ),
+            Intencion(
+                id="deten_el_lector",
+                prioridad=2660,
+                handler=self._h_deten_el_lector,
+                frases=["detén el lector", "deten el lector", "para de leer",
+                        "desactiva el lector"],
+                descripcion="Detiene el lector continuo.",
+            ),
+
+            # --- Auto-edición y código propio ---
+            Intencion(
+                id="analiza_tu_codigo",
+                prioridad=2670,
+                handler=self._h_analiza_tu_codigo,
+                frases=["analiza tu código", "analiza tu codigo",
+                        "analiza el archivo de código", "analiza el modulo",
+                        "analiza el módulo"],
+                descripcion="Analiza un módulo del propio KALIX.",
+            ),
+            Intencion(
+                id="tus_copias_de_seguridad",
+                prioridad=2680,
+                handler=self._h_tus_copias_de_seguridad,
+                frases=["tus copias de seguridad", "backups de código",
+                        "backups de codigo", "qué respaldos tienes",
+                        "que respaldos tienes"],
+                descripcion="Lista las copias de seguridad del código.",
+            ),
+            Intencion(
+                id="restaura_el_archivo",
+                prioridad=2690,
+                handler=self._h_restaura_el_archivo,
+                modo="empieza",
+                frases=["restaura el archivo"],
+                descripcion="Restaura un módulo desde su copia. Pide confirmación.",
+            ),
+
+            # --- Memoria a largo plazo ---
+            Intencion(
+                id="que_recuerdas",
+                prioridad=2700,
+                handler=self._h_que_recuerdas,
+                frases=["qué recuerdas", "que recuerdas", "estado de tu memoria",
+                        "cuánto recuerdas", "cuanto recuerdas"],
+                descripcion="Resume el estado de la memoria a largo plazo.",
+            ),
+            Intencion(
+                id="olvida_que",
+                prioridad=2710,
+                handler=self._h_olvida_que,
+                modo="empieza",
+                frases=["olvida que", "olvida lo de", "borra el recuerdo"],
+                descripcion="Borra el recuerdo más parecido a lo indicado.",
+            ),
+            Intencion(
+                id="borra_el_historial_de_conversaciones",
+                prioridad=2720,
+                handler=self._h_borra_el_historial_de_conversaciones,
+                frases=["borra el historial de conversaciones",
+                        "olvida nuestras conversaciones", "limpia el historial"],
+                descripcion="Borra el historial de charla. Pide confirmación.",
+            ),
         ])
 
     # ------------------------------------------------------------
@@ -657,6 +825,242 @@ class NeuralThread(QThread):
     def _h_estado_de_google(self, texto, texto_lower):
         self._responder(f"[KALIX]: {self.google.estado_conexion()}")
 
+    # ------------------------------------------------------------
+    # Manejadores: modo estudiante
+    # ------------------------------------------------------------
+    @staticmethod
+    def _recortar_prefijo(texto, texto_lower, prefijos, por_defecto=None):
+        """
+        Quita del texto original el prefijo que lo disparó.
+
+        Se busca sobre texto_lower (para no fallar por acentos ni mayúsculas)
+        pero se recorta sobre texto, que es el que conserva el contenido tal
+        como lo dijo el usuario.
+        """
+        for prefijo in prefijos:
+            if texto_lower.startswith(prefijo):
+                return texto[len(prefijo):].strip()
+        return texto if por_defecto is None else por_defecto
+
+    def _h_activa_el_modo_estudiante(self, texto, texto_lower):
+        mensaje = (self.estudiante.desactivar() if "desactiva" in texto_lower
+                   else self.estudiante.alternar())
+        icono = "🎓" if self.estudiante.activo else "📴"
+        self._responder(f"[KALIX]: {mensaje}",
+                        widget=("Modo Estudiante", mensaje, icono, 6000))
+
+    def _h_parafrasea(self, texto, texto_lower):
+        contenido = self._recortar_prefijo(
+            texto, texto_lower,
+            ["parafrasea esto", "parafrasea", "reescribe esto", "reescribe"])
+        desde_pantalla = not contenido or "la pantalla" in texto_lower
+        self._trabajo_academico(
+            "Parafraseando",
+            lambda: self.estudiante.parafrasear(
+                texto=None if desde_pantalla else contenido,
+                desde_pantalla=desde_pantalla)
+        )
+
+    def _h_resume_texto(self, texto, texto_lower):
+        contenido = self._recortar_prefijo(
+            texto, texto_lower,
+            ["resúmeme esto", "resumeme esto", "resume esto", "resúmeme",
+             "resumeme", "resume"])
+        desde_pantalla = not contenido or "la pantalla" in texto_lower
+        self._trabajo_academico(
+            "Resumiendo",
+            lambda: self.estudiante.resumir(
+                texto=None if desde_pantalla else contenido,
+                desde_pantalla=desde_pantalla)
+        )
+
+    def _h_explicame(self, texto, texto_lower):
+        tema = self._recortar_prefijo(
+            texto, texto_lower, ["explícame", "explicame", "explica"])
+        nivel = "niño" if any(
+            f in texto_lower for f in
+            ["como si fuera un niño", "como a un niño", "simple"]) else "medio"
+        self._trabajo_academico(
+            "Explicando", lambda: self.estudiante.explicar(tema, nivel))
+
+    def _h_genera_un_cuestionario(self, texto, texto_lower):
+        self._trabajo_academico(
+            "Cuestionario",
+            lambda: self.estudiante.generar_cuestionario(desde_pantalla=True)
+        )
+
+    def _h_resuelve_paso_a_paso(self, texto, texto_lower):
+        problema = texto
+        for basura in ["resuelve paso a paso", "resuélvelo paso a paso",
+                       "resuelve este ejercicio"]:
+            if basura in texto_lower:
+                problema = texto_lower.split(basura, 1)[1].strip()
+                break
+        self._trabajo_academico(
+            "Resolviendo",
+            lambda: self.estudiante.resolver_paso_a_paso(problema))
+
+    def _h_traduce(self, texto, texto_lower):
+        resto = self._recortar_prefijo(
+            texto, texto_lower, ["tradúceme", "traduce"])
+
+        idioma = "inglés"
+        coincidencia = re.search(
+            r'\ba[l]?\s+(inglés|ingles|francés|frances|alemán|aleman|'
+            r'portugués|portugues|italiano|japonés|japones)\b', texto_lower)
+        if coincidencia:
+            idioma = coincidencia.group(1)
+            resto = re.sub(r'\ba[l]?\s+' + coincidencia.group(1) + r'\b', '',
+                           resto, flags=re.IGNORECASE).strip()
+
+        desde_pantalla = not resto
+        self._trabajo_academico(
+            "Traduciendo",
+            lambda: self.estudiante.traducir(
+                texto=None if desde_pantalla else resto, idioma=idioma,
+                desde_pantalla=desde_pantalla)
+        )
+
+    def _h_genera_una_cita(self, texto, texto_lower):
+        datos = texto
+        for basura in ["genera una cita de", "genera una cita", "cita en apa de",
+                       "cita en apa", "hazme una cita de", "hazme una cita"]:
+            if basura in texto_lower:
+                datos = texto_lower.split(basura, 1)[1].strip()
+                break
+        self._trabajo_academico(
+            "Cita", lambda: self.estudiante.generar_cita(datos))
+
+    # ------------------------------------------------------------
+    # Manejadores: simplificación de tareas
+    # ------------------------------------------------------------
+    def _h_simplifica_la_tarea(self, texto, texto_lower):
+        tarea = texto
+        for basura in ["simplifica la tarea de", "simplifica la tarea",
+                       "ayúdame a organizar", "ayudame a organizar",
+                       "divide la tarea de", "divide la tarea",
+                       "descompón la tarea de", "descompon la tarea de",
+                       "por dónde empiezo con", "por donde empiezo con",
+                       "por dónde empiezo", "por donde empiezo"]:
+            if basura in texto_lower:
+                tarea = texto_lower.split(basura, 1)[1].strip()
+                break
+
+        self.widget_signal.emit("Tareas", "Dividiendo en pasos...", "🧩", 0)
+
+        def descomponer():
+            exito, mensaje = self.simplificador.iniciar_guia(tarea)
+            self.widget_signal.emit(
+                "Tareas", "Guía lista" if exito else "No pude dividirla",
+                "✅" if exito else "⚠️", 5000)
+            self.terminal_signal.emit(f"[KALIX (Tareas)]: {mensaje}")
+            if exito:
+                self.terminal_signal.emit(self.simplificador.ver_todos_los_pasos())
+            self.voice.speak_blocking(mensaje)
+
+        threading.Thread(target=descomponer, daemon=True).start()
+
+    def _h_simplificador_en_curso(self, texto, texto_lower):
+        t = texto_lower
+        if any(f in t for f in ["siguiente paso", "siguiente", "ya lo hice",
+                                "listo el paso"]):
+            self._responder(f"[KALIX]: {self.simplificador.siguiente_paso()}")
+        elif any(f in t for f in ["paso anterior", "vuelve atrás", "vuelve atras",
+                                  "el anterior"]):
+            self._responder(f"[KALIX]: {self.simplificador.paso_anterior()}")
+        elif any(f in t for f in ["repite el paso", "repíteme el paso",
+                                  "repiteme el paso", "cuál era el paso"]):
+            self._responder(f"[KALIX]: {self.simplificador.repetir_paso()}")
+        elif any(f in t for f in ["cómo voy", "como voy", "cuánto falta",
+                                  "cuanto falta"]):
+            self._responder(f"[KALIX]: {self.simplificador.progreso()}")
+        elif any(f in t for f in ["cancela la tarea", "deja la tarea",
+                                  "termina la guía", "termina la guia"]):
+            self.simplificador.finalizar()
+            self._responder("[KALIX]: Guía de tarea cerrada.")
+
+    # ------------------------------------------------------------
+    # Manejadores: lector continuo
+    # ------------------------------------------------------------
+    def _h_lectura_continua(self, texto, texto_lower):
+        if not self.lector_continuo_activo:
+            self.lector_continuo_activo = True
+            self._responder(
+                ">>> [LECTOR CONTINUO] 📖 Activado.",
+                "Lector continuo activado. Te leeré la pantalla cada vez que cambie.",
+                widget=("Lector Continuo", "Vigilando cambios en pantalla", "📖", 5000)
+            )
+            threading.Thread(target=self._lector_continuo_worker, daemon=True).start()
+        else:
+            self.lector_continuo_activo = False
+            self._responder(">>> [LECTOR CONTINUO] ⏹️ Desactivado.",
+                            "Lector continuo desactivado.")
+
+    def _h_deten_el_lector(self, texto, texto_lower):
+        self.lector_continuo_activo = False
+        self._responder("[KALIX]: Lector continuo detenido.")
+
+    # ------------------------------------------------------------
+    # Manejadores: auto-edición y código propio
+    # ------------------------------------------------------------
+    def _h_analiza_tu_codigo(self, texto, texto_lower):
+        objetivo = ""
+        for basura in ["analiza tu código", "analiza tu codigo",
+                       "analiza el módulo", "analiza el modulo"]:
+            if basura in texto_lower:
+                objetivo = texto_lower.split(basura, 1)[1].strip()
+                break
+
+        if not objetivo:
+            self._responder(
+                "[KALIX]: Dime qué módulo quieres que analice, por ejemplo "
+                "'analiza el módulo voice_engine'.")
+            return
+
+        if not objetivo.endswith(".py"):
+            objetivo += ".py"
+        self.terminal_signal.emit(
+            f"[KALIX (DevAgent)]:\n{self.dev_agent.analizar_archivo(objetivo)}")
+        threading.Thread(
+            target=self.voice.speak_blocking,
+            args=(f"Analicé {objetivo}. Te dejo el desglose en la consola.",),
+            daemon=True).start()
+
+    def _h_tus_copias_de_seguridad(self, texto, texto_lower):
+        self.terminal_signal.emit(f"[KALIX]:\n{self.dev_agent.resumen_backups()}")
+
+    def _h_restaura_el_archivo(self, texto, texto_lower):
+        objetivo = texto_lower[len("restaura el archivo"):].strip()
+        if not objetivo.endswith(".py"):
+            objetivo += ".py"
+        self._pedir_confirmacion(
+            f"Voy a restaurar {objetivo} desde su última copia de seguridad",
+            lambda: self.dev_agent.restaurar_backup(objetivo)[1]
+        )
+
+    # ------------------------------------------------------------
+    # Manejadores: memoria a largo plazo
+    # ------------------------------------------------------------
+    def _h_que_recuerdas(self, texto, texto_lower):
+        self._responder(f"[KALIX]: {self.brain.memory.estadisticas()}")
+
+    def _h_olvida_que(self, texto, texto_lower):
+        dato = texto_lower
+        for basura in ["olvida que", "olvida lo de", "borra el recuerdo de",
+                       "borra el recuerdo"]:
+            if texto_lower.startswith(basura):
+                dato = texto_lower[len(basura):].strip()
+                break
+        exito, mensaje = self.brain.memory.olvidar(dato)
+        self._responder(f"[KALIX]: {mensaje}")
+
+    def _h_borra_el_historial_de_conversaciones(self, texto, texto_lower):
+        self._pedir_confirmacion(
+            "Voy a borrar todo el historial de conversaciones (los datos que "
+            "me pediste guardar se conservan)",
+            lambda: self.brain.memory.limpiar_conversaciones()[1]
+        )
+
     def _coincide_intencion(self, texto, palabras_clave):
         for raiz in palabras_clave:
             if not re.search(r'\b' + re.escape(raiz) + r'\w*\b', texto):
@@ -829,266 +1233,6 @@ class NeuralThread(QThread):
             texto = self.voice.listen(continuous=True)
             if texto and len(texto.strip()) > 2:
                 self.procesar_comando(texto, origen="voz")
-
-
-    # ============================================================
-    # 🆕 DESPACHADOR DE LOS MÓDULOS NUEVOS (Fases 3, 4, 5 y 7)
-    # ============================================================
-    def _despachar_modulos_nuevos(self, texto, texto_lower):
-        """
-        Atiende los comandos de los módulos añadidos.
-        Devuelve True si consumió el comando, False para dejarlo seguir
-        hacia el resto del router.
-
-        Todas las comparaciones usan frases específicas ("apaga el equipo",
-        "cierra la ventana de") en lugar de verbos sueltos, para no robarle
-        comandos a los módulos que ya existían (IoT usa "apaga la luz",
-        SystemController usa "cierra spotify").
-        """
-        t = texto_lower
-
-        # NOTA (FASE 8.0): la confirmación y la cancelación ya no están aquí.
-        # Viven en el registro de intenciones, que se consulta antes de
-        # llamar a esta función. Ver _construir_registro().
-
-        # --------------------------------------------------------
-        # ⚙️ FASE 2: COMPUTER SETTINGS (control contextual del PC)
-        # --------------------------------------------------------
-        # NOTA (FASE 8.0): energía, sesión, captura, batería y wifi también
-        # están ya en el registro de intenciones.
-
-        # NOTA (FASE 8.0): diagnóstico, red, terminal, ventanas,
-        # portapapeles, mensajería y Google están ya en el registro.
-
-        # --------------------------------------------------------
-        # 🎓 FASE 3.5: MODO ESTUDIANTE
-        # --------------------------------------------------------
-        if any(f in t for f in ["activa el modo estudiante", "modo estudiante", "activa modo estudiante",
-                                "desactiva el modo estudiante"]):
-            mensaje = self.estudiante.desactivar() if "desactiva" in t else self.estudiante.alternar()
-            icono = "🎓" if self.estudiante.activo else "📴"
-            self._responder(f"[KALIX]: {mensaje}", widget=("Modo Estudiante", mensaje, icono, 6000))
-            return True
-
-        if t.startswith(("parafrasea", "reescribe")):
-            contenido = texto
-            for basura in ["parafrasea esto", "parafrasea", "reescribe esto", "reescribe"]:
-                if texto_lower.startswith(basura):
-                    contenido = texto[len(basura):].strip()
-                    break
-            desde_pantalla = not contenido or "la pantalla" in t
-            self._trabajo_academico(
-                "Parafraseando",
-                lambda: self.estudiante.parafrasear(
-                    texto=None if desde_pantalla else contenido, desde_pantalla=desde_pantalla
-                )
-            )
-            return True
-
-        if t.startswith(("resume", "resúmeme", "resumeme")) and "archivo" not in t:
-            contenido = texto
-            for basura in ["resúmeme esto", "resumeme esto", "resume esto", "resúmeme", "resumeme", "resume"]:
-                if texto_lower.startswith(basura):
-                    contenido = texto[len(basura):].strip()
-                    break
-            desde_pantalla = not contenido or "la pantalla" in t
-            self._trabajo_academico(
-                "Resumiendo",
-                lambda: self.estudiante.resumir(
-                    texto=None if desde_pantalla else contenido, desde_pantalla=desde_pantalla
-                )
-            )
-            return True
-
-        if t.startswith(("explícame", "explicame", "explica")):
-            for basura in ["explícame", "explicame", "explica"]:
-                if texto_lower.startswith(basura):
-                    tema = texto[len(basura):].strip()
-                    break
-            nivel = "niño" if any(f in t for f in ["como si fuera un niño", "como a un niño", "simple"]) else "medio"
-            self._trabajo_academico("Explicando", lambda: self.estudiante.explicar(tema, nivel))
-            return True
-
-        if any(f in t for f in ["genera un cuestionario", "hazme preguntas", "genera preguntas",
-                                "hazme un cuestionario"]):
-            self._trabajo_academico(
-                "Cuestionario",
-                lambda: self.estudiante.generar_cuestionario(desde_pantalla=True)
-            )
-            return True
-
-        if any(f in t for f in ["resuelve paso a paso", "resuélvelo paso a paso", "resuelve este ejercicio"]):
-            for basura in ["resuelve paso a paso", "resuélvelo paso a paso", "resuelve este ejercicio"]:
-                if basura in texto_lower:
-                    problema = texto_lower.split(basura, 1)[1].strip()
-                    break
-            self._trabajo_academico("Resolviendo", lambda: self.estudiante.resolver_paso_a_paso(problema))
-            return True
-
-        if t.startswith(("traduce", "tradúceme")):
-            for basura in ["tradúceme", "traduce"]:
-                if texto_lower.startswith(basura):
-                    resto = texto[len(basura):].strip()
-                    break
-            idioma = "inglés"
-            coincidencia_idioma = re.search(r'\ba[l]?\s+(inglés|ingles|francés|frances|alemán|aleman|portugués|portugues|italiano|japonés|japones)\b', texto_lower)
-            if coincidencia_idioma:
-                idioma = coincidencia_idioma.group(1)
-                resto = re.sub(r'\ba[l]?\s+' + coincidencia_idioma.group(1) + r'\b', '', resto, flags=re.IGNORECASE).strip()
-            desde_pantalla = not resto
-            self._trabajo_academico(
-                "Traduciendo",
-                lambda: self.estudiante.traducir(
-                    texto=None if desde_pantalla else resto, idioma=idioma, desde_pantalla=desde_pantalla
-                )
-            )
-            return True
-
-        if any(f in t for f in ["genera una cita", "cita en apa", "hazme una cita", "referencia bibliográfica",
-                                "referencia bibliografica"]):
-            for basura in ["genera una cita de", "genera una cita", "cita en apa de", "cita en apa",
-                           "hazme una cita de", "hazme una cita"]:
-                if basura in texto_lower:
-                    datos = texto_lower.split(basura, 1)[1].strip()
-                    break
-            else:
-                datos = texto
-            self._trabajo_academico("Cita", lambda: self.estudiante.generar_cita(datos))
-            return True
-
-        # --------------------------------------------------------
-        # 🧩 FASE 5.3: SIMPLIFICACIÓN DE TAREAS
-        # --------------------------------------------------------
-        if any(f in t for f in ["simplifica la tarea", "ayúdame a organizar", "ayudame a organizar",
-                                "divide la tarea", "por dónde empiezo", "por donde empiezo",
-                                "descompón la tarea", "descompon la tarea"]):
-            tarea = texto
-            for basura in ["simplifica la tarea de", "simplifica la tarea", "ayúdame a organizar",
-                           "ayudame a organizar", "divide la tarea de", "divide la tarea",
-                           "descompón la tarea de", "descompon la tarea de", "por dónde empiezo con",
-                           "por donde empiezo con", "por dónde empiezo", "por donde empiezo"]:
-                if basura in texto_lower:
-                    tarea = texto_lower.split(basura, 1)[1].strip()
-                    break
-
-            self.widget_signal.emit("Tareas", "Dividiendo en pasos...", "🧩", 0)
-
-            def descomponer():
-                exito, mensaje = self.simplificador.iniciar_guia(tarea)
-                self.widget_signal.emit("Tareas", "Guía lista" if exito else "No pude dividirla",
-                                        "✅" if exito else "⚠️", 5000)
-                self.terminal_signal.emit(f"[KALIX (Tareas)]: {mensaje}")
-                if exito:
-                    self.terminal_signal.emit(self.simplificador.ver_todos_los_pasos())
-                self.voice.speak_blocking(mensaje)
-
-            threading.Thread(target=descomponer, daemon=True).start()
-            return True
-
-        if self.simplificador.activa:
-            if any(f in t for f in ["siguiente paso", "siguiente", "ya lo hice", "listo el paso"]):
-                self._responder(f"[KALIX]: {self.simplificador.siguiente_paso()}")
-                return True
-            if any(f in t for f in ["paso anterior", "vuelve atrás", "vuelve atras", "el anterior"]):
-                self._responder(f"[KALIX]: {self.simplificador.paso_anterior()}")
-                return True
-            if any(f in t for f in ["repite el paso", "repíteme el paso", "repiteme el paso", "cuál era el paso"]):
-                self._responder(f"[KALIX]: {self.simplificador.repetir_paso()}")
-                return True
-            if any(f in t for f in ["cómo voy", "como voy", "cuánto falta", "cuanto falta"]):
-                self._responder(f"[KALIX]: {self.simplificador.progreso()}")
-                return True
-            if any(f in t for f in ["cancela la tarea", "deja la tarea", "termina la guía", "termina la guia"]):
-                self.simplificador.finalizar()
-                self._responder("[KALIX]: Guía de tarea cerrada.")
-                return True
-
-        # --------------------------------------------------------
-        # 📖 FASE 4.2: LECTOR CONTINUO DE PANTALLA
-        # --------------------------------------------------------
-        if any(f in t for f in ["lectura continua", "lee la pantalla continuamente",
-                                "activa el lector continuo", "modo lector"]):
-            if not self.lector_continuo_activo:
-                self.lector_continuo_activo = True
-                self._responder(
-                    ">>> [LECTOR CONTINUO] 📖 Activado.",
-                    "Lector continuo activado. Te leeré la pantalla cada vez que cambie.",
-                    widget=("Lector Continuo", "Vigilando cambios en pantalla", "📖", 5000)
-                )
-                threading.Thread(target=self._lector_continuo_worker, daemon=True).start()
-            else:
-                self.lector_continuo_activo = False
-                self._responder(">>> [LECTOR CONTINUO] ⏹️ Desactivado.", "Lector continuo desactivado.")
-            return True
-
-        if any(f in t for f in ["detén el lector", "deten el lector", "para de leer", "desactiva el lector"]):
-            self.lector_continuo_activo = False
-            self._responder("[KALIX]: Lector continuo detenido.")
-            return True
-
-        # --------------------------------------------------------
-        # 🧬 FASE 7.1: AUTO-EDICIÓN Y ANÁLISIS DE CÓDIGO PROPIO
-        # --------------------------------------------------------
-        if any(f in t for f in ["analiza tu código", "analiza tu codigo", "analiza el archivo de código",
-                                "analiza el modulo", "analiza el módulo"]):
-            for basura in ["analiza tu código", "analiza tu codigo", "analiza el módulo", "analiza el modulo"]:
-                if basura in texto_lower:
-                    objetivo = texto_lower.split(basura, 1)[1].strip()
-                    break
-            else:
-                objetivo = ""
-            if not objetivo:
-                self._responder("[KALIX]: Dime qué módulo quieres que analice, por ejemplo 'analiza el módulo voice_engine'.")
-                return True
-            if not objetivo.endswith(".py"):
-                objetivo += ".py"
-            self.terminal_signal.emit(f"[KALIX (DevAgent)]:\n{self.dev_agent.analizar_archivo(objetivo)}")
-            threading.Thread(target=self.voice.speak_blocking,
-                             args=(f"Analicé {objetivo}. Te dejo el desglose en la consola.",), daemon=True).start()
-            return True
-
-        if any(f in t for f in ["tus copias de seguridad", "backups de código", "backups de codigo",
-                                "qué respaldos tienes", "que respaldos tienes"]):
-            self.terminal_signal.emit(f"[KALIX]:\n{self.dev_agent.resumen_backups()}")
-            return True
-
-        if t.startswith("restaura el archivo"):
-            objetivo = texto_lower[len("restaura el archivo"):].strip()
-            if not objetivo.endswith(".py"):
-                objetivo += ".py"
-            self._pedir_confirmacion(
-                f"Voy a restaurar {objetivo} desde su última copia de seguridad",
-                lambda: self.dev_agent.restaurar_backup(objetivo)[1]
-            )
-            return True
-
-        # --------------------------------------------------------
-        # 🧠 FASE 5.1: GESTIÓN DE LA MEMORIA
-        # --------------------------------------------------------
-        if any(f in t for f in ["qué recuerdas", "que recuerdas", "estado de tu memoria",
-                                "cuánto recuerdas", "cuanto recuerdas"]):
-            self._responder(f"[KALIX]: {self.brain.memory.estadisticas()}")
-            return True
-
-        if t.startswith(("olvida que", "olvida lo de", "borra el recuerdo")):
-            for basura in ["olvida que", "olvida lo de", "borra el recuerdo de", "borra el recuerdo"]:
-                if texto_lower.startswith(basura):
-                    dato = texto_lower[len(basura):].strip()
-                    break
-            exito, mensaje = self.brain.memory.olvidar(dato)
-            self._responder(f"[KALIX]: {mensaje}")
-            return True
-
-        if any(f in t for f in ["borra el historial de conversaciones", "olvida nuestras conversaciones",
-                                "limpia el historial"]):
-            self._pedir_confirmacion(
-                "Voy a borrar todo el historial de conversaciones (los datos que me pediste guardar se conservan)",
-                lambda: self.brain.memory.limpiar_conversaciones()[1]
-            )
-            return True
-
-        return False
-
     def _trabajo_academico(self, etiqueta, funcion):
         """
         Ejecuta una tarea del modo estudiante en segundo plano.
@@ -1157,16 +1301,13 @@ class NeuralThread(QThread):
         # su módulo. Devuelve True si ya atendió la petición.
         # ============================================================
         # FASE 8.0: el registro se consulta justo aquí, en el sitio que
-        # ocupaba la delegación, para que lo ya migrado conserve su lugar en
-        # el orden de ejecución. Mientras dure la migración, lo que el
-        # registro no reclama sigue bajando por la cascada de abajo.
+        # ocupaba la delegación a _despachar_modulos_nuevos, que ya no existe:
+        # sus 49 ramas están todas en la tabla. Lo que el registro no reclama
+        # sigue bajando por la cascada de abajo, que aún queda por migrar.
         intencion = self.registro.resolver(texto_lower, origen=origen)
         if intencion:
             self.ultima_intencion = intencion.id
             intencion.handler(texto, texto_lower)
-            return
-
-        if self._despachar_modulos_nuevos(texto, texto_lower):
             return
 
         # ============================================================
