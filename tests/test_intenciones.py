@@ -109,7 +109,7 @@ def test_la_cobertura_no_empeora(golden, inventario):
     es que el corpus se quedó corto o que una rama se volvió inalcanzable.
     """
     alcanzadas = {r for r in golden.values() if r != arnes.CHAT_IA}
-    todas = {r["id"] for r in inventario}
+    todas = arnes.ids_conocidos(inventario)
     huerfanas = todas - alcanzadas - SIN_COBERTURA_CONOCIDA
 
     assert not huerfanas, (

@@ -39,6 +39,7 @@ DESPACHADORES = ("procesar_comando", "_despachar_modulos_nuevos")
 # siempre es la que describe la intención.
 NOMBRES_MANUALES = {
     "patron_correo": "enviar_correo",
+    "t.startswith(prefijo)": "control_de_ventana",  # enfoca/minimiza/cierra la ventana de X
     "self.simplificador.activa": "simplificador_en_curso",
     "comandos_archivo": "leer_o_abrir_archivo",
     "'archivo' not in t": "resume_texto",          # salía "archivo"
@@ -97,6 +98,15 @@ def _recoger(sentencias, funcion, salida):
     bajar el volumen, por ejemplo).
     """
     for sentencia in sentencias:
+        # El control de ventanas no es un `if` suelto: es un `for` sobre
+        # (prefijo, método) con un `if t.startswith(prefijo)` dentro. Sigue
+        # siendo una rama del despachador, así que hay que entrar a buscarla.
+        # Sin esto quedaba fuera del inventario y el golden anotaba sus
+        # frases como si cayeran al chat con la IA.
+        if isinstance(sentencia, ast.For):
+            _recoger(sentencia.body, funcion, salida)
+            continue
+
         if not isinstance(sentencia, ast.If):
             continue
         nodo = sentencia

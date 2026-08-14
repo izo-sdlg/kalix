@@ -77,7 +77,7 @@ if __name__ == "__main__":
 
     # --- Cobertura ---
     alcanzadas = {r for r in golden.values() if r != arnes.CHAT_IA}
-    todas = {r["id"] for r in inventario}
+    todas = arnes.ids_conocidos(inventario)
     huerfanas = sorted(todas - alcanzadas)
 
     print(f"\nCobertura: {len(alcanzadas)}/{len(todas)} intenciones alcanzadas "
@@ -88,6 +88,7 @@ if __name__ == "__main__":
     if huerfanas:
         print(f"\nIntenciones sin ninguna frase que las alcance ({len(huerfanas)}):")
         for identificador in huerfanas:
-            rama = next(r for r in inventario if r["id"] == identificador)
-            ejemplo = rama["frases"][0] if rama["frases"] else "(sin literal)"
+            rama = next((r for r in inventario if r["id"] == identificador), None)
+            frases = rama["frases"] if rama else []
+            ejemplo = frases[0] if frases else "(sin literal)"
             print(f"  {identificador:<36} p.ej. {ejemplo!r}")

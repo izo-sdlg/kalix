@@ -43,6 +43,26 @@ import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp
 # así que cuando el comando trae una URL la recuperamos del texto ORIGINAL.
 _URL_RE = re.compile(r'https?://\S+')
 
+# "manda un correo a juan diciendo que llego tarde"
+# Vive aquí arriba porque la usan dos sitios: la condición de la intención
+# (para decidir si le toca) y su manejador (para sacar los tres grupos).
+PATRON_ENVIO = re.compile(
+    r'(?:manda|envía|envia|escribe)\s+(?:un\s+)?(correo|email|whatsapp|mensaje)\s+a\s+(.+?)\s+'
+    r'(?:diciendo|que diga|con el mensaje|diciéndole|diciendole)\s+(.+)'
+)
+
+# El control de ventanas es un solo comando con seis verbos. El orden
+# importa poco aquí, pero el prefijo más largo debe poder distinguirse:
+# todos terminan en "la ventana de", así que no se solapan entre sí.
+PREFIJOS_VENTANA = {
+    "enfoca la ventana de": "enfocar_ventana",
+    "cambia a la ventana de": "enfocar_ventana",
+    "minimiza la ventana de": "minimizar_ventana",
+    "maximiza la ventana de": "maximizar_ventana",
+    "restaura la ventana de": "restaurar_ventana",
+    "cierra la ventana de": "cerrar_ventana",
+}
+
 class NeuralThread(QThread):
     terminal_signal = pyqtSignal(str)
     widget_signal = pyqtSignal(str, str, str, int)
@@ -253,6 +273,154 @@ class NeuralThread(QThread):
                 frases=["desactiva el wifi", "apaga el wifi", "desactiva el wi-fi"],
                 descripcion="Apaga el adaptador WiFi.",
             ),
+
+            # --- Diagnóstico y seguridad ---
+            Intencion(
+                id="estado_del_sistema",
+                prioridad=2380,
+                handler=self._h_estado_del_sistema,
+                frases=["estado del sistema", "cómo está el sistema",
+                        "como esta el sistema", "estado del núcleo",
+                        "estado del nucleo", "signos vitales"],
+                descripcion="Reporte de CPU, memoria y temperatura.",
+            ),
+            Intencion(
+                id="escanea_mis_puertos",
+                prioridad=2390,
+                handler=self._h_escanea_mis_puertos,
+                frases=["escanea mis puertos", "analiza mi seguridad",
+                        "auditoría de seguridad", "auditoria de seguridad",
+                        "qué puertos tengo abiertos", "que puertos tengo abiertos",
+                        "escaneo de vulnerabilidades"],
+                descripcion="Audita los puertos abiertos del equipo.",
+            ),
+            Intencion(
+                id="que_hay_en_mi_red",
+                prioridad=2400,
+                handler=self._h_que_hay_en_mi_red,
+                frases=["qué hay en mi red", "que hay en mi red", "escanea la red",
+                        "qué equipos hay conectados", "que equipos hay conectados"],
+                descripcion="Descubre los equipos de la red local.",
+            ),
+
+            # --- Terminal ---
+            Intencion(
+                id="ejecuta_en_la_terminal",
+                prioridad=2410,
+                handler=self._h_ejecuta_en_la_terminal,
+                modo="empieza",
+                frases=["ejecuta en la terminal", "ejecuta el comando",
+                        "corre el comando", "en la consola ejecuta"],
+                descripcion="Ejecuta un comando de consola con control de riesgo.",
+            ),
+            Intencion(
+                id="historial_de_comandos",
+                prioridad=2420,
+                handler=self._h_historial_de_comandos,
+                frases=["historial de comandos", "qué comandos has ejecutado",
+                        "que comandos has ejecutado"],
+                descripcion="Muestra los últimos comandos ejecutados.",
+            ),
+
+            # --- Ventanas y portapapeles ---
+            Intencion(
+                id="que_ventanas_tengo",
+                prioridad=2430,
+                handler=self._h_que_ventanas_tengo,
+                frases=["qué ventanas tengo", "que ventanas tengo",
+                        "lista las ventanas", "ventanas abiertas"],
+                descripcion="Lista las ventanas abiertas.",
+            ),
+            Intencion(
+                id="control_de_ventana",
+                prioridad=2440,
+                handler=self._h_control_de_ventana,
+                modo="empieza",
+                frases=list(PREFIJOS_VENTANA),
+                descripcion="Enfoca, minimiza, maximiza, restaura o cierra una ventana.",
+            ),
+            Intencion(
+                id="minimiza_todo",
+                prioridad=2450,
+                handler=self._h_minimiza_todo,
+                frases=["minimiza todo", "muestra el escritorio",
+                        "minimiza las ventanas"],
+                descripcion="Minimiza todas las ventanas.",
+            ),
+            Intencion(
+                id="divide_la_pantalla_con",
+                prioridad=2460,
+                handler=self._h_divide_la_pantalla_con,
+                frases=["divide la pantalla con"],
+                requiere=[" y "],
+                descripcion="Coloca dos ventanas una a cada lado de la pantalla.",
+            ),
+            Intencion(
+                id="que_hay_en_el_portapapeles",
+                prioridad=2470,
+                handler=self._h_que_hay_en_el_portapapeles,
+                frases=["qué hay en el portapapeles", "que hay en el portapapeles",
+                        "lee el portapapeles"],
+                descripcion="Lee el contenido del portapapeles.",
+            ),
+            Intencion(
+                id="copia_al_portapapeles",
+                prioridad=2480,
+                handler=self._h_copia_al_portapapeles,
+                modo="empieza",
+                frases=["copia al portapapeles"],
+                descripcion="Copia un texto al portapapeles.",
+            ),
+
+            # --- Mensajería y Google ---
+            Intencion(
+                id="tengo_correos",
+                prioridad=2490,
+                handler=self._h_tengo_correos,
+                frases=["tengo correos", "revisa mi correo", "lee mis correos",
+                        "correos sin leer", "revisa mi bandeja",
+                        "tengo algún correo", "tengo algun correo"],
+                descripcion="Resume la bandeja de entrada de Gmail.",
+            ),
+            Intencion(
+                id="busca_en_mi_correo",
+                prioridad=2500,
+                handler=self._h_busca_en_mi_correo,
+                modo="empieza",
+                frases=["busca en mi correo", "busca correos de"],
+                descripcion="Busca mensajes en Gmail.",
+            ),
+            Intencion(
+                id="enviar_correo",
+                prioridad=2510,
+                handler=self._h_enviar_correo,
+                condicion=lambda t: PATRON_ENVIO.search(t) is not None,
+                descripcion="Prepara un correo o mensaje para revisión antes de enviarlo.",
+            ),
+            Intencion(
+                id="estado_de_mensajeria",
+                prioridad=2520,
+                handler=self._h_estado_de_mensajeria,
+                frases=["estado de mensajería", "estado de mensajeria",
+                        "qué canales tienes"],
+                descripcion="Informa de qué canales de mensajería están conectados.",
+            ),
+            Intencion(
+                id="conecta_mi_cuenta_de_google",
+                prioridad=2530,
+                handler=self._h_conecta_mi_cuenta_de_google,
+                frases=["conecta mi cuenta de google", "autoriza google",
+                        "conecta google", "vincula mi cuenta de google"],
+                descripcion="Abre el consentimiento de Google para autorizar la cuenta.",
+            ),
+            Intencion(
+                id="estado_de_google",
+                prioridad=2540,
+                handler=self._h_estado_de_google,
+                frases=["estado de google", "estás conectado a google",
+                        "estas conectado a google"],
+                descripcion="Informa del estado de la conexión con Google.",
+            ),
         ])
 
     # ------------------------------------------------------------
@@ -328,6 +496,166 @@ class NeuralThread(QThread):
 
     def _h_desactiva_el_wifi(self, texto, texto_lower):
         self._responder(f"[KALIX]: {self.manos.controlar_wifi(False)}")
+
+    # ------------------------------------------------------------
+    # Manejadores: diagnóstico y seguridad
+    # ------------------------------------------------------------
+    def _h_estado_del_sistema(self, texto, texto_lower):
+        reporte = SystemMonitor.reporte_completo()
+        self._responder(f"[KALIX]: {reporte}",
+                        widget=("Núcleo", "Signos vitales leídos", "💓", 5000))
+
+    def _h_escanea_mis_puertos(self, texto, texto_lower):
+        self.terminal_signal.emit(">>> [SEGURIDAD] 🔐 Escaneando puertos locales...")
+        self.widget_signal.emit("Seguridad", "Auditando exposición...", "🔐", 0)
+
+        def auditar():
+            reporte = self.auditor.reporte_legible("127.0.0.1")
+            resumen = self.auditor.resumen_hablado("127.0.0.1")
+            self.terminal_signal.emit(f"[KALIX (Seguridad)]:\n{reporte}")
+            self.widget_signal.emit("Seguridad", "Auditoría completada", "✅", 5000)
+            self.voice.speak_blocking(resumen)
+
+        threading.Thread(target=auditar, daemon=True).start()
+
+    def _h_que_hay_en_mi_red(self, texto, texto_lower):
+        self.terminal_signal.emit(">>> [SEGURIDAD] 📡 Barriendo la red local...")
+
+        def barrer():
+            equipos = self.auditor.descubrir_equipos()
+            if equipos:
+                self.terminal_signal.emit(
+                    "[KALIX (Red)]: Equipos detectados:\n  " + "\n  ".join(equipos))
+                self.voice.speak_blocking(
+                    f"Encontré {len(equipos)} equipos conectados a tu red.")
+            else:
+                self._responder("[KALIX]: No detecté otros equipos en tu red local.")
+
+        threading.Thread(target=barrer, daemon=True).start()
+
+    # ------------------------------------------------------------
+    # Manejadores: terminal
+    # ------------------------------------------------------------
+    def _h_ejecuta_en_la_terminal(self, texto, texto_lower):
+        comando = texto  # el original: la consola distingue mayúsculas
+        for basura in ["ejecuta en la terminal", "ejecuta el comando",
+                       "corre el comando", "en la consola ejecuta"]:
+            if texto_lower.startswith(basura):
+                comando = texto[len(basura):].strip()
+                break
+
+        self.terminal.actualizar_nivel_seguridad(
+            self.config.get("System", "security_level") or "normal")
+        estado, mensaje = self.terminal.ejecutar(comando)
+
+        icono = {"ok": "💻", "confirmar": "⚠️", "bloqueado": "🛑"}.get(estado, "💻")
+        self.terminal_signal.emit(f"[KALIX (Terminal)]:\n{mensaje}")
+        self.widget_signal.emit("Terminal", f"{estado}: {comando[:40]}", icono, 5000)
+
+        # La salida cruda de un comando no se dicta: puede ser enorme.
+        if estado == "ok":
+            self.voice.speak_blocking(
+                "Comando ejecutado. Te dejo la salida en la consola.")
+        else:
+            threading.Thread(target=self.voice.speak_blocking,
+                             args=(mensaje,), daemon=True).start()
+
+    def _h_historial_de_comandos(self, texto, texto_lower):
+        self.terminal_signal.emit(f"[KALIX]:\n{self.terminal.ver_historial()}")
+
+    # ------------------------------------------------------------
+    # Manejadores: ventanas y portapapeles
+    # ------------------------------------------------------------
+    def _h_que_ventanas_tengo(self, texto, texto_lower):
+        resumen = self.ui_nativa.resumen_ventanas()
+        self.terminal_signal.emit(f"[KALIX]:\n{resumen}")
+        threading.Thread(
+            target=self.voice.speak_blocking,
+            args=(f"Tienes {len(self.ui_nativa.listar_ventanas())} ventanas "
+                  f"abiertas. Te las listo en pantalla.",),
+            daemon=True
+        ).start()
+
+    def _h_control_de_ventana(self, texto, texto_lower):
+        for prefijo, nombre_metodo in PREFIJOS_VENTANA.items():
+            if texto_lower.startswith(prefijo):
+                objetivo = texto_lower[len(prefijo):].strip()
+                metodo = getattr(self.ui_nativa, nombre_metodo)
+                self._responder(f"[KALIX]: {metodo(objetivo)}")
+                return
+
+    def _h_minimiza_todo(self, texto, texto_lower):
+        self._responder(f"[KALIX]: {self.ui_nativa.minimizar_todo()}")
+
+    def _h_divide_la_pantalla_con(self, texto, texto_lower):
+        resto = texto_lower.split("divide la pantalla con", 1)[1]
+        izquierda, derecha = resto.split(" y ", 1)
+        self._responder(
+            f"[KALIX]: {self.ui_nativa.dividir_pantalla(izquierda.strip(), derecha.strip())}")
+
+    def _h_que_hay_en_el_portapapeles(self, texto, texto_lower):
+        contenido = self.ui_nativa.leer_portapapeles()
+        self.terminal_signal.emit(f"[KALIX (Portapapeles)]: {contenido}")
+        threading.Thread(target=self.voice.speak_blocking,
+                         args=(contenido[:300],), daemon=True).start()
+
+    def _h_copia_al_portapapeles(self, texto, texto_lower):
+        contenido = texto[len("copia al portapapeles"):].strip()
+        self._responder(f"[KALIX]: {self.ui_nativa.escribir_portapapeles(contenido)}")
+
+    # ------------------------------------------------------------
+    # Manejadores: mensajería y Google
+    # ------------------------------------------------------------
+    def _h_tengo_correos(self, texto, texto_lower):
+        self.terminal_signal.emit(">>> [SISTEMA] 📧 Consultando Gmail...")
+        self.widget_signal.emit("Gmail", "Revisando bandeja...", "📧", 4000)
+        resumen = self.comms.resumen_bandeja()
+        self._responder(f"[KALIX (Gmail)]:\n{resumen}", resumen)
+
+    def _h_busca_en_mi_correo(self, texto, texto_lower):
+        consulta = texto_lower
+        for basura in ["busca en mi correo", "busca correos de"]:
+            if texto_lower.startswith(basura):
+                consulta = texto_lower[len(basura):].strip()
+                break
+        resultado = self.comms.buscar_mensajes(consulta)
+        self._responder(f"[KALIX (Gmail)]:\n{resultado}", resultado)
+
+    def _h_enviar_correo(self, texto, texto_lower):
+        coincidencia = PATRON_ENVIO.search(texto_lower)
+        tipo = coincidencia.group(1)
+        destino = coincidencia.group(2).strip()
+        mensaje = coincidencia.group(3).strip()
+        canal = "whatsapp" if tipo == "whatsapp" else "correo"
+
+        listo, revision = self.comms.preparar_envio(canal, destino, mensaje)
+        self.terminal_signal.emit(f"[KALIX (Mensajería)]:\n{revision}")
+        threading.Thread(target=self.voice.speak_blocking,
+                         args=(revision,), daemon=True).start()
+
+    def _h_estado_de_mensajeria(self, texto, texto_lower):
+        self._responder(f"[KALIX]: {self.comms.estado()}")
+
+    def _h_conecta_mi_cuenta_de_google(self, texto, texto_lower):
+        self._responder(
+            ">>> [GOOGLE] 🔐 Abriendo la ventana de autorización...",
+            "Abriendo el navegador para que autorices tu cuenta de Google.",
+        )
+
+        def autorizar():
+            # En un hilo aparte: run_local_server() se queda esperando a
+            # que el usuario complete el consentimiento en el navegador.
+            exito, mensaje = self.google.reautorizar()
+            self.terminal_signal.emit(f"[KALIX (Google)]: {mensaje}")
+            self.widget_signal.emit(
+                "Google", "Cuenta conectada" if exito else "Sin autorizar",
+                "✅" if exito else "⚠️", 6000)
+            self.voice.speak_blocking(mensaje)
+
+        threading.Thread(target=autorizar, daemon=True).start()
+
+    def _h_estado_de_google(self, texto, texto_lower):
+        self._responder(f"[KALIX]: {self.google.estado_conexion()}")
 
     def _coincide_intencion(self, texto, palabras_clave):
         for raiz in palabras_clave:
@@ -529,187 +857,8 @@ class NeuralThread(QThread):
         # NOTA (FASE 8.0): energía, sesión, captura, batería y wifi también
         # están ya en el registro de intenciones.
 
-        # --------------------------------------------------------
-        # 🖥️ FASE 7.3: ESTADO DEL NÚCLEO Y CIBERSEGURIDAD
-        # --------------------------------------------------------
-        if any(f in t for f in ["estado del sistema", "cómo está el sistema", "como esta el sistema",
-                                "estado del núcleo", "estado del nucleo", "signos vitales"]):
-            reporte = SystemMonitor.reporte_completo()
-            self._responder(f"[KALIX]: {reporte}", widget=("Núcleo", "Signos vitales leídos", "💓", 5000))
-            return True
-
-        if any(f in t for f in ["escanea mis puertos", "analiza mi seguridad", "auditoría de seguridad",
-                                "auditoria de seguridad", "qué puertos tengo abiertos", "que puertos tengo abiertos",
-                                "escaneo de vulnerabilidades"]):
-            self.terminal_signal.emit(">>> [SEGURIDAD] 🔐 Escaneando puertos locales...")
-            self.widget_signal.emit("Seguridad", "Auditando exposición...", "🔐", 0)
-
-            def auditar():
-                reporte = self.auditor.reporte_legible("127.0.0.1")
-                resumen = self.auditor.resumen_hablado("127.0.0.1")
-                self.terminal_signal.emit(f"[KALIX (Seguridad)]:\n{reporte}")
-                self.widget_signal.emit("Seguridad", "Auditoría completada", "✅", 5000)
-                self.voice.speak_blocking(resumen)
-
-            threading.Thread(target=auditar, daemon=True).start()
-            return True
-
-        if any(f in t for f in ["qué hay en mi red", "que hay en mi red", "escanea la red",
-                                "qué equipos hay conectados", "que equipos hay conectados"]):
-            self.terminal_signal.emit(">>> [SEGURIDAD] 📡 Barriendo la red local...")
-
-            def barrer():
-                equipos = self.auditor.descubrir_equipos()
-                if equipos:
-                    self.terminal_signal.emit("[KALIX (Red)]: Equipos detectados:\n  " + "\n  ".join(equipos))
-                    self.voice.speak_blocking(f"Encontré {len(equipos)} equipos conectados a tu red.")
-                else:
-                    self._responder("[KALIX]: No detecté otros equipos en tu red local.")
-
-            threading.Thread(target=barrer, daemon=True).start()
-            return True
-
-        # --------------------------------------------------------
-        # 💻 FASE 7.2: TERMINAL
-        # --------------------------------------------------------
-        if any(t.startswith(p) for p in ["ejecuta en la terminal", "ejecuta el comando", "corre el comando",
-                                         "en la consola ejecuta"]):
-            comando = texto  # usamos el original: la consola distingue mayúsculas
-            for basura in ["ejecuta en la terminal", "ejecuta el comando", "corre el comando", "en la consola ejecuta"]:
-                if texto_lower.startswith(basura):
-                    comando = texto[len(basura):].strip()
-                    break
-
-            self.terminal.actualizar_nivel_seguridad(self.config.get("System", "security_level") or "normal")
-            estado, mensaje = self.terminal.ejecutar(comando)
-
-            icono = {"ok": "💻", "confirmar": "⚠️", "bloqueado": "🛑"}.get(estado, "💻")
-            self.terminal_signal.emit(f"[KALIX (Terminal)]:\n{mensaje}")
-            self.widget_signal.emit("Terminal", f"{estado}: {comando[:40]}", icono, 5000)
-
-            # La salida cruda de un comando no se dicta: puede ser enorme.
-            if estado == "ok":
-                self.voice.speak_blocking("Comando ejecutado. Te dejo la salida en la consola.")
-            else:
-                threading.Thread(target=self.voice.speak_blocking, args=(mensaje,), daemon=True).start()
-            return True
-
-        if any(f in t for f in ["historial de comandos", "qué comandos has ejecutado", "que comandos has ejecutado"]):
-            self.terminal_signal.emit(f"[KALIX]:\n{self.terminal.ver_historial()}")
-            return True
-
-        # --------------------------------------------------------
-        # 🪟 FASE 7.2: CONTROL DE VENTANAS (UI NATIVA)
-        # --------------------------------------------------------
-        if any(f in t for f in ["qué ventanas tengo", "que ventanas tengo", "lista las ventanas",
-                                "ventanas abiertas"]):
-            resumen = self.ui_nativa.resumen_ventanas()
-            self.terminal_signal.emit(f"[KALIX]:\n{resumen}")
-            threading.Thread(
-                target=self.voice.speak_blocking,
-                args=(f"Tienes {len(self.ui_nativa.listar_ventanas())} ventanas abiertas. Te las listo en pantalla.",),
-                daemon=True
-            ).start()
-            return True
-
-        for prefijo, metodo in [
-            ("enfoca la ventana de", self.ui_nativa.enfocar_ventana),
-            ("cambia a la ventana de", self.ui_nativa.enfocar_ventana),
-            ("minimiza la ventana de", self.ui_nativa.minimizar_ventana),
-            ("maximiza la ventana de", self.ui_nativa.maximizar_ventana),
-            ("restaura la ventana de", self.ui_nativa.restaurar_ventana),
-            ("cierra la ventana de", self.ui_nativa.cerrar_ventana),
-        ]:
-            if t.startswith(prefijo):
-                objetivo = texto_lower[len(prefijo):].strip()
-                self._responder(f"[KALIX]: {metodo(objetivo)}")
-                return True
-
-        if any(f in t for f in ["minimiza todo", "muestra el escritorio", "minimiza las ventanas"]):
-            self._responder(f"[KALIX]: {self.ui_nativa.minimizar_todo()}")
-            return True
-
-        if "divide la pantalla con" in t and " y " in t:
-            resto = t.split("divide la pantalla con", 1)[1]
-            izquierda, derecha = resto.split(" y ", 1)
-            self._responder(f"[KALIX]: {self.ui_nativa.dividir_pantalla(izquierda.strip(), derecha.strip())}")
-            return True
-
-        if any(f in t for f in ["qué hay en el portapapeles", "que hay en el portapapeles", "lee el portapapeles"]):
-            contenido = self.ui_nativa.leer_portapapeles()
-            self.terminal_signal.emit(f"[KALIX (Portapapeles)]: {contenido}")
-            threading.Thread(target=self.voice.speak_blocking, args=(contenido[:300],), daemon=True).start()
-            return True
-
-        if t.startswith("copia al portapapeles"):
-            contenido = texto[len("copia al portapapeles"):].strip()
-            self._responder(f"[KALIX]: {self.ui_nativa.escribir_portapapeles(contenido)}")
-            return True
-
-        # --------------------------------------------------------
-        # 📧 FASE 3.4: MENSAJERÍA UNIFICADA
-        # --------------------------------------------------------
-        if any(f in t for f in ["tengo correos", "revisa mi correo", "lee mis correos",
-                                "correos sin leer", "revisa mi bandeja", "tengo algún correo",
-                                "tengo algun correo"]):
-            self.terminal_signal.emit(">>> [SISTEMA] 📧 Consultando Gmail...")
-            self.widget_signal.emit("Gmail", "Revisando bandeja...", "📧", 4000)
-            resumen = self.comms.resumen_bandeja()
-            self._responder(f"[KALIX (Gmail)]:\n{resumen}", resumen)
-            return True
-
-        if t.startswith("busca en mi correo") or t.startswith("busca correos de"):
-            for basura in ["busca en mi correo", "busca correos de"]:
-                if t.startswith(basura):
-                    consulta = texto_lower[len(basura):].strip()
-                    break
-            resultado = self.comms.buscar_mensajes(consulta)
-            self._responder(f"[KALIX (Gmail)]:\n{resultado}", resultado)
-            return True
-
-        # "manda un correo a juan diciendo que llego tarde"
-        patron_correo = re.search(
-            r'(?:manda|envía|envia|escribe)\s+(?:un\s+)?(correo|email|whatsapp|mensaje)\s+a\s+(.+?)\s+'
-            r'(?:diciendo|que diga|con el mensaje|diciéndole|diciendole)\s+(.+)',
-            texto_lower
-        )
-        if patron_correo:
-            tipo = patron_correo.group(1)
-            destino = patron_correo.group(2).strip()
-            mensaje = patron_correo.group(3).strip()
-            canal = "whatsapp" if tipo == "whatsapp" else "correo"
-
-            listo, revision = self.comms.preparar_envio(canal, destino, mensaje)
-            self.terminal_signal.emit(f"[KALIX (Mensajería)]:\n{revision}")
-            threading.Thread(target=self.voice.speak_blocking, args=(revision,), daemon=True).start()
-            return True
-
-        if any(f in t for f in ["estado de mensajería", "estado de mensajeria", "qué canales tienes"]):
-            self._responder(f"[KALIX]: {self.comms.estado()}")
-            return True
-
-        if any(f in t for f in ["conecta mi cuenta de google", "autoriza google", "conecta google",
-                                "vincula mi cuenta de google"]):
-            self._responder(
-                ">>> [GOOGLE] 🔐 Abriendo la ventana de autorización...",
-                "Abriendo el navegador para que autorices tu cuenta de Google.",
-            )
-
-            def autorizar():
-                # En un hilo aparte: run_local_server() se queda esperando a
-                # que el usuario complete el consentimiento en el navegador.
-                exito, mensaje = self.google.reautorizar()
-                self.terminal_signal.emit(f"[KALIX (Google)]: {mensaje}")
-                self.widget_signal.emit("Google", "Cuenta conectada" if exito else "Sin autorizar",
-                                        "✅" if exito else "⚠️", 6000)
-                self.voice.speak_blocking(mensaje)
-
-            threading.Thread(target=autorizar, daemon=True).start()
-            return True
-
-        if any(f in t for f in ["estado de google", "estás conectado a google", "estas conectado a google"]):
-            self._responder(f"[KALIX]: {self.google.estado_conexion()}")
-            return True
+        # NOTA (FASE 8.0): diagnóstico, red, terminal, ventanas,
+        # portapapeles, mensajería y Google están ya en el registro.
 
         # --------------------------------------------------------
         # 🎓 FASE 3.5: MODO ESTUDIANTE

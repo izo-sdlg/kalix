@@ -209,6 +209,19 @@ def _rama_de(lineas, inventario):
     return candidatas[0]["id"]
 
 
+def ids_conocidos(inventario):
+    """
+    Todas las intenciones que existen, vengan de donde vengan.
+
+    Durante la migración del Paso 2 están repartidas: las ya migradas en
+    el registro y las demás en la cascada. Cualquier recuento que mire
+    solo una de las dos fuentes da un número sin sentido.
+    """
+    del_registro = {intencion.id for intencion in nuevo_despachador().registro}
+    de_la_cascada = {rama["id"] for rama in inventario}
+    return del_registro | de_la_cascada
+
+
 def cargar_inventario(ruta=None):
     ruta = ruta or (Path(__file__).parent / "inventario_intenciones.json")
     with io.open(ruta, encoding="utf-8") as f:
