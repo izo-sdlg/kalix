@@ -27,39 +27,45 @@ DESPACHADORES = ("procesar_comando", "_despachar_modulos_nuevos")
 
 # Ramas cuya condición no tiene literales de los que sacar un nombre.
 # La clave es la primera línea del cuerpo.
-NOMBRES_MANUALES = {
-    # Sin literales en la condición: no hay nombre que derivar.
-    523: "enviar_correo",           # if patron_correo:  (regex de destinatario)
-    686: "simplificador_en_curso",  # if self.simplificador.activa:
-    1359: "leer_o_abrir_archivo",   # comandos_archivo = [...]
+# Las anotaciones se indexan por un fragmento distintivo del TEXTO de la
+# condición, no por número de línea. La primera versión usaba líneas y se
+# rompió entera en cuanto el Paso 2 empezó a mover código: basta insertar
+# un método arriba para que todas las claves apunten a otro sitio, y el
+# inventario pasa a mentir en silencio. El texto de la condición, en
+# cambio, viaja con la rama.
 
-    # Con literales, pero el derivado engaña: el slug sale de la primera
-    # cadena que encuentra el recorrido del AST, que no siempre es la que
-    # describe la intención.
-    586: "resume_texto",            # salía "archivo", por el `and "archivo" not in t`
-    1003: "agendar_macro",          # salía "agend"
-    1037: "ver_macros",             # salía "ver"
-    1056: "eliminar_macro",         # salía "elimina"
-    1447: "cerrar_programa",        # salía "cerrar"
-    1452: "abrir_programa",         # salía "abre"
-    1407: "iot_dispositivo",        # salía "enciende"
+# Con literales en la condición, pero el nombre derivado engaña: el slug
+# sale de la primera cadena que encuentra el recorrido del AST, que no
+# siempre es la que describe la intención.
+NOMBRES_MANUALES = {
+    "patron_correo": "enviar_correo",
+    "self.simplificador.activa": "simplificador_en_curso",
+    "comandos_archivo": "leer_o_abrir_archivo",
+    "'archivo' not in t": "resume_texto",          # salía "archivo"
+    "['agend', 'macro']": "agendar_macro",         # salía "agend"
+    "['ver', 'macro']": "ver_macros",              # salía "ver"
+    "['elimina', 'macro']": "eliminar_macro",      # salía "elimina"
+    "['cerrar', 'cierra', 'mata']": "cerrar_programa",   # salía "cerrar"
+    "('abre', 'abrir', 'inicia')": "abrir_programa",     # salía "abre"
+    "('enciende', 'prende', 'apaga')": "iot_dispositivo",  # salía "enciende"
 }
 
 # Fontanería, no intenciones. Se excluyen porque falsean la identificación:
 # son cuerpos de una o dos líneas que se ejecutan casi siempre, así que por
 # "rango más estrecho" le ganarían a la rama de verdad.
-EXCLUIDAS = {
-    833,  # if texto_lower.startswith("kalix "):  (quita el prefijo)
-    856,  # if self._despachar_modulos_nuevos(...): return
-}
+EXCLUIDAS = (
+    "texto_lower.startswith('kalix ')",              # quita el prefijo
+    "self._despachar_modulos_nuevos(texto, texto_lower)",
+    "intencion",                                     # consulta al registro
+)
 
 # Envoltorios: no son intenciones, pero dentro llevan intenciones anidadas
 # que sí lo son. En vez de registrarlos, se entra en su cuerpo.
 # Sin esto, las dos intenciones del modo silencio quedarían invisibles.
-TRANSPARENTES = {
-    819,  # if origen == "voz":
-    820,  # if self.modo_silencio:
-}
+TRANSPARENTES = (
+    "origen == 'voz'",
+    "self.modo_silencio",
+)
 
 
 def _literales(nodo):
@@ -96,11 +102,12 @@ def _recoger(sentencias, funcion, salida):
         nodo = sentencia
         while True:
             ini, fin = _rango(nodo.body)
+            condicion = ast.unparse(nodo.test)
 
-            if ini in TRANSPARENTES:
+            if condicion in TRANSPARENTES:
                 _recoger(nodo.body, funcion, salida)
-            elif ini not in EXCLUIDAS:
-                _registrar(nodo, ini, fin, funcion, salida)
+            elif condicion not in EXCLUIDAS:
+                _registrar(nodo, condicion, ini, fin, funcion, salida)
 
             if len(nodo.orelse) == 1 and isinstance(nodo.orelse[0], ast.If):
                 nodo = nodo.orelse[0]  # un elif
@@ -108,10 +115,15 @@ def _recoger(sentencias, funcion, salida):
             break
 
 
-def _registrar(nodo, ini, fin, funcion, salida):
+def _registrar(nodo, condicion, ini, fin, funcion, salida):
     frases = [f for f in _literales(nodo.test) if len(f) > 2]
-    identificador = NOMBRES_MANUALES.get(ini) or (
+
+    manual = next(
+        (nombre for clave, nombre in NOMBRES_MANUALES.items() if clave in condicion),
+        None)
+    identificador = manual or (
         _slug(frases[0]) if frases else f"rama_l{nodo.test.lineno}")
+
     salida.append({
         "id": identificador,
         "funcion": funcion,

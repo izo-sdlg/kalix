@@ -35,6 +35,7 @@ from terminal_agent import TerminalAgent      # <--- FASE 7.2: Consola controlad
 from native_ui import NativeUI                # <--- FASE 7.2: Control de ventanas
 from kalix_scan_ip import SecurityAuditor     # <--- FASE 7.3: Auditoría de exposición
 from kalix_heart import SystemMonitor         # <--- FASE 7.3: Reporte puntual del núcleo
+from kalix_intenciones import Intencion, Registro  # <--- FASE 8.0: Registro de intenciones
 
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
 
@@ -95,6 +96,238 @@ class NeuralThread(QThread):
         # enviar mensajes). Guarda una función a ejecutar solo si el usuario
         # confirma de viva voz. Ver _pedir_confirmacion() y _confirmar().
         self._confirmacion_pendiente = None
+
+        # FASE 8.0: tabla de intenciones. Sustituye poco a poco a la cascada
+        # de condicionales; ver _construir_registro().
+        self.ultima_intencion = None
+        self.registro = self._construir_registro()
+
+    # ============================================================
+    # 🗂️ REGISTRO DE INTENCIONES (FASE 8.0)
+    # ============================================================
+    def _construir_registro(self):
+        """
+        La tabla de intenciones, en migración desde la cascada.
+
+        Sobre las prioridades: son el orden de ejecución del despachador
+        original, no el número de línea. No coinciden, y la diferencia
+        importa — el kill switch está escrito en la línea 839 pero se
+        ejecuta antes que las 49 ramas de _despachar_modulos_nuevos, que
+        empiezan en la 293. Se codificó así:
+
+            1000 + línea   lo que iba antes de la delegación
+            2000 + línea   las ramas de _despachar_modulos_nuevos
+            3000 + línea   el resto de procesar_comando
+
+        Mientras queden ramas sin migrar, el registro se consulta en el
+        punto exacto donde estaba la llamada a _despachar_modulos_nuevos,
+        y se migra en orden de ejecución. Así lo migrado siempre precede
+        a lo que queda, y el comportamiento no cambia por el camino.
+        """
+        return Registro([
+            # --- Confirmación y cancelación (lo primero de todo) ---
+            Intencion(
+                id="confirmar_envio",
+                prioridad=2293,
+                handler=self._h_confirmar_envio,
+                frases=["confirmar envío", "confirmar envio",
+                        "confirma el envío", "confirma el envio"],
+                descripcion="Confirma el borrador de mensaje pendiente.",
+            ),
+            Intencion(
+                id="confirmar_comando",
+                prioridad=2297,
+                handler=self._h_confirmar_comando,
+                frases=["confirmar comando", "confirma el comando"],
+                descripcion="Confirma el comando de terminal pendiente.",
+            ),
+            Intencion(
+                id="confirmar",
+                prioridad=2301,
+                handler=self._h_confirmar,
+                modo="exacto",
+                frases=["confirmar", "confirmo", "sí confirmo", "si confirmo",
+                        "adelante", "sí, confirmo"],
+                descripcion="Confirma la acción irreversible en espera.",
+            ),
+            Intencion(
+                id="cancelar",
+                prioridad=2310,
+                handler=self._h_cancelar,
+                modo="exacto",
+                frases=["cancelar", "cancela", "olvídalo", "olvidalo",
+                        "no, cancela", "déjalo", "dejalo"],
+                descripcion="Descarta la acción en espera.",
+            ),
+
+            # --- Energía y sesión ---
+            Intencion(
+                id="bloquea_la_pantalla",
+                prioridad=2323,
+                handler=self._h_bloquea_la_pantalla,
+                frases=["bloquea la pantalla", "bloquea el equipo",
+                        "bloquea la sesión", "bloquea la sesion", "bloquea la pc"],
+                descripcion="Bloquea la sesión de Windows.",
+            ),
+            Intencion(
+                id="cancela_el_apagado",
+                prioridad=2327,
+                handler=self._h_cancela_el_apagado,
+                frases=["cancela el apagado", "cancela el reinicio", "no apagues"],
+                descripcion="Anula un apagado o reinicio programado.",
+            ),
+            Intencion(
+                id="apaga_el_equipo",
+                prioridad=2331,
+                handler=self._h_apaga_el_equipo,
+                frases=["apaga el equipo", "apaga la computadora", "apaga la pc",
+                        "apaga el ordenador"],
+                descripcion="Apaga el equipo en 30 segundos. Pide confirmación.",
+            ),
+            Intencion(
+                id="reinicia_el_equipo",
+                prioridad=2338,
+                handler=self._h_reinicia_el_equipo,
+                frases=["reinicia el equipo", "reinicia la computadora",
+                        "reinicia la pc", "reinicia el ordenador"],
+                descripcion="Reinicia el equipo en 30 segundos. Pide confirmación.",
+            ),
+            Intencion(
+                id="suspende_el_equipo",
+                prioridad=2345,
+                handler=self._h_suspende_el_equipo,
+                frases=["suspende el equipo", "suspende la pc", "modo reposo",
+                        "pon a dormir el equipo"],
+                descripcion="Suspende el equipo.",
+            ),
+            Intencion(
+                id="cierra_la_sesion",
+                prioridad=2349,
+                handler=self._h_cierra_la_sesion,
+                frases=["cierra la sesión", "cierra la sesion",
+                        "cerrar sesión de windows"],
+                descripcion="Cierra la sesión de Windows. Pide confirmación.",
+            ),
+            Intencion(
+                id="vacia_la_papelera",
+                prioridad=2353,
+                handler=self._h_vacia_la_papelera,
+                frases=["vacía la papelera", "vacia la papelera",
+                        "vaciar la papelera"],
+                descripcion="Vacía la papelera de reciclaje. Pide confirmación.",
+            ),
+
+            # --- Estado del equipo ---
+            Intencion(
+                id="toma_una_captura",
+                prioridad=2360,
+                handler=self._h_toma_una_captura,
+                frases=["toma una captura", "captura la pantalla",
+                        "haz una captura", "screenshot"],
+                descripcion="Guarda una captura de pantalla.",
+            ),
+            Intencion(
+                id="cuanta_bateria",
+                prioridad=2367,
+                handler=self._h_cuanta_bateria,
+                frases=["cuánta batería", "cuanta bateria", "nivel de batería",
+                        "nivel de bateria", "cómo está la batería",
+                        "como esta la bateria"],
+                descripcion="Informa del nivel de batería.",
+            ),
+
+            # OJO: "activa el wifi" es subcadena de "desactiva el wifi", y con
+            # esta prioridad gana. Es el comportamiento actual, bug incluido:
+            # se arregla en su propio commit para que el golden lo registre.
+            Intencion(
+                id="activa_el_wifi",
+                prioridad=2371,
+                handler=self._h_activa_el_wifi,
+                frases=["activa el wifi", "enciende el wifi", "activa el wi-fi"],
+                descripcion="Enciende el adaptador WiFi.",
+            ),
+            Intencion(
+                id="desactiva_el_wifi",
+                prioridad=2375,
+                handler=self._h_desactiva_el_wifi,
+                frases=["desactiva el wifi", "apaga el wifi", "desactiva el wi-fi"],
+                descripcion="Apaga el adaptador WiFi.",
+            ),
+        ])
+
+    # ------------------------------------------------------------
+    # Manejadores: confirmación y cancelación
+    # ------------------------------------------------------------
+    def _h_confirmar_envio(self, texto, texto_lower):
+        self._responder(f"[KALIX]: {self.comms.confirmar_envio()}")
+
+    def _h_confirmar_comando(self, texto, texto_lower):
+        self._responder(f"[KALIX]: {self.terminal.confirmar()}")
+
+    def _h_confirmar(self, texto, texto_lower):
+        if self.terminal.hay_pendiente():
+            self._responder(f"[KALIX]: {self.terminal.confirmar()}")
+        elif self.comms.hay_borrador_pendiente():
+            self._responder(f"[KALIX]: {self.comms.confirmar_envio()}")
+        else:
+            self._confirmar()
+
+    def _h_cancelar(self, texto, texto_lower):
+        if self.terminal.hay_pendiente():
+            self._responder(f"[KALIX]: {self.terminal.cancelar()}")
+        elif self.comms.hay_borrador_pendiente():
+            self._responder(f"[KALIX]: {self.comms.cancelar_envio()}")
+        else:
+            self._cancelar_confirmacion()
+
+    # ------------------------------------------------------------
+    # Manejadores: energía, sesión y estado del equipo
+    # ------------------------------------------------------------
+    def _h_bloquea_la_pantalla(self, texto, texto_lower):
+        self._responder(f"[KALIX]: {self.manos.bloquear_pc()}")
+
+    def _h_cancela_el_apagado(self, texto, texto_lower):
+        self._responder(f"[KALIX]: {self.manos.cancelar_apagado()}")
+
+    def _h_apaga_el_equipo(self, texto, texto_lower):
+        self._pedir_confirmacion(
+            "Voy a apagar el equipo en 30 segundos",
+            lambda: self.manos.apagar_pc(30)
+        )
+
+    def _h_reinicia_el_equipo(self, texto, texto_lower):
+        self._pedir_confirmacion(
+            "Voy a reiniciar el equipo en 30 segundos",
+            lambda: self.manos.reiniciar_pc(30)
+        )
+
+    def _h_suspende_el_equipo(self, texto, texto_lower):
+        self._responder(f"[KALIX]: {self.manos.suspender_pc()}")
+
+    def _h_cierra_la_sesion(self, texto, texto_lower):
+        self._pedir_confirmacion(
+            "Voy a cerrar tu sesión de Windows", self.manos.cerrar_sesion)
+
+    def _h_vacia_la_papelera(self, texto, texto_lower):
+        self._pedir_confirmacion(
+            "Voy a vaciar la papelera de reciclaje de forma permanente",
+            self.manos.vaciar_papelera
+        )
+
+    def _h_toma_una_captura(self, texto, texto_lower):
+        carpeta = self.config.get("Paths", "screenshot_folder")
+        mensaje, _ = self.manos.capturar_pantalla(carpeta)
+        self._responder(f"[KALIX]: {mensaje}",
+                        widget=("Captura", mensaje, "📸", 4000))
+
+    def _h_cuanta_bateria(self, texto, texto_lower):
+        self._responder(f"[KALIX]: {self.manos.estado_bateria()}")
+
+    def _h_activa_el_wifi(self, texto, texto_lower):
+        self._responder(f"[KALIX]: {self.manos.controlar_wifi(True)}")
+
+    def _h_desactiva_el_wifi(self, texto, texto_lower):
+        self._responder(f"[KALIX]: {self.manos.controlar_wifi(False)}")
 
     def _coincide_intencion(self, texto, palabras_clave):
         for raiz in palabras_clave:
@@ -286,94 +519,15 @@ class NeuralThread(QThread):
         """
         t = texto_lower
 
-        # --------------------------------------------------------
-        # ✅ CONFIRMACIÓN / CANCELACIÓN (lo primero de todo)
-        # --------------------------------------------------------
-        if any(f in t for f in ["confirmar envío", "confirmar envio", "confirma el envío", "confirma el envio"]):
-            self._responder(f"[KALIX]: {self.comms.confirmar_envio()}")
-            return True
-
-        if any(f in t for f in ["confirmar comando", "confirma el comando"]):
-            self._responder(f"[KALIX]: {self.terminal.confirmar()}")
-            return True
-
-        if t.strip() in ("confirmar", "confirmo", "sí confirmo", "si confirmo", "adelante", "sí, confirmo"):
-            if self.terminal.hay_pendiente():
-                self._responder(f"[KALIX]: {self.terminal.confirmar()}")
-            elif self.comms.hay_borrador_pendiente():
-                self._responder(f"[KALIX]: {self.comms.confirmar_envio()}")
-            else:
-                self._confirmar()
-            return True
-
-        if t.strip() in ("cancelar", "cancela", "olvídalo", "olvidalo", "no, cancela", "déjalo", "dejalo"):
-            if self.terminal.hay_pendiente():
-                self._responder(f"[KALIX]: {self.terminal.cancelar()}")
-            elif self.comms.hay_borrador_pendiente():
-                self._responder(f"[KALIX]: {self.comms.cancelar_envio()}")
-            else:
-                self._cancelar_confirmacion()
-            return True
+        # NOTA (FASE 8.0): la confirmación y la cancelación ya no están aquí.
+        # Viven en el registro de intenciones, que se consulta antes de
+        # llamar a esta función. Ver _construir_registro().
 
         # --------------------------------------------------------
         # ⚙️ FASE 2: COMPUTER SETTINGS (control contextual del PC)
         # --------------------------------------------------------
-        if any(f in t for f in ["bloquea la pantalla", "bloquea el equipo", "bloquea la sesión",
-                                "bloquea la sesion", "bloquea la pc"]):
-            self._responder(f"[KALIX]: {self.manos.bloquear_pc()}")
-            return True
-
-        if any(f in t for f in ["cancela el apagado", "cancela el reinicio", "no apagues"]):
-            self._responder(f"[KALIX]: {self.manos.cancelar_apagado()}")
-            return True
-
-        if any(f in t for f in ["apaga el equipo", "apaga la computadora", "apaga la pc", "apaga el ordenador"]):
-            self._pedir_confirmacion(
-                "Voy a apagar el equipo en 30 segundos",
-                lambda: self.manos.apagar_pc(30)
-            )
-            return True
-
-        if any(f in t for f in ["reinicia el equipo", "reinicia la computadora", "reinicia la pc", "reinicia el ordenador"]):
-            self._pedir_confirmacion(
-                "Voy a reiniciar el equipo en 30 segundos",
-                lambda: self.manos.reiniciar_pc(30)
-            )
-            return True
-
-        if any(f in t for f in ["suspende el equipo", "suspende la pc", "modo reposo", "pon a dormir el equipo"]):
-            self._responder(f"[KALIX]: {self.manos.suspender_pc()}")
-            return True
-
-        if any(f in t for f in ["cierra la sesión", "cierra la sesion", "cerrar sesión de windows"]):
-            self._pedir_confirmacion("Voy a cerrar tu sesión de Windows", self.manos.cerrar_sesion)
-            return True
-
-        if any(f in t for f in ["vacía la papelera", "vacia la papelera", "vaciar la papelera"]):
-            self._pedir_confirmacion(
-                "Voy a vaciar la papelera de reciclaje de forma permanente",
-                self.manos.vaciar_papelera
-            )
-            return True
-
-        if any(f in t for f in ["toma una captura", "captura la pantalla", "haz una captura", "screenshot"]):
-            carpeta = self.config.get("Paths", "screenshot_folder")
-            mensaje, _ = self.manos.capturar_pantalla(carpeta)
-            self._responder(f"[KALIX]: {mensaje}", widget=("Captura", mensaje, "📸", 4000))
-            return True
-
-        if any(f in t for f in ["cuánta batería", "cuanta bateria", "nivel de batería", "nivel de bateria",
-                                "cómo está la batería", "como esta la bateria"]):
-            self._responder(f"[KALIX]: {self.manos.estado_bateria()}")
-            return True
-
-        if any(f in t for f in ["activa el wifi", "enciende el wifi", "activa el wi-fi"]):
-            self._responder(f"[KALIX]: {self.manos.controlar_wifi(True)}")
-            return True
-
-        if any(f in t for f in ["desactiva el wifi", "apaga el wifi", "desactiva el wi-fi"]):
-            self._responder(f"[KALIX]: {self.manos.controlar_wifi(False)}")
-            return True
+        # NOTA (FASE 8.0): energía, sesión, captura, batería y wifi también
+        # están ya en el registro de intenciones.
 
         # --------------------------------------------------------
         # 🖥️ FASE 7.3: ESTADO DEL NÚCLEO Y CIBERSEGURIDAD
@@ -814,6 +968,7 @@ class NeuralThread(QThread):
         GUI, asi KALIX no depende exclusivamente del microfono.
         """
         texto_lower = texto.lower().strip()
+        self.ultima_intencion = None
 
         if origen == "voz":
             if self.modo_silencio:
@@ -852,6 +1007,16 @@ class NeuralThread(QThread):
         # "youtube") que capturarían estos comandos antes de que llegaran a
         # su módulo. Devuelve True si ya atendió la petición.
         # ============================================================
+        # FASE 8.0: el registro se consulta justo aquí, en el sitio que
+        # ocupaba la delegación, para que lo ya migrado conserve su lugar en
+        # el orden de ejecución. Mientras dure la migración, lo que el
+        # registro no reclama sigue bajando por la cascada de abajo.
+        intencion = self.registro.resolver(texto_lower, origen=origen)
+        if intencion:
+            self.ultima_intencion = intencion.id
+            intencion.handler(texto, texto_lower)
+            return
+
         if self._despachar_modulos_nuevos(texto, texto_lower):
             return
 

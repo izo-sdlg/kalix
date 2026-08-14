@@ -162,6 +162,8 @@ def clasificar(frase, inventario, origen="voz", estado=None):
             lineas.add(marco.f_lineno)
         return trazar
 
+    despachador.ultima_intencion = None
+
     anterior = sys.gettrace()
     sys.settrace(trazar)
     try:
@@ -174,6 +176,12 @@ def clasificar(frase, inventario, origen="voz", estado=None):
         pass
     finally:
         sys.settrace(anterior)
+
+    # Durante la migración del Paso 2 conviven las dos formas: lo que ya
+    # está en el registro se identifica por su id, y lo que sigue en la
+    # cascada, por las líneas que se ejecutaron.
+    if getattr(despachador, "ultima_intencion", None):
+        return despachador.ultima_intencion, emisiones
 
     return _rama_de(lineas, inventario), emisiones
 
