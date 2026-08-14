@@ -54,6 +54,11 @@ PATRON_ENVIO = re.compile(
 # El control de ventanas es un solo comando con seis verbos. El orden
 # importa poco aquí, pero el prefijo más largo debe poder distinguirse:
 # todos terminan en "la ventana de", así que no se solapan entre sí.
+COMANDOS_ARCHIVO = (
+    "lee el archivo", "resumen del archivo", "abre el archivo",
+    "analiza el archivo",
+)
+
 PREFIJOS_VENTANA = {
     "enfoca la ventana de": "enfocar_ventana",
     "cambia a la ventana de": "enfocar_ventana",
@@ -798,6 +803,210 @@ class NeuralThread(QThread):
                 frases=["programa un", "desarrolla un", "crea un script",
                         "escribe código"],
                 descripcion="Genera un script en Python y lo ejecuta aislado.",
+            ),
+
+            # --- Archivos ---
+            Intencion(
+                id="crea_un_archivo",
+                prioridad=3240,
+                handler=self._h_crea_un_archivo,
+                modo="empieza",
+                frases=["crea un archivo", "crea una nota", "crea el archivo"],
+                descripcion="Crea un archivo de texto, opcionalmente con contenido.",
+            ),
+            Intencion(
+                id="elimina_el_archivo",
+                prioridad=3250,
+                handler=self._h_elimina_el_archivo,
+                frases=["elimina el archivo", "borra el archivo"],
+                descripcion="Envía un archivo a la papelera.",
+            ),
+            Intencion(
+                id="renombra_el_archivo",
+                prioridad=3260,
+                handler=self._h_renombra_el_archivo,
+                frases=["renombra el archivo"],
+                requiere=[" a "],
+                descripcion="Renombra un archivo.",
+            ),
+            Intencion(
+                id="mueve_el_archivo",
+                prioridad=3270,
+                handler=self._h_mueve_el_archivo,
+                frases=["mueve el archivo"],
+                requiere=[" a "],
+                descripcion="Mueve un archivo a otra carpeta.",
+            ),
+
+            # --- Inventario ---
+            Intencion(
+                id="agrega_al_inventario",
+                prioridad=3280,
+                handler=self._h_agrega_al_inventario,
+                modo="empieza",
+                frases=["agrega al inventario", "añade al inventario"],
+                descripcion="Suma unidades de un artículo al inventario.",
+            ),
+            Intencion(
+                id="quita_del_inventario",
+                prioridad=3290,
+                handler=self._h_quita_del_inventario,
+                modo="empieza",
+                frases=["quita del inventario", "elimina del inventario"],
+                descripcion="Resta o elimina un artículo del inventario.",
+            ),
+            Intencion(
+                id="cuanto_tengo_de",
+                prioridad=3300,
+                handler=self._h_cuanto_tengo_de,
+                frases=["cuánto tengo de", "cuanto tengo de", "cuántos tengo de",
+                        "cuantos tengo de"],
+                descripcion="Consulta cuántas unidades hay de un artículo.",
+            ),
+            Intencion(
+                id="muestrame_el_inventario",
+                prioridad=3310,
+                handler=self._h_muestrame_el_inventario,
+                frases=["muéstrame el inventario", "muestrame el inventario",
+                        "qué hay en el inventario", "que hay en el inventario",
+                        "ver inventario"],
+                descripcion="Lista el inventario completo.",
+            ),
+            Intencion(
+                id="leer_o_abrir_archivo",
+                prioridad=3320,
+                handler=self._h_leer_o_abrir_archivo,
+                frases=list(COMANDOS_ARCHIVO),
+                descripcion="Abre un archivo, o lo lee y lo resume.",
+            ),
+
+            # --- Teclado ---
+            # El espacio final importa: "escribe" a secas no trae nada que
+            # teclear, y "escribe código" es del agente de desarrollo.
+            Intencion(
+                id="escribe",
+                prioridad=3330,
+                handler=self._h_escribe,
+                frases=["escribe ", "redacta "],
+                descripcion="Teclea un texto en la ventana activa.",
+            ),
+            Intencion(
+                id="presiona",
+                prioridad=3340,
+                handler=self._h_presiona,
+                frases=["presiona ", "pulsa "],
+                descripcion="Pulsa una tecla o combinación.",
+            ),
+
+            # --- Casa inteligente ---
+            Intencion(
+                id="iot_dispositivo",
+                prioridad=3350,
+                handler=self._h_iot_dispositivo,
+                modo="empieza",
+                frases=["enciende", "prende", "apaga"],
+                descripcion="Enciende o apaga un dispositivo de la casa.",
+            ),
+            Intencion(
+                id="modo_cine",
+                prioridad=3360,
+                handler=self._h_modo_cine,
+                frases=["modo cine", "modo película", "buenos días"],
+                descripcion="Activa una escena de casa inteligente.",
+            ),
+
+            # --- Atajos y programas ---
+            # Estos verbos van SIEMPRE antes que Spotify y YouTube: si no,
+            # "abre spotify" se interpreta como una búsqueda dentro del
+            # servicio, porque "spotify" es subcadena de la frase.
+            Intencion(
+                id="nueva_pestana",
+                prioridad=3370,
+                handler=self._h_nueva_pestana,
+                frases=["nueva pestaña", "cerrar ventana", "cierra esta ventana",
+                        "cerrar pestaña", "escritorio"],
+                descripcion="Atajos de ventana y escritorio.",
+            ),
+            Intencion(
+                id="cerrar_programa",
+                prioridad=3380,
+                handler=self._h_cerrar_programa,
+                frases=["cerrar", "cierra", "mata"],
+                descripcion="Cierra un programa por su nombre.",
+            ),
+            Intencion(
+                id="abrir_programa",
+                prioridad=3390,
+                handler=self._h_abrir_programa,
+                modo="empieza",
+                frases=["abre", "abrir", "inicia"],
+                descripcion="Abre un programa o una web conocida.",
+            ),
+
+            # --- Descargas ---
+            # OJO: abre_la_carpeta_de_descargas queda POR DEBAJO de
+            # abrir_programa, que empieza por "abre" y se la come. Es el bug
+            # que la rama tenía en el original; se conserva aquí para que el
+            # arreglo vaya en su propio commit.
+            Intencion(
+                id="cambia_la_carpeta_de_descargas_a",
+                prioridad=3400,
+                handler=self._h_cambia_la_carpeta_de_descargas_a,
+                modo="empieza",
+                frases=["cambia la carpeta de descargas a",
+                        "guarda las descargas en", "descarga las cosas en"],
+                descripcion="Cambia la carpeta donde se guardan las descargas.",
+            ),
+            Intencion(
+                id="abre_la_carpeta_de_descargas",
+                prioridad=3410,
+                handler=self._h_abre_la_carpeta_de_descargas,
+                frases=["abre la carpeta de descargas",
+                        "muéstrame la carpeta de descargas",
+                        "muestrame la carpeta de descargas", "abre mis descargas"],
+                descripcion="Abre la carpeta de descargas en el explorador.",
+            ),
+
+            # --- Multimedia ---
+            # Antes que Spotify/YouTube: esa sección captura cualquier frase
+            # con "youtube", y "descarga el video de youtube X" caería ahí.
+            Intencion(
+                id="descarga_el_video",
+                prioridad=3420,
+                handler=self._h_descarga_el_video,
+                frases=["descarga el video", "descarga un video", "descarga video"],
+                descripcion="Descarga un vídeo con yt-dlp.",
+            ),
+            Intencion(
+                id="descarga_el_audio",
+                prioridad=3430,
+                handler=self._h_descarga_el_audio,
+                frases=["descarga el audio", "descarga la música",
+                        "descarga la musica", "descarga mp3",
+                        "descarga la canción", "descarga la cancion"],
+                descripcion="Descarga solo el audio de un vídeo.",
+            ),
+            Intencion(
+                id="convierte_el_archivo",
+                prioridad=3440,
+                handler=self._h_convierte_el_archivo,
+                frases=["convierte el archivo"],
+                requiere=[" a "],
+                descripcion="Convierte un archivo multimedia a otro formato.",
+            ),
+            Intencion(
+                id="spotify",
+                prioridad=3450,
+                handler=self._h_spotify,
+                frases=["spotify"],
+                descripcion="Reproduce una búsqueda en Spotify.",
+            ),
+            Intencion(
+                id="youtube",
+                prioridad=3460,
+                handler=self._h_youtube,
+                frases=["youtube", "reproduce"],
+                descripcion="Reproduce una búsqueda en YouTube.",
             ),
         ])
 
@@ -1671,6 +1880,354 @@ class NeuralThread(QThread):
             self.terminal_signal.emit(f">>> [ERROR DEV]: {str(e)}")
             self.widget_signal.emit("DevAgent", f"Error: {e}", "❌", 6000)
 
+    # ------------------------------------------------------------
+    # Manejadores: archivos
+    # ------------------------------------------------------------
+    def _h_crea_un_archivo(self, texto, texto_lower):
+        resto = texto_lower
+        for basura in ["crea un archivo llamado", "crea una nota llamada",
+                       "crea el archivo llamado", "crea un archivo",
+                       "crea una nota", "crea el archivo"]:
+            resto = resto.replace(basura, "")
+        resto = resto.strip()
+
+        if " con el contenido " in resto:
+            nombre, contenido = resto.split(" con el contenido ", 1)
+        elif " que diga " in resto:
+            nombre, contenido = resto.split(" que diga ", 1)
+        else:
+            nombre, contenido = resto, ""
+
+        self._responder(
+            f"[KALIX]: {self.file_controller.crear_archivo(nombre.strip(), contenido.strip())}")
+
+    def _h_elimina_el_archivo(self, texto, texto_lower):
+        consulta = texto_lower
+        for basura in ["elimina el archivo", "borra el archivo", "llamado"]:
+            consulta = consulta.replace(basura, "")
+        self._responder(
+            f"[KALIX]: {self.file_controller.eliminar_archivo(consulta.strip())}")
+
+    def _h_renombra_el_archivo(self, texto, texto_lower):
+        resto = texto_lower.replace("renombra el archivo", "").strip()
+        consulta, nuevo_nombre = resto.rsplit(" a ", 1)
+        self._responder(
+            f"[KALIX]: {self.file_controller.renombrar_archivo(consulta.strip(), nuevo_nombre.strip())}")
+
+    def _h_mueve_el_archivo(self, texto, texto_lower):
+        resto = texto_lower.replace("mueve el archivo", "").strip()
+        consulta, destino = resto.rsplit(" a ", 1)
+        self._responder(
+            f"[KALIX]: {self.file_controller.mover_archivo(consulta.strip(), destino.strip())}")
+
+    def _h_leer_o_abrir_archivo(self, texto, texto_lower):
+        abrir = "abre" in texto_lower
+        limpio = texto_lower
+        for basura in list(COMANDOS_ARCHIVO) + ["llamado", "descargas",
+                                                "documentos", "escritorio",
+                                                "por favor", "kalix"]:
+            limpio = limpio.replace(basura, " ")
+        objetivo = limpio.strip()
+        if not objetivo:
+            return
+
+        if abrir:
+            ruta = self.file_reader.find_file(objetivo)
+            if ruta:
+                os.startfile(ruta)
+            return
+
+        contenido = self.file_reader.extract_text(objetivo)
+        if "Error" in contenido:
+            return
+        respuesta = self.brain.generate(prompt=f"Resume:\n{contenido}",
+                                        provider="ollama")
+        self._responder(f"[KALIX (Ollama)]: {respuesta}",
+                        re.sub(r'[*#_]', '', respuesta))
+
+    # ------------------------------------------------------------
+    # Manejadores: inventario
+    # ------------------------------------------------------------
+    def _h_agrega_al_inventario(self, texto, texto_lower):
+        resto = (texto_lower.replace("agrega al inventario", "")
+                            .replace("añade al inventario", "").strip())
+        numeros = re.findall(r'\d+', resto)
+        cantidad = int(numeros[0]) if numeros else 1
+        nombre = re.sub(r'\d+', '', resto).strip()
+        total = self.inventory.agregar_item(nombre, cantidad)
+        self._responder(
+            f"[KALIX]: Añadidos {cantidad} de '{nombre}' al inventario. "
+            f"Total actual: {total}.")
+
+    def _h_quita_del_inventario(self, texto, texto_lower):
+        resto = (texto_lower.replace("quita del inventario", "")
+                            .replace("elimina del inventario", "").strip())
+        numeros = re.findall(r'\d+', resto)
+
+        if numeros:
+            cantidad = int(numeros[0])
+            nombre = re.sub(r'\d+', '', resto).strip()
+            quedan = self.inventory.quitar_item(nombre, cantidad)
+            respuesta = (f"Quedan {quedan} de '{nombre}' en el inventario."
+                         if quedan else f"'{nombre}' ya no está en el inventario.")
+        else:
+            nombre = resto.strip()
+            eliminado = self.inventory.eliminar_item(nombre)
+            respuesta = (f"'{nombre}' eliminado del inventario." if eliminado
+                         else f"No encontré '{nombre}' en el inventario.")
+
+        self._responder(f"[KALIX]: {respuesta}")
+
+    def _h_cuanto_tengo_de(self, texto, texto_lower):
+        nombre = texto_lower
+        for basura in ["cuánto tengo de", "cuanto tengo de", "cuántos tengo de",
+                       "cuantos tengo de"]:
+            if basura in texto_lower:
+                nombre = texto_lower.split(basura, 1)[1].strip()
+                break
+
+        resultados = self.inventory.buscar_item(nombre)
+        if resultados:
+            detalle = "; ".join(f"{cant} de {nom}" for nom, cant, _cat, _ubi in resultados)
+            respuesta = f"Tienes {detalle} en el inventario."
+        else:
+            respuesta = f"No tengo registrado '{nombre}' en el inventario."
+        self._responder(f"[KALIX]: {respuesta}")
+
+    def _h_muestrame_el_inventario(self, texto, texto_lower):
+        inventario = self.inventory.listar_inventario()
+        if not inventario:
+            self._responder("[KALIX]: El inventario está vacío.")
+            return
+
+        en_pantalla = "\n".join(f"  - {nom}: {cant}"
+                                for nom, cant, _cat, _ubi in inventario)
+        dictado = ", ".join(f"{cant} de {nom}"
+                            for nom, cant, _cat, _ubi in inventario)
+        self._responder(f"[KALIX]:\n{en_pantalla}",
+                        f"En el inventario tienes: {dictado}.")
+
+    # ------------------------------------------------------------
+    # Manejadores: teclado
+    # ------------------------------------------------------------
+    def _h_escribe(self, texto, texto_lower):
+        self.terminal_signal.emit(">>> [SISTEMA] ⌨️ Usando teclado virtual...")
+        if "escribe " in texto_lower:
+            a_escribir = texto_lower.split("escribe ", 1)[1]
+        else:
+            a_escribir = texto_lower.split("redacta ", 1)[1]
+        self._responder(
+            f"[KALIX]: {self.manos.escribir_texto(a_escribir.strip().capitalize())}")
+
+    def _h_presiona(self, texto, texto_lower):
+        self.terminal_signal.emit(">>> [SISTEMA] ⌨️ Ejecutando pulsación...")
+        tecla = texto_lower
+        for palabra in ["presiona", "pulsa", "la tecla", "la", "tecla",
+                        "porfa", "por favor"]:
+            tecla = tecla.replace(palabra, "")
+        self._responder(f"[KALIX]: {self.manos.presionar_tecla(tecla.strip())}")
+
+    # ------------------------------------------------------------
+    # Manejadores: casa inteligente
+    # ------------------------------------------------------------
+    def _h_iot_dispositivo(self, texto, texto_lower):
+        estado = "on" if texto_lower.startswith(("enciende", "prende")) else "off"
+
+        dispositivo = texto_lower
+        for palabra in ["enciende", "prende", "apaga", "las", "los", "la", "el",
+                        "por favor"]:
+            dispositivo = dispositivo.replace(palabra, "")
+        dispositivo = dispositivo.strip()
+        if not dispositivo:
+            return
+
+        self.terminal_signal.emit(
+            f">>> [SISTEMA] 💡 Enviando pulso IoT ({estado.upper()}) a {dispositivo}...")
+        self.widget_signal.emit(
+            "Smart Home", f"Comando IoT: {estado.upper()} -> {dispositivo}",
+            "🔌", 4000)
+        self._responder(
+            f"[KALIX (IoT)]: {self.iot.control_device(dispositivo, estado)}")
+
+    def _h_modo_cine(self, texto, texto_lower):
+        escena = ("cine" if "cine" in texto_lower or "película" in texto_lower
+                  else "buenos días")
+        self.terminal_signal.emit(
+            f">>> [SISTEMA] 🎬 Activando Macro IoT: {escena.upper()}...")
+        self.widget_signal.emit(
+            "Smart Home", f"Ejecutando escena: {escena.capitalize()}", "🏠", 5000)
+        self._responder(f"[KALIX (IoT)]: {self.iot.activate_scene(escena)}")
+
+    # ------------------------------------------------------------
+    # Manejadores: atajos y programas
+    # ------------------------------------------------------------
+    def _h_nueva_pestana(self, texto, texto_lower):
+        if "nueva pestaña" in texto_lower:
+            atajo = "nueva pestaña"
+        elif "ventana" in texto_lower:
+            atajo = "cerrar ventana"
+        elif "pestaña" in texto_lower:
+            atajo = "cerrar pestaña"
+        else:
+            atajo = "mostrar escritorio"
+        self.terminal_signal.emit(f"[KALIX]: {self.manos.ejecutar_atajo(atajo)}")
+
+    def _h_cerrar_programa(self, texto, texto_lower):
+        programa = texto_lower
+        for palabra in ["cerrar", "cierra", "mata", "el", "la"]:
+            programa = programa.replace(palabra, "")
+        programa = programa.strip()
+        if programa:
+            self.terminal_signal.emit(
+                f"[KALIX]: {self.manos.cerrar_programa(programa)}")
+
+    def _h_abrir_programa(self, texto, texto_lower):
+        programa = texto_lower
+        for palabra in ["abrir", "abre", "inicia", "la"]:
+            programa = programa.replace(palabra, "")
+        programa = programa.strip()
+        if not programa:
+            return
+
+        if "youtube" in programa:
+            respuesta = "Abriendo YouTube"
+            os.system("start https://www.youtube.com")
+        elif "google" in programa:
+            respuesta = "Abriendo Google"
+            os.system("start https://www.google.com")
+        else:
+            respuesta = self.manos.abrir_programa(programa)
+
+        self._responder(f"[KALIX]: {respuesta}")
+
+    # ------------------------------------------------------------
+    # Manejadores: descargas
+    # ------------------------------------------------------------
+    def _h_cambia_la_carpeta_de_descargas_a(self, texto, texto_lower):
+        ruta = self._recortar_prefijo(
+            texto, texto_lower,
+            ["cambia la carpeta de descargas a", "guarda las descargas en",
+             "descarga las cosas en"], por_defecto="").strip('"')
+
+        if not ruta:
+            self._responder("[KALIX]: No entendí a qué carpeta quieres que descargue.")
+            return
+
+        try:
+            self.media_downloader.set_carpeta_descargas(ruta)
+            self.config.set("Paths", "download_folder", ruta)
+            respuesta = f"Listo. A partir de ahora descargaré en {ruta}."
+        except Exception as e:
+            respuesta = f"No pude usar esa carpeta: {e}"
+        self._responder(f"[KALIX]: {respuesta}")
+
+    def _h_abre_la_carpeta_de_descargas(self, texto, texto_lower):
+        try:
+            os.startfile(self.media_downloader.carpeta_descargas)
+            respuesta = "Ahí la tienes."
+        except Exception as e:
+            respuesta = f"No pude abrir la carpeta: {e}"
+        self._responder(f"[KALIX]: {respuesta}")
+
+    # ------------------------------------------------------------
+    # Manejadores: multimedia
+    # ------------------------------------------------------------
+    def _consulta_multimedia(self, texto, texto_lower, prefijos):
+        """
+        Aísla lo que hay que buscar en una orden de descarga.
+
+        Se limpia sobre texto_lower, pero si el original traía una URL se usa
+        esa: los IDs de YouTube distinguen mayúsculas y minúsculas.
+        """
+        consulta = texto_lower
+        for basura in prefijos:
+            consulta = consulta.replace(basura, "")
+        url_original = _URL_RE.search(texto)
+        return url_original.group(0) if url_original else consulta.strip()
+
+    def _h_descarga_el_video(self, texto, texto_lower):
+        consulta = self._consulta_multimedia(texto, texto_lower, [
+            "descarga el video de youtube", "descarga el video de",
+            "descarga un video de", "descarga video de", "descarga el video",
+            "descarga un video", "descarga video"])
+
+        self.widget_signal.emit("Descarga", f"Descargando video: {consulta}...",
+                                "⬇️", 0)
+        threading.Thread(
+            target=self.voice.speak_blocking,
+            args=("Iniciando descarga del video, esto puede tardar.",),
+            daemon=True).start()
+        self.terminal_signal.emit(
+            f">>> [DOWNLOADER] Descargando video: '{consulta}'...")
+
+        try:
+            exito, respuesta = self.media_downloader.descargar_video(
+                consulta,
+                on_progreso=lambda pct: self.progress_signal.emit("Descarga", pct))
+        except Exception as e:
+            exito, respuesta = False, f"Error al descargar el video: {e}"
+
+        self.widget_signal.emit("Descarga", respuesta,
+                                "✅" if exito else "❌", 6000)
+        self._responder(f"[KALIX]: {respuesta}")
+
+    def _h_descarga_el_audio(self, texto, texto_lower):
+        consulta = self._consulta_multimedia(texto, texto_lower, [
+            "descarga el audio de youtube", "descarga el audio de",
+            "descarga la música de", "descarga la musica de", "descarga mp3 de",
+            "descarga la canción de", "descarga la cancion de",
+            "descarga el audio", "descarga la música", "descarga la musica",
+            "descarga mp3", "descarga la canción", "descarga la cancion"])
+
+        self.widget_signal.emit("Descarga", f"Descargando audio: {consulta}...",
+                                "🎧", 0)
+        threading.Thread(
+            target=self.voice.speak_blocking,
+            args=("Iniciando descarga del audio, esto puede tardar.",),
+            daemon=True).start()
+        self.terminal_signal.emit(
+            f">>> [DOWNLOADER] Descargando audio: '{consulta}'...")
+
+        try:
+            exito, respuesta = self.media_downloader.descargar_audio(
+                consulta,
+                on_progreso=lambda pct: self.progress_signal.emit("Descarga", pct))
+        except Exception as e:
+            exito, respuesta = False, f"Error al descargar el audio: {e}"
+
+        self.widget_signal.emit("Descarga", respuesta,
+                                "✅" if exito else "❌", 6000)
+        self._responder(f"[KALIX]: {respuesta}")
+
+    def _h_convierte_el_archivo(self, texto, texto_lower):
+        resto = texto_lower.replace("convierte el archivo", "").strip()
+        consulta, formato = resto.rsplit(" a ", 1)
+        self.terminal_signal.emit(
+            f">>> [FILE_PROCESSOR] Convirtiendo '{consulta.strip()}' a "
+            f"{formato.strip()}...")
+        try:
+            respuesta = self.file_processor.convertir_archivo(
+                consulta.strip(), formato.strip())
+        except Exception as e:
+            respuesta = f"Error al convertir el archivo: {e}"
+        self._responder(f"[KALIX]: {respuesta}")
+
+    def _h_spotify(self, texto, texto_lower):
+        busqueda = texto_lower
+        for basura in ["reproduce", "pon ", "en spotify", "spotify"]:
+            busqueda = busqueda.replace(basura, "")
+        busqueda = busqueda.strip()
+        self.widget_signal.emit("Spotify", f"Buscando: {busqueda}...", "🎵", 6000)
+        self._responder(f"[KALIX]: {self.manos.reproducir_en_spotify(busqueda)}")
+
+    def _h_youtube(self, texto, texto_lower):
+        busqueda = texto_lower
+        for basura in ["busca en youtube", "reproduce", "pon ", "en youtube"]:
+            busqueda = busqueda.replace(basura, "")
+        busqueda = busqueda.strip()
+        self.widget_signal.emit("YouTube", f"Reproduciendo: {busqueda}", "▶️", 6000)
+        self._responder(f"[KALIX]: {self.manos.reproducir_en_youtube(busqueda)}")
+
     def _coincide_intencion(self, texto, palabras_clave):
         for raiz in palabras_clave:
             if not re.search(r'\b' + re.escape(raiz) + r'\w*\b', texto):
@@ -1865,10 +2422,16 @@ class NeuralThread(QThread):
 
     def procesar_comando(self, texto, origen="voz"):
         """
-        Motor central de interpretacion de comandos de KALIX.
-        FASE 6.5: unificado para aceptar tanto texto transcrito por voz
-        como texto escrito manualmente desde la barra de comandos de la
-        GUI, asi KALIX no depende exclusivamente del microfono.
+        Motor central de interpretación de comandos de KALIX.
+
+        Acepta tanto lo transcrito por voz como lo escrito en la barra de
+        comandos de la GUI (FASE 6.5), así KALIX no depende del micrófono.
+
+        El cuerpo es corto a propósito. Lo que decide qué hace cada frase
+        es la tabla de _construir_registro(), no el orden de este método:
+        aquí solo quedan las tres cosas que no son despacho de intenciones
+        -la compuerta del modo silencio, la normalización del texto y el
+        apagado de emergencia- y la salida por defecto hacia la IA.
         """
         texto_lower = texto.lower().strip()
         self.ultima_intencion = None
@@ -1889,383 +2452,58 @@ class NeuralThread(QThread):
         self.terminal_signal.emit(f"[USER]: {texto}")
         if texto_lower.startswith("kalix "):
             texto_lower = texto_lower.replace("kalix ", "", 1)
-        texto_limpio = texto_lower
 
-        # ============================================================
-        # 0. KILL SWITCH 
-        # ============================================================
-        if any(comando in texto_lower for comando in ["apágate", "apagar sistema", "desconéctate", "cierra el sistema"]):
-            self.terminal_signal.emit(">>> [SISTEMA] ⚠️ Iniciando secuencia de apagado...")
-            self.voice.speak_blocking("Desconectando sistemas centrales. Hasta luego, Arquitecto.")
-            # <--- NUEVO: Desbloqueamos el hardware antes de morir --->
-            self.centinela_activo = False 
-            self.vision.stop_camera() 
-                    
+        # --- Apagado de emergencia ---
+        # No pasa por el registro a propósito: tiene que funcionar aunque la
+        # tabla esté mal, y mata el proceso en vez de devolver una respuesta.
+        if any(c in texto_lower for c in ["apágate", "apagar sistema",
+                                          "desconéctate", "cierra el sistema"]):
+            self.terminal_signal.emit(
+                ">>> [SISTEMA] ⚠️ Iniciando secuencia de apagado...")
+            self.voice.speak_blocking(
+                "Desconectando sistemas centrales. Hasta luego, Arquitecto.")
+            # Se libera el hardware antes de morir.
+            self.centinela_activo = False
+            self.vision.stop_camera()
             os._exit(0)
 
-        # ============================================================
-        # 0.4. 🆕 MÓDULOS NUEVOS (Fases 3, 4, 5 y 7)
-        # Se consultan AQUÍ, temprano, a propósito: más abajo hay reglas muy
-        # genéricas ("abre X", "apaga X", "cierra X", cualquier frase con
-        # "youtube") que capturarían estos comandos antes de que llegaran a
-        # su módulo. Devuelve True si ya atendió la petición.
-        # ============================================================
-        # FASE 8.0: el registro se consulta justo aquí, en el sitio que
-        # ocupaba la delegación a _despachar_modulos_nuevos, que ya no existe:
-        # sus 49 ramas están todas en la tabla. Lo que el registro no reclama
-        # sigue bajando por la cascada de abajo, que aún queda por migrar.
+        # --- Despacho ---
         intencion = self.registro.resolver(texto_lower, origen=origen)
         if intencion:
             self.ultima_intencion = intencion.id
             intencion.handler(texto, texto_lower)
             return
 
-        # ============================================================
-        # 7.5. 📁 CRUD DE ARCHIVOS (FASE 2)
-        # ============================================================
-        elif texto_lower.startswith(("crea un archivo", "crea una nota", "crea el archivo")):
-            resto = texto_lower
-            for basura in ["crea un archivo llamado", "crea una nota llamada", "crea el archivo llamado", "crea un archivo", "crea una nota", "crea el archivo"]:
-                resto = resto.replace(basura, "")
-            resto = resto.strip()
-            if " con el contenido " in resto:
-                nombre_archivo, contenido = resto.split(" con el contenido ", 1)
-            elif " que diga " in resto:
-                nombre_archivo, contenido = resto.split(" que diga ", 1)
-            else:
-                nombre_archivo, contenido = resto, ""
-            respuesta_sistema = self.file_controller.crear_archivo(nombre_archivo.strip(), contenido.strip())
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
+        # --- Salida por defecto: nadie la reclamó, va a la IA ---
+        self._chat_con_ia(texto)
 
-        elif any(frase in texto_lower for frase in ["elimina el archivo", "borra el archivo"]):
-            query = texto_lower
-            for basura in ["elimina el archivo", "borra el archivo", "llamado"]:
-                query = query.replace(basura, "")
-            respuesta_sistema = self.file_controller.eliminar_archivo(query.strip())
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
+    def _chat_con_ia(self, texto):
+        """
+        Conversación libre: lo que ninguna intención reclama.
 
-        elif "renombra el archivo" in texto_lower and " a " in texto_lower:
-            resto = texto_lower.replace("renombra el archivo", "").strip()
-            query, nuevo_nombre = resto.rsplit(" a ", 1)
-            respuesta_sistema = self.file_controller.renombrar_archivo(query.strip(), nuevo_nombre.strip())
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        elif "mueve el archivo" in texto_lower and " a " in texto_lower:
-            resto = texto_lower.replace("mueve el archivo", "").strip()
-            query, carpeta_destino = resto.rsplit(" a ", 1)
-            respuesta_sistema = self.file_controller.mover_archivo(query.strip(), carpeta_destino.strip())
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        # ============================================================
-        # 7.6. 📦 INVENTARIO LOCAL (FASE 2)
-        # ============================================================
-        elif texto_lower.startswith("agrega al inventario") or texto_lower.startswith("añade al inventario"):
-            resto = texto_lower.replace("agrega al inventario", "").replace("añade al inventario", "").strip()
-            numeros = re.findall(r'\d+', resto)
-            cantidad = int(numeros[0]) if numeros else 1
-            nombre_item = re.sub(r'\d+', '', resto).strip()
-            nueva_cantidad = self.inventory.agregar_item(nombre_item, cantidad)
-            respuesta_sistema = f"Añadidos {cantidad} de '{nombre_item}' al inventario. Total actual: {nueva_cantidad}."
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        elif texto_lower.startswith("quita del inventario") or texto_lower.startswith("elimina del inventario"):
-            resto = texto_lower.replace("quita del inventario", "").replace("elimina del inventario", "").strip()
-            numeros = re.findall(r'\d+', resto)
-            if numeros:
-                cantidad = int(numeros[0])
-                nombre_item = re.sub(r'\d+', '', resto).strip()
-                resultado = self.inventory.quitar_item(nombre_item, cantidad)
-                respuesta_sistema = f"Quedan {resultado} de '{nombre_item}' en el inventario." if resultado else f"'{nombre_item}' ya no está en el inventario."
-            else:
-                nombre_item = resto.strip()
-                eliminado = self.inventory.eliminar_item(nombre_item)
-                respuesta_sistema = f"'{nombre_item}' eliminado del inventario." if eliminado else f"No encontré '{nombre_item}' en el inventario."
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        elif any(frase in texto_lower for frase in ["cuánto tengo de", "cuanto tengo de", "cuántos tengo de", "cuantos tengo de"]):
-            for basura in ["cuánto tengo de", "cuanto tengo de", "cuántos tengo de", "cuantos tengo de"]:
-                if basura in texto_lower:
-                    nombre_item = texto_lower.split(basura, 1)[1].strip()
-                    break
-            resultados = self.inventory.buscar_item(nombre_item)
-            if resultados:
-                respuesta_sistema = "; ".join(f"{cant} de {nom}" for nom, cant, cat, ubi in resultados)
-                respuesta_sistema = f"Tienes {respuesta_sistema} en el inventario."
-            else:
-                respuesta_sistema = f"No tengo registrado '{nombre_item}' en el inventario."
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        elif any(frase in texto_lower for frase in ["muéstrame el inventario", "muestrame el inventario", "qué hay en el inventario", "que hay en el inventario", "ver inventario"]):
-            inventario = self.inventory.listar_inventario()
-            if inventario:
-                respuesta_texto = "\n".join(f"  - {nom}: {cant}" for nom, cant, cat, ubi in inventario)
-                respuesta_dictado = ", ".join(f"{cant} de {nom}" for nom, cant, cat, ubi in inventario)
-                self.terminal_signal.emit(f"[KALIX]:\n{respuesta_texto}")
-                threading.Thread(target=self.voice.speak_blocking, args=(f"En el inventario tienes: {respuesta_dictado}.",), daemon=True).start()
-            else:
-                respuesta_sistema = "El inventario está vacío."
-                self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-                threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        comandos_archivo = ["lee el archivo", "resumen del archivo", "abre el archivo", "analiza el archivo"]
-        if any(comando in texto_lower for comando in comandos_archivo):
-            intent_abrir = "abre" in texto_lower
-            texto_limpio = texto_lower
-            for basura in comandos_archivo + ["llamado", "descargas", "documentos", "escritorio", "por favor", "kalix"]:
-                texto_limpio = texto_limpio.replace(basura, " ")
-            archivo_objetivo = texto_limpio.strip()
-            if archivo_objetivo:
-                if intent_abrir:
-                    filepath = self.file_reader.find_file(archivo_objetivo)
-                    if filepath: os.startfile(filepath)
-                else:
-                    contenido = self.file_reader.extract_text(archivo_objetivo)
-                    if "Error" not in contenido:
-                        respuesta_ia = self.brain.generate(prompt=f"Resume:\n{contenido}", provider="ollama")
-                        self.terminal_signal.emit(f"[KALIX (Ollama)]: {respuesta_ia}")
-                        threading.Thread(target=self.voice.speak_blocking, args=(re.sub(r'[*#_]', '', respuesta_ia),), daemon=True).start()
-            return
-
-        # ============================================================
-        # 8.5. ⌨️ ESCRIBIR / REDACTAR (faltaba portar de kalix_gui.py)
-        # ============================================================
-        elif "escribe " in texto_lower or "redacta " in texto_lower:
-            self.terminal_signal.emit(">>> [SISTEMA] ⌨️ Usando teclado virtual...")
-            if "escribe " in texto_lower:
-                texto_a_escribir = texto_lower.split("escribe ", 1)[1]
-            else:
-                texto_a_escribir = texto_lower.split("redacta ", 1)[1]
-            respuesta_sistema = self.manos.escribir_texto(texto_a_escribir.strip().capitalize())
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        # ============================================================
-        # 8.6. ⌨️ PRESIONAR TECLAS (faltaba portar de kalix_gui.py)
-        # ============================================================
-        elif "presiona " in texto_lower or "pulsa " in texto_lower:
-            self.terminal_signal.emit(">>> [SISTEMA] ⌨️ Ejecutando pulsación...")
-            tecla = texto_lower
-            for palabra in ["presiona", "pulsa", "la tecla", "la", "tecla", "porfa", "por favor"]:
-                tecla = tecla.replace(palabra, "")
-            respuesta_sistema = self.manos.presionar_tecla(tecla.strip())
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        # ============================================================
-        # 8.7. 🏠 SMART HOME DINÁMICO (IoT)
-        # ============================================================
-        elif texto_lower.startswith(("enciende", "prende", "apaga")):
-            estado = "on" if texto_lower.startswith(("enciende", "prende")) else "off"
-                    
-            # Filtramos las palabras para aislar el nombre del aparato
-            dispositivo = texto_lower
-            for palabra in ["enciende", "prende", "apaga", "las", "los", "la", "el", "por favor"]:
-                dispositivo = dispositivo.replace(palabra, "")
-            dispositivo = dispositivo.strip()
-                    
-            if dispositivo:
-                self.terminal_signal.emit(f">>> [SISTEMA] 💡 Enviando pulso IoT ({estado.upper()}) a {dispositivo}...")
-                self.widget_signal.emit("Smart Home", f"Comando IoT: {estado.upper()} -> {dispositivo}", "🔌", 4000)
-                        
-                respuesta = self.iot.control_device(dispositivo, estado)
-                self.terminal_signal.emit(f"[KALIX (IoT)]: {respuesta}")
-                threading.Thread(target=self.voice.speak_blocking, args=(respuesta,), daemon=True).start()
-            return
-
-        elif any(comando in texto_lower for comando in ["modo cine", "modo película", "buenos días"]):
-            escena = "cine" if "cine" in texto_lower or "película" in texto_lower else "buenos días"
-            self.terminal_signal.emit(f">>> [SISTEMA] 🎬 Activando Macro IoT: {escena.upper()}...")
-            self.widget_signal.emit("Smart Home", f"Ejecutando escena: {escena.capitalize()}", "🏠", 5000)
-                    
-            respuesta = self.iot.activate_scene(escena)
-            self.terminal_signal.emit(f"[KALIX (IoT)]: {respuesta}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta,), daemon=True).start()
-            return
-
-        # ============================================================
-        # 9. ATAJOS Y CONTROL DE PROGRAMAS
-        # IMPORTANTE: estos verbos de sistema (cerrar/abrir) SIEMPRE
-        # antes que Spotify/YouTube. Si no, "abre spotify" o "cierra
-        # youtube" se malinterpretan como búsquedas dentro del propio
-        # servicio, porque "spotify"/"youtube" son substring de la frase.
-        # ============================================================
-        elif any(frase in texto_lower for frase in ["nueva pestaña", "cerrar ventana", "cierra esta ventana", "cerrar pestaña", "escritorio"]):
-            atajo = "nueva pestaña" if "nueva pestaña" in texto_lower else "cerrar ventana" if "ventana" in texto_lower else "cerrar pestaña" if "pestaña" in texto_lower else "mostrar escritorio"
-            self.terminal_signal.emit(f"[KALIX]: {self.manos.ejecutar_atajo(atajo)}")
-            return
-
-        elif any(palabra in texto_lower for palabra in ["cerrar", "cierra", "mata"]):
-            programa = texto_lower.replace("cerrar", "").replace("cierra", "").replace("mata", "").replace("el", "").replace("la", "").strip()
-            if programa: self.terminal_signal.emit(f"[KALIX]: {self.manos.cerrar_programa(programa)}")
-            return
-
-        elif texto_lower.startswith(("abre", "abrir", "inicia")):
-            programa = texto_lower.replace("abrir", "").replace("abre", "").replace("inicia", "").replace("la", "").strip()
-            if programa:
-                resp = "Abriendo YouTube" if "youtube" in programa else "Abriendo Google" if "google" in programa else self.manos.abrir_programa(programa)
-                if "youtube" in programa: os.system("start https://www.youtube.com")
-                elif "google" in programa: os.system("start https://www.google.com")
-                self.terminal_signal.emit(f"[KALIX]: {resp}")
-                threading.Thread(target=self.voice.speak_blocking, args=(resp,), daemon=True).start()
-            return
-
-        # ============================================================
-        # 9.4. 📂 CARPETA DE DESCARGAS (FASE 6.6)
-        # ============================================================
-        elif texto_lower.startswith(("cambia la carpeta de descargas a", "guarda las descargas en", "descarga las cosas en")):
-            for basura in ["cambia la carpeta de descargas a", "guarda las descargas en", "descarga las cosas en"]:
-                if texto_lower.startswith(basura):
-                    ruta = texto[len(basura):].strip().strip('"')
-                    break
-            if not ruta:
-                respuesta_sistema = "No entendí a qué carpeta quieres que descargue."
-            else:
-                try:
-                    self.media_downloader.set_carpeta_descargas(ruta)
-                    self.config.set("Paths", "download_folder", ruta)
-                    respuesta_sistema = f"Listo. A partir de ahora descargaré en {ruta}."
-                except Exception as e:
-                    respuesta_sistema = f"No pude usar esa carpeta: {e}"
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        elif any(frase in texto_lower for frase in ["abre la carpeta de descargas", "muéstrame la carpeta de descargas", "muestrame la carpeta de descargas", "abre mis descargas"]):
-            try:
-                os.startfile(self.media_downloader.carpeta_descargas)
-                respuesta_sistema = "Ahí la tienes."
-            except Exception as e:
-                respuesta_sistema = f"No pude abrir la carpeta: {e}"
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        # ============================================================
-        # 9.5. ⬇️ DESCARGA Y CONVERSIÓN MULTIMEDIA (FASE 6)
-        # IMPORTANTE: va ANTES de la sección 10 (Spotify/YouTube) porque
-        # esa sección captura cualquier frase que contenga "youtube", y
-        # "descarga el video de youtube X" caería ahí si no se intercepta primero.
-        # ============================================================
-        elif any(frase in texto_lower for frase in ["descarga el video", "descarga un video", "descarga video"]):
-            query = texto_lower
-            for basura in ["descarga el video de youtube", "descarga el video de", "descarga un video de", "descarga video de", "descarga el video", "descarga un video", "descarga video"]:
-                query = query.replace(basura, "")
-            query = query.strip()
-            # texto_lower rompe las URLs (mayúsculas importan en los IDs de YouTube):
-            # si el comando original traía una URL, usamos esa, no la versión en minúsculas.
-            url_original = _URL_RE.search(texto)
-            if url_original:
-                query = url_original.group(0)
-            self.widget_signal.emit("Descarga", f"Descargando video: {query}...", "⬇️", 0)
-            threading.Thread(target=self.voice.speak_blocking, args=("Iniciando descarga del video, esto puede tardar.",), daemon=True).start()
-            self.terminal_signal.emit(f">>> [DOWNLOADER] Descargando video: '{query}'...")
-            try:
-                exito, respuesta_sistema = self.media_downloader.descargar_video(
-                    query, on_progreso=lambda pct: self.progress_signal.emit("Descarga", pct)
-                )
-            except Exception as e:
-                exito, respuesta_sistema = False, f"Error al descargar el video: {e}"
-            self.widget_signal.emit("Descarga", respuesta_sistema, "✅" if exito else "❌", 6000)
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        elif any(frase in texto_lower for frase in ["descarga el audio", "descarga la música", "descarga la musica", "descarga mp3", "descarga la canción", "descarga la cancion"]):
-            query = texto_lower
-            for basura in ["descarga el audio de youtube", "descarga el audio de", "descarga la música de", "descarga la musica de", "descarga mp3 de", "descarga la canción de", "descarga la cancion de", "descarga el audio", "descarga la música", "descarga la musica", "descarga mp3", "descarga la canción", "descarga la cancion"]:
-                query = query.replace(basura, "")
-            query = query.strip()
-            url_original = _URL_RE.search(texto)
-            if url_original:
-                query = url_original.group(0)
-            self.widget_signal.emit("Descarga", f"Descargando audio: {query}...", "🎧", 0)
-            threading.Thread(target=self.voice.speak_blocking, args=("Iniciando descarga del audio, esto puede tardar.",), daemon=True).start()
-            self.terminal_signal.emit(f">>> [DOWNLOADER] Descargando audio: '{query}'...")
-            try:
-                exito, respuesta_sistema = self.media_downloader.descargar_audio(
-                    query, on_progreso=lambda pct: self.progress_signal.emit("Descarga", pct)
-                )
-            except Exception as e:
-                exito, respuesta_sistema = False, f"Error al descargar el audio: {e}"
-            self.widget_signal.emit("Descarga", respuesta_sistema, "✅" if exito else "❌", 6000)
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        elif "convierte el archivo" in texto_lower and " a " in texto_lower:
-            resto = texto_lower.replace("convierte el archivo", "").strip()
-            query, formato_destino = resto.rsplit(" a ", 1)
-            self.terminal_signal.emit(f">>> [FILE_PROCESSOR] Convirtiendo '{query.strip()}' a {formato_destino.strip()}...")
-            try:
-                respuesta_sistema = self.file_processor.convertir_archivo(query.strip(), formato_destino.strip())
-            except Exception as e:
-                respuesta_sistema = f"Error al convertir el archivo: {e}"
-            self.terminal_signal.emit(f"[KALIX]: {respuesta_sistema}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta_sistema,), daemon=True).start()
-            return
-
-        # ============================================================
-        # 10. SPOTIFY Y YOUTUBE (búsquedas específicas dentro del servicio)
-        # ============================================================
-        elif "spotify" in texto_lower:
-            busqueda = texto_lower.replace("reproduce", "").replace("pon ", "").replace("en spotify", "").replace("spotify", "").strip()
-            self.widget_signal.emit("Spotify", f"Buscando: {busqueda}...", "🎵", 6000)
-            respuesta = self.manos.reproducir_en_spotify(busqueda)
-            self.terminal_signal.emit(f"[KALIX]: {respuesta}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta,), daemon=True).start()
-            return
-
-        elif "youtube" in texto_lower or "reproduce" in texto_lower:
-            busqueda = texto_lower.replace("busca en youtube", "").replace("reproduce", "").replace("pon ", "").replace("en youtube", "").strip()
-            self.widget_signal.emit("YouTube", f"Reproduciendo: {busqueda}", "▶️", 6000)
-            respuesta = self.manos.reproducir_en_youtube(busqueda)
-            self.terminal_signal.emit(f"[KALIX]: {respuesta}")
-            threading.Thread(target=self.voice.speak_blocking, args=(respuesta,), daemon=True).start()
-            return
-
-        # ==========================================
-        # 11. CHAT NORMAL CON LA IA (FALLBACK)
-        # ==========================================
-        # FASE 1.2: ya no se fuerza "gemini". Se usa el proveedor que el
-        # usuario eligió en el Panel de Control, con respaldo automático a los
-        # demás si ese falla.
+        FASE 1.2: no se fuerza Gemini. Se usa el proveedor elegido en el
+        Panel de Control, con respaldo automático a los demás si falla.
+        """
         proveedor = self.config.get("IA", "provider") or "gemini"
-        self.terminal_signal.emit(f">>> [SISTEMA] Procesando con IA ({proveedor})...")
+        self.terminal_signal.emit(
+            f">>> [SISTEMA] Procesando con IA ({proveedor})...")
         try:
-            respuesta_ia = self.brain.generate(
+            respuesta = self.brain.generate(
                 prompt=texto,
                 provider=proveedor,
                 con_respaldo=bool(self.config.get("IA", "auto_fallback")),
             )
-            texto_limpio = re.sub(r'[*#_]', '', respuesta_ia)
-            self.terminal_signal.emit(f"[KALIX]: {texto_limpio}")
-            threading.Thread(target=self.voice.speak_blocking, args=(texto_limpio,), daemon=True).start()
+            limpio = re.sub(r'[*#_]', '', respuesta)
+            self._responder(f"[KALIX]: {limpio}")
 
-            # FASE 5.1: archivamos el turno en la memoria vectorial para que
-            # KALIX pueda recordar de qué se habló en sesiones anteriores.
-            # Va en un hilo aparte porque generar el embedding tarda y no
-            # debe retrasar la respuesta hablada.
+            # FASE 5.1: el turno se archiva en la memoria vectorial para que
+            # KALIX recuerde de qué se habló en sesiones anteriores. En un
+            # hilo aparte: generar el embedding tarda y no debe retrasar la
+            # respuesta hablada.
             if self.config.get("IA", "save_history"):
                 threading.Thread(
                     target=self.brain.memory.guardar_conversacion,
-                    args=(texto, texto_limpio),
+                    args=(texto, limpio),
                     daemon=True
                 ).start()
         except Exception as e:
