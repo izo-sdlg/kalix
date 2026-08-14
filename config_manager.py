@@ -74,6 +74,19 @@ class ConfigManager:
                 # la escucha de comandos; si tu driver no lo permite, apágalo
                 # y el orbe vuelve a su animación de siempre.
                 "mic_reactivo": True,
+
+                # FASE 8.4 - Motor de reconocimiento de voz.
+                #   whisper  faster-whisper en local: sin internet, sin cuota
+                #            y sin mandar tu audio a nadie.
+                #   google   el endpoint web de Google. Necesita conexión y
+                #            envía cada frase a un tercero.
+                "motor_stt": "whisper",
+                # tiny | base | small | medium | large-v3
+                # small es el equilibrio en CPU: entiende bien el español y
+                # transcribe una orden corta en cosa de un segundo.
+                "whisper_modelo": "small",
+                # int8 en CPU, float16 si algún día hay GPU.
+                "whisper_computo": "int8",
             },
             "IA": {
                 "provider": "gemini",   # gemini | openrouter | ollama

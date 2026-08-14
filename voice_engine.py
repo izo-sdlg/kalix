@@ -66,6 +66,15 @@ class VoiceEngine:
         self.recognizer = sr.Recognizer()
         self.microphone = sr.Microphone()
 
+        # FASE 8.4: reconocimiento en local. El modelo se carga la primera
+        # vez que se usa, no aquí: tarda segundos y ocupa memoria.
+        self.motor_stt = "whisper"
+        self.whisper_modelo = "small"
+        self.whisper_computo = "int8"
+        self._whisper = None
+        self._whisper_lock = threading.Lock()
+        self._whisper_roto = False  # si falla una vez, no se reintenta en bucle
+
         # Aplicamos las preferencias del usuario (si las hay)
         if config is not None:
             self.aplicar_config(config)
@@ -118,6 +127,20 @@ class VoiceEngine:
 
             indice = int(config.get("Voice", "mic_index", -1))
             self.seleccionar_microfono(indice)
+
+            # FASE 8.4: si cambia el modelo, se suelta el cargado para que la
+            # próxima orden use el nuevo. No se carga aquí: eso congelaría el
+            # Panel de Control varios segundos al pulsar Guardar.
+            motor = (config.get("Voice", "motor_stt") or "whisper").lower()
+            modelo = config.get("Voice", "whisper_modelo") or "small"
+            computo = config.get("Voice", "whisper_computo") or "int8"
+
+            if (modelo, computo) != (self.whisper_modelo, self.whisper_computo):
+                self._whisper = None
+                self._whisper_roto = False
+            self.motor_stt = motor
+            self.whisper_modelo = modelo
+            self.whisper_computo = computo
         except Exception as e:
             print(f"[VOICE ENGINE] ⚠️ No pude aplicar la configuración de voz: {e}")
 
@@ -343,6 +366,100 @@ class VoiceEngine:
         except AttributeError:
             pass
 
+    # ==========================================================
+    # 🎧 RECONOCIMIENTO DE VOZ (FASE 8.4)
+    # ==========================================================
+    def _cargar_whisper(self):
+        """
+        Carga el modelo la primera vez que hace falta, no al arrancar.
+
+        Tarda unos segundos y ocupa memoria; si el usuario tiene puesto
+        Google no hay por qué pagar ese precio. Devuelve None si no se
+        puede, y quien llame se apaña con el motor de respaldo.
+        """
+        if self._whisper is not None:
+            return self._whisper
+
+        with self._whisper_lock:
+            if self._whisper is not None:  # otro hilo llegó primero
+                return self._whisper
+            try:
+                from faster_whisper import WhisperModel
+                print(f"[VOZ] 🧠 Cargando Whisper '{self.whisper_modelo}' "
+                      f"({self.whisper_computo})...")
+                self._whisper = WhisperModel(
+                    self.whisper_modelo,
+                    device="cpu",
+                    compute_type=self.whisper_computo,
+                )
+                print("[VOZ] ✅ Whisper listo. El audio ya no sale de este equipo.")
+            except Exception as e:
+                print(f"[VOZ] ⚠️ No pude cargar Whisper ({e}). "
+                      f"Sigo con el motor de Google.")
+                self._whisper_roto = True
+        return self._whisper
+
+    #: Whisper puntúa y escribe con mayúsculas: devuelve "¿Qué hora es?"
+    #: donde Google devolvía "qué hora es". Para las intenciones de tipo
+    #: "contiene" da igual, pero las de modo exacto comparan la frase
+    #: entera y "cancela." con punto no casa con "cancela". El "¿" inicial
+    #: rompe además las que miran el principio. Se recortan los bordes.
+    PUNTUACION_DE_BORDE = " \t\n¿¡?!.,;:…\"'«»"
+
+    @classmethod
+    def normalizar_transcripcion(cls, texto):
+        """Deja el texto como lo entregaba el motor anterior."""
+        if not texto:
+            return ""
+        return " ".join(texto.split()).strip(cls.PUNTUACION_DE_BORDE)
+
+    def _transcribir_con_whisper(self, audio):
+        """
+        Transcribe en local. Devuelve None si no se pudo (para que quien
+        llame decida si recurre a Google).
+        """
+        modelo = self._cargar_whisper()
+        if modelo is None:
+            return None
+
+        try:
+            import numpy as np
+
+            # SpeechRecognition entrega PCM; Whisper quiere float32 a 16 kHz.
+            # Se convierte aquí en vez de pasar por un WAV en disco: son unas
+            # décimas de segundo en cada orden y se notan al hablar.
+            crudo = audio.get_raw_data(convert_rate=16000, convert_width=2)
+            muestras = np.frombuffer(crudo, dtype=np.int16).astype(np.float32) / 32768.0
+
+            segmentos, _ = modelo.transcribe(
+                muestras,
+                language="es",
+                beam_size=1,            # una orden corta no necesita búsqueda
+                vad_filter=True,        # descarta los silencios del principio
+                condition_on_previous_text=False,  # si no, se inventa continuaciones
+            )
+            return self.normalizar_transcripcion(
+                " ".join(s.text for s in segmentos))
+        except Exception as e:
+            print(f"[VOZ] ⚠️ Whisper falló al transcribir ({e}).")
+            return None
+
+    def _transcribir(self, audio):
+        """
+        Convierte audio en texto con el motor configurado.
+
+        Whisper es el predeterminado, pero nunca deja a KALIX mudo: si el
+        modelo no carga o la transcripción falla, se recurre a Google.
+        Google, en cambio, no tiene respaldo: si no hay internet no hay
+        nada que hacer, y es justamente lo que Whisper viene a arreglar.
+        """
+        if self.motor_stt == "whisper" and not self._whisper_roto:
+            texto = self._transcribir_con_whisper(audio)
+            if texto is not None:
+                return texto
+
+        return self.recognizer.recognize_google(audio, language="es-ES")
+
     def listen(self, continuous=False):
         """Escucha con Full-Duplex y Filtro Acústico V4 (anti-eco reforzado)."""
         with self.microphone as source:
@@ -358,7 +475,7 @@ class VoiceEngine:
                 limite_tiempo = 3 if self.is_speaking else 10
                 audio = self.recognizer.listen(source, timeout=1, phrase_time_limit=limite_tiempo)
 
-                text = self.recognizer.recognize_google(audio, language="es-ES")
+                text = self._transcribir(audio)
 
                 # ==========================================
                 # FILTRO V4 (Ventana de Gracia dinámica)
