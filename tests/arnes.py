@@ -100,9 +100,31 @@ class DobleModulo(types.ModuleType):
         return type(nombre, (DobleClase,), {})
 
 
+_MODULOS_PREVIOS = {}
+
+
 def _sembrar_dobles():
     for nombre in MODULOS_DOBLES:
+        _MODULOS_PREVIOS[nombre] = sys.modules.get(nombre)
         sys.modules[nombre] = DobleModulo(nombre)
+
+
+def _restaurar_modulos():
+    """
+    Devuelve sys.modules a como estaba.
+
+    Importante para no contaminar al resto de la suite: sin esto, un test
+    que importe system_controller recibe el doble en vez del módulo de
+    verdad, y falla por razones que no tienen nada que ver con lo que
+    estaba probando. kalix_neural no se entera: ya guardó las referencias
+    a los dobles en sus propias variables al importarse.
+    """
+    for nombre in MODULOS_DOBLES:
+        anterior = _MODULOS_PREVIOS.get(nombre)
+        if anterior is None:
+            sys.modules.pop(nombre, None)
+        else:
+            sys.modules[nombre] = anterior
 
 
 _sembrar_dobles()
@@ -112,6 +134,8 @@ if str(RAIZ) not in sys.path:
     sys.path.insert(0, str(RAIZ))
 
 import kalix_neural  # noqa: E402
+
+_restaurar_modulos()
 
 # El kill switch llama a os._exit(0), que mataría el proceso de pruebas
 # sin que pytest pudiera siquiera informar. Se neutraliza aquí.
@@ -162,6 +186,8 @@ def clasificar(frase, inventario, origen="voz", estado=None):
             lineas.add(marco.f_lineno)
         return trazar
 
+    despachador.ultima_intencion = None
+
     anterior = sys.gettrace()
     sys.settrace(trazar)
     try:
@@ -174,6 +200,12 @@ def clasificar(frase, inventario, origen="voz", estado=None):
         pass
     finally:
         sys.settrace(anterior)
+
+    # Durante la migración del Paso 2 conviven las dos formas: lo que ya
+    # está en el registro se identifica por su id, y lo que sigue en la
+    # cascada, por las líneas que se ejecutaron.
+    if getattr(despachador, "ultima_intencion", None):
+        return despachador.ultima_intencion, emisiones
 
     return _rama_de(lineas, inventario), emisiones
 
@@ -199,6 +231,19 @@ def _rama_de(lineas, inventario):
         return CHAT_IA
     candidatas.sort(key=lambda r: r["cuerpo_fin"] - r["cuerpo_ini"])
     return candidatas[0]["id"]
+
+
+def ids_conocidos(inventario):
+    """
+    Todas las intenciones que existen, vengan de donde vengan.
+
+    Durante la migración del Paso 2 están repartidas: las ya migradas en
+    el registro y las demás en la cascada. Cualquier recuento que mire
+    solo una de las dos fuentes da un número sin sentido.
+    """
+    del_registro = {intencion.id for intencion in nuevo_despachador().registro}
+    de_la_cascada = {rama["id"] for rama in inventario}
+    return del_registro | de_la_cascada
 
 
 def cargar_inventario(ruta=None):

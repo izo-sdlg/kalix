@@ -105,9 +105,14 @@ class TaskSimplifier:
         try:
             respuesta = self.brain.generate(prompt=prompt)
         except Exception as e:
+            # FASE 8.2: el router lanza ErrorLLM con el motivo concreto (sin
+            # clave, sin red, cuota agotada), así que el mensaje ya explica
+            # qué pasó. Antes había además que mirar si el texto empezaba
+            # por "[Error", porque los fallos llegaban disfrazados de
+            # respuesta.
             return False, f"No pude procesar la tarea: {e}"
 
-        if not respuesta or respuesta.strip().startswith("[Error"):
+        if not respuesta:
             return False, "No pude contactar con la IA para descomponer la tarea."
 
         pasos = self._parsear_pasos(respuesta)

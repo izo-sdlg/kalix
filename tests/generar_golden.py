@@ -34,7 +34,27 @@ def leer_corpus(ruta=CORPUS):
     return frases
 
 
+def comprobar_inventario_al_dia():
+    """
+    El inventario guarda números de línea, así que basta editar cualquier
+    cosa por encima del despachador para que apunte al sitio equivocado.
+    Cuando eso pasa, el golden no falla: se genera entero y mal, con todas
+    las frases cayendo en la rama que ocupe ahora ese rango.
+
+    Es un error fácil de cometer -pasó durante la migración del Paso 2- y
+    silencioso, así que aquí se corta antes de escribir nada.
+    """
+    from tests import inventario as modulo_inventario
+
+    if modulo_inventario.construir() != arnes.cargar_inventario():
+        raise SystemExit(
+            "El inventario no corresponde al despachador actual.\n"
+            "Regenéralo ANTES de generar el golden:\n"
+            "    venv\\Scripts\\python.exe tests/inventario.py")
+
+
 def generar():
+    comprobar_inventario_al_dia()
     inventario = arnes.cargar_inventario()
     frases = leer_corpus()
 
@@ -77,7 +97,7 @@ if __name__ == "__main__":
 
     # --- Cobertura ---
     alcanzadas = {r for r in golden.values() if r != arnes.CHAT_IA}
-    todas = {r["id"] for r in inventario}
+    todas = arnes.ids_conocidos(inventario)
     huerfanas = sorted(todas - alcanzadas)
 
     print(f"\nCobertura: {len(alcanzadas)}/{len(todas)} intenciones alcanzadas "
@@ -88,6 +108,7 @@ if __name__ == "__main__":
     if huerfanas:
         print(f"\nIntenciones sin ninguna frase que las alcance ({len(huerfanas)}):")
         for identificador in huerfanas:
-            rama = next(r for r in inventario if r["id"] == identificador)
-            ejemplo = rama["frases"][0] if rama["frases"] else "(sin literal)"
+            rama = next((r for r in inventario if r["id"] == identificador), None)
+            frases = rama["frases"] if rama else []
+            ejemplo = frases[0] if frases else "(sin literal)"
             print(f"  {identificador:<36} p.ej. {ejemplo!r}")

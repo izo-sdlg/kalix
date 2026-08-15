@@ -1,6 +1,7 @@
 import os
 import re
 import subprocess
+import webbrowser
 from datetime import datetime
 import pywhatkit
 import pyautogui
@@ -8,17 +9,173 @@ import time
 import requests
 from dotenv import load_dotenv
 
+try:
+    import winreg  # solo existe en Windows
+except ImportError:
+    winreg = None
+
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
 
 load_dotenv()
+
+
+# =====================================================================
+# Navegador predeterminado
+# =====================================================================
+# El nombre del ejecutable no sirve para buscar la ventana: Edge se llama
+# msedge.exe pero su título dice "Microsoft Edge", así que buscar "msedge"
+# no encontraría nada. Por eso cada navegador conocido declara las tres
+# cosas por separado.
+#
+#   clave  -> ProgId que Windows asocia a https
+#   valor  -> (nombre para hablar, proceso para taskkill, fragmento del título)
+NAVEGADORES_CONOCIDOS = {
+    "chromehtml":    ("Google Chrome",   "chrome",  "chrome"),
+    "msedgehtm":     ("Microsoft Edge",  "msedge",  "edge"),
+    "firefoxurl":    ("Mozilla Firefox", "firefox", "firefox"),
+    "operastable":   ("Opera",           "opera",   "opera"),
+    "operagxstable": ("Opera GX",        "opera",   "opera"),
+    "bravehtml":     ("Brave",           "brave",   "brave"),
+    "vivaldihtm":    ("Vivaldi",         "vivaldi", "vivaldi"),
+}
+
+#: Lo que se responde cuando no se puede averiguar cuál es.
+NAVEGADOR_DESCONOCIDO = {
+    "nombre": "tu navegador predeterminado",
+    "proceso": None,
+    "ventana": None,
+    "ruta": None,
+}
+
+
+def identificar_navegador(progid, ruta_exe=None):
+    """
+    Traduce un ProgId de Windows a nombre, proceso y fragmento de título.
+
+    Función pura y separada de la lectura del registro para poder probarla
+    sin depender de qué haya instalado en la máquina.
+
+    Si el ProgId no está en la lista, se deduce del ejecutable: es lo mejor
+    que se puede hacer con un navegador que no conocemos, y para la mayoría
+    (el título suele contener el nombre del binario) funciona.
+    """
+    clave = (progid or "").lower()
+
+    for conocido, (nombre, proceso, ventana) in NAVEGADORES_CONOCIDOS.items():
+        # startswith y no ==: Firefox registra "FirefoxURL-308046B0AF4A39CB"
+        # con un sufijo distinto por instalación.
+        if clave.startswith(conocido):
+            return {"nombre": nombre, "proceso": proceso,
+                    "ventana": ventana, "ruta": ruta_exe}
+
+    if ruta_exe:
+        binario = os.path.splitext(os.path.basename(ruta_exe))[0]
+        if binario:
+            return {"nombre": binario.capitalize(), "proceso": binario,
+                    "ventana": binario.lower(), "ruta": ruta_exe}
+
+    return dict(NAVEGADOR_DESCONOCIDO)
+
 
 class SystemController:
     DIAS_ES = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
     MESES_ES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
                 "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
 
+    #: Palabras con las que el usuario se refiere al navegador sin nombrarlo.
+    ALIAS_NAVEGADOR = ("navegador", "browser")
+
     def __init__(self):
-        pass
+        self._navegador = None  # se resuelve la primera vez que hace falta
+
+    # =================================================================
+    # 🌐 NAVEGADOR PREDETERMINADO
+    # =================================================================
+    def navegador_predeterminado(self, refrescar=False):
+        """
+        Averigua cuál es el navegador por defecto de ESTE usuario.
+
+        Windows guarda la asociación de https en el registro, en la rama
+        del usuario y no en la de la máquina: dos personas en el mismo PC
+        pueden tener navegadores distintos, y por eso no vale con buscar
+        qué hay instalado.
+
+        Devuelve siempre un diccionario utilizable, aunque no se pueda
+        averiguar nada: quien llame no tiene que comprobar si es None.
+        """
+        if self._navegador is not None and not refrescar:
+            return self._navegador
+
+        self._navegador = self._leer_navegador_del_registro()
+        return self._navegador
+
+    def _leer_navegador_del_registro(self):
+        if winreg is None:
+            return dict(NAVEGADOR_DESCONOCIDO)
+
+        try:
+            ruta_asociacion = (r"Software\Microsoft\Windows\Shell\Associations"
+                               r"\UrlAssociations\https\UserChoice")
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, ruta_asociacion) as clave:
+                progid = winreg.QueryValueEx(clave, "ProgId")[0]
+        except OSError:
+            return dict(NAVEGADOR_DESCONOCIDO)
+
+        return identificar_navegador(progid, self._ruta_del_progid(progid))
+
+    @staticmethod
+    def _ruta_del_progid(progid):
+        """Saca el ejecutable del comando que Windows asocia al ProgId."""
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT,
+                                rf"{progid}\shell\open\command") as clave:
+                comando = winreg.QueryValueEx(clave, "")[0]
+        except OSError:
+            return None
+
+        # El comando viene como:  "C:\...\opera.exe" -noautoupdate -- "%1"
+        entrecomillado = re.match(r'\s*"([^"]+)"', comando)
+        if entrecomillado:
+            return entrecomillado.group(1)
+        return comando.split()[0] if comando.split() else None
+
+    def resolver_alias_navegador(self, texto):
+        """
+        Cambia "navegador" por algo que sirva para buscar la ventana.
+
+        Permite que "cierra la ventana del navegador" funcione igual que
+        "cierra la ventana de chrome", sin que el usuario tenga que saber
+        ni recordar cuál tiene puesto por defecto.
+        """
+        if not texto:
+            return texto
+
+        minusculas = texto.lower()
+        if not any(alias in minusculas for alias in self.ALIAS_NAVEGADOR):
+            return texto
+
+        navegador = self.navegador_predeterminado()
+        if not navegador["ventana"]:
+            return texto
+
+        resultado = texto
+        for alias in self.ALIAS_NAVEGADOR:
+            resultado = re.sub(rf"\b{alias}\b", navegador["ventana"],
+                               resultado, flags=re.IGNORECASE)
+        return resultado.strip()
+
+    def abrir_navegador(self):
+        """Lanza el navegador predeterminado, sin abrir ninguna página."""
+        navegador = self.navegador_predeterminado()
+        try:
+            if navegador["ruta"] and os.path.exists(navegador["ruta"]):
+                os.startfile(navegador["ruta"])
+            else:
+                # Sin ruta fiable, que lo resuelva el propio sistema.
+                webbrowser.open_new("about:blank")
+            return f"Abriendo {navegador['nombre']}."
+        except Exception as e:
+            return f"No pude abrir el navegador: {e}"
 
     def obtener_hora_fecha(self):
         # No usamos locale.setlocale(): en Windows 'es_ES.UTF-8' no siempre
@@ -47,6 +204,12 @@ class SystemController:
     def abrir_programa(self, nombre_programa):
         nombre = nombre_programa.lower().strip()
         try:
+            # "abre el navegador" no nombra ningún programa concreto: hay que
+            # mirar cuál tiene puesto el usuario. Va lo primero para que no lo
+            # capture la búsqueda por nombre en el menú inicio.
+            if any(alias in nombre for alias in self.ALIAS_NAVEGADOR):
+                return self.abrir_navegador()
+
             if "bloc de notas" in nombre or "notepad" in nombre:
                 os.system("start notepad")
                 return "Ejecutando el Bloc de notas."
@@ -75,6 +238,15 @@ class SystemController:
 
     def cerrar_programa(self, nombre_programa):
         nombre = nombre_programa.lower().strip()
+
+        # "cierra el navegador": el proceso depende de cuál tenga el usuario.
+        if any(alias in nombre for alias in self.ALIAS_NAVEGADOR):
+            navegador = self.navegador_predeterminado()
+            if not navegador["proceso"]:
+                return "No pude averiguar cuál es tu navegador predeterminado."
+            nombre_programa = navegador["nombre"]
+            nombre = navegador["proceso"]
+
         procesos = {
             "bloc de notas": "notepad",
             "opera": "opera",

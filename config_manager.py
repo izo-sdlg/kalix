@@ -74,6 +74,35 @@ class ConfigManager:
                 # la escucha de comandos; si tu driver no lo permite, apágalo
                 # y el orbe vuelve a su animación de siempre.
                 "mic_reactivo": True,
+
+                # FASE 8.4 - Motor de reconocimiento de voz.
+                #   whisper  faster-whisper en local: sin internet, sin cuota
+                #            y sin mandar tu audio a nadie.
+                #   google   el endpoint web de Google. Necesita conexión y
+                #            envía cada frase a un tercero.
+                "motor_stt": "whisper",
+                # tiny | base | small | medium | large-v3
+                # small es el equilibrio en CPU: entiende bien el español y
+                # transcribe una orden corta en cosa de un segundo.
+                "whisper_modelo": "small",
+                # int8 en CPU, float16 si algún día hay GPU.
+                "whisper_computo": "int8",
+
+                # FASE 8.5 - Palabra de activación.
+                # Apagada por defecto: encenderla cambia cómo se le habla a
+                # KALIX -deja de responder si no la oye primero- y eso lo
+                # decide el usuario, no una actualización.
+                "palabra_clave_activa": False,
+                # alexa | hey_mycroft | hey_jarvis | hey_rhasspy, o la ruta a
+                # un .onnx propio. Ninguno de los incluidos dice "Kalix":
+                # para eso hay que entrenar uno con el Colab de openWakeWord.
+                "palabra_clave_modelo": "hey_jarvis",
+                # Cuánto tiene que parecerse para abrir la puerta. Súbelo si
+                # se despierta sola, bájalo si te ignora.
+                "palabra_clave_umbral": 0.5,
+                # Descarta lo que no sea voz humana antes de puntuar, para
+                # que un portazo o la música no la abran.
+                "palabra_clave_vad": 0.5,
             },
             "IA": {
                 "provider": "gemini",   # gemini | openrouter | ollama

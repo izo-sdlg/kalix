@@ -46,6 +46,30 @@ SpeechRecognition>=3.17.0
 PyAudio>=0.2.14
 
 # ---------------------------------------------------------------------
+# FASE 8.4 - Reconocimiento de voz en local
+# ---------------------------------------------------------------------
+# Sustituye al endpoint web de Google: funciona sin internet, sin cuota y
+# sin mandar tu audio a un tercero. El modelo se descarga solo la primera
+# vez que se usa (small ~500 MB) y se guarda en la caché de HuggingFace,
+# fuera del proyecto.
+#
+# Para comparar los dos motores con tu propia voz antes de decidir:
+#     venv\Scripts\python.exe herramientas/comparar_stt.py
+faster-whisper>=1.2.1
+
+# ---------------------------------------------------------------------
+# FASE 8.5 - Palabra de activación en local
+# ---------------------------------------------------------------------
+# Cierra el micrófono hasta oír la palabra: menos de 2 ms por fotograma de
+# 80 ms, alrededor del 2% de un núcleo. Trae también el Silero VAD, que
+# descarta lo que no sea voz humana antes de puntuar.
+#
+# Viene apagada (Voice.palabra_clave_activa). Ninguno de sus modelos dice
+# "Kalix"; para eso hay que entrenar uno con el Colab de openWakeWord:
+#     https://github.com/dscripka/openWakeWord
+openwakeword>=0.6.0
+
+# ---------------------------------------------------------------------
 # FASE 2 - Control del Sistema y Hardware
 # ---------------------------------------------------------------------
 psutil>=7.2.2

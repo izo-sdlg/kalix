@@ -37,9 +37,8 @@ GOLDEN = AQUI / "golden_intenciones.json"
 # bug conocido. Se listan a propósito: si alguna deja de estar aquí, es
 # que el corpus mejoró o que el bug se arregló, y conviene enterarse.
 SIN_COBERTURA_CONOCIDA = {
-    "kalix_despierta",           # requiere modo_silencio = True
-    "simplificador_en_curso",    # requiere un simplificador en curso
-    "abre_la_carpeta_de_descargas",  # inalcanzable: la rama "abre" la captura antes
+    "kalix_despierta",         # requiere modo_silencio = True
+    "simplificador_en_curso",  # requiere una guía de tarea en curso
 }
 
 
@@ -109,7 +108,7 @@ def test_la_cobertura_no_empeora(golden, inventario):
     es que el corpus se quedó corto o que una rama se volvió inalcanzable.
     """
     alcanzadas = {r for r in golden.values() if r != arnes.CHAT_IA}
-    todas = {r["id"] for r in inventario}
+    todas = arnes.ids_conocidos(inventario)
     huerfanas = todas - alcanzadas - SIN_COBERTURA_CONOCIDA
 
     assert not huerfanas, (
