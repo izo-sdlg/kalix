@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import threading
 
 from dotenv import set_key, find_dotenv, load_dotenv
 from PyQt6.QtWidgets import (
@@ -14,6 +15,7 @@ from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 
 import kalix_console  # noqa: F401
 import kalix_paletas
+import wake_word  # FASE 8.5: el catálogo de modelos de palabra clave
 from kalix_iconos import BotonIcono
 from config_manager import ConfigManager
 from voice_engine import VoiceEngine
@@ -270,7 +272,7 @@ class SettingsWindow(QDialog):
 
         🎨 Apariencia  - colores, opacidad, fondo, overlay
         🧠 IA y APIs   - proveedor, modelos, claves
-        🎙️ Voz         - voz TTS, velocidad, micrófono
+        🎙️ Voz         - voz TTS, micrófono, reconocimiento y palabra clave
         ⚙️ Sistema     - seguridad, automatización, atajos
         📁 Rutas       - carpetas de descargas, capturas y scripts
         ☁️ Servicios   - Google Cloud e IoT
@@ -278,6 +280,11 @@ class SettingsWindow(QDialog):
     Las preferencias lógicas van al JSON (kalix_config.json) y las claves
     secretas al .env, que nunca se muestra completo en pantalla.
     """
+
+    #: (umbral medido, mensaje de error). Medir el ruido bloquea dos segundos,
+    #: así que corre en un hilo — y los widgets de Qt solo se tocan desde el
+    #: hilo de la interfaz, de ahí la señal en vez de un setText directo.
+    ruido_medido = pyqtSignal(float, str)
 
     PROVEEDORES = [
         ("gemini", "Gemini (Google, nube)"),
@@ -328,6 +335,7 @@ class SettingsWindow(QDialog):
         self._estado_inicial_reinicio = self._snapshot_reinicio()
 
         self._build_ui()
+        self.ruido_medido.connect(self._mostrar_ruido)
 
     def _snapshot_reinicio(self):
         """Valores que el núcleo solo relee al arrancar (LLMRouter lee el .env en su __init__)."""
@@ -349,7 +357,7 @@ class SettingsWindow(QDialog):
     SECCIONES = [
         ("tema",       "Apariencia",  "Colores, espectro y fondo. Se aplican al instante."),
         ("hud",        "IA y claves", "Qué cerebro piensa y con qué credenciales."),
-        ("microfono",  "Voz",         "Cómo suena KALIX y por dónde te escucha."),
+        ("microfono",  "Voz",         "Cómo suena, por dónde te escucha y cómo te entiende."),
         ("consola",    "Sistema",     "Seguridad, automatización y atajos."),
         ("descargas",  "Rutas y servicios", "Carpetas, Google, IoT y el resto de conexiones."),
     ]
@@ -1135,16 +1143,37 @@ class SettingsWindow(QDialog):
             self.combo_microfono.setCurrentIndex(posicion)
         tarjeta_mic.agregar_fila("Micrófono", "Cambiarlo se aplica al instante, sin reiniciar.", self.combo_microfono)
 
+        # Este número se puede escribir a mano, pero acertar a ojo no se puede:
+        # depende del cuarto y del micrófono. El botón lo mide y lo propone.
+        umbral_widget = QWidget()
+        umbral_widget.setStyleSheet("background: transparent;")
+        umbral_caja = QHBoxLayout(umbral_widget)
+        umbral_caja.setContentsMargins(0, 0, 0, 0)
+        umbral_caja.setSpacing(7)
         self.spin_umbral = QSpinBox()
         self.spin_umbral.setRange(0, 4000)
         self.spin_umbral.setSingleStep(50)
         self.spin_umbral.setValue(int(self.config.get("Voice", "energy_threshold") or 0))
         self.spin_umbral.setSpecialValueText("Automático")
+        self.btn_medir_ruido = QPushButton("Medir")
+        self.btn_medir_ruido.setFixedWidth(66)
+        self.btn_medir_ruido.setToolTip(
+            "Escucha dos segundos tu habitación en silencio y propone el umbral"
+        )
+        self.btn_medir_ruido.clicked.connect(self._medir_ruido)
+        umbral_caja.addWidget(self.spin_umbral, 1)
+        umbral_caja.addWidget(self.btn_medir_ruido)
         tarjeta_mic.agregar_fila(
             "Umbral de escucha",
             "Qué tan fuerte tiene que ser un sonido para contar como voz. Súbelo si KALIX reacciona al ruido de fondo.",
-            self.spin_umbral,
+            umbral_widget,
         )
+
+        self.lbl_ruido = QLabel("")
+        self.lbl_ruido.setObjectName("AyudaAjuste")
+        self.lbl_ruido.setWordWrap(True)
+        self.lbl_ruido.setVisible(False)  # solo aparece cuando hay algo que decir
+        tarjeta_mic.agregar_bloque(self.lbl_ruido)
 
         self.input_wake_word = QLineEdit()
         self.input_wake_word.setText(self.config.get("Voice", "wake_word") or "kalix")
@@ -1164,8 +1193,185 @@ class SettingsWindow(QDialog):
         tarjeta_mic.agregar_bloque(self.check_mic_reactivo)
         layout.addWidget(tarjeta_mic)
 
+        # ---------- reconocimiento (FASE 8.4) ----------
+        tarjeta_stt = TarjetaAjustes("Cómo convierte tu voz en texto")
+        self.combo_motor_stt = QComboBox()
+        self.combo_motor_stt.addItem("Whisper (en este equipo)", "whisper")
+        self.combo_motor_stt.addItem("Google (por internet)", "google")
+        motor_actual = (self.config.get("Voice", "motor_stt") or "whisper").lower()
+        posicion = self.combo_motor_stt.findData(motor_actual)
+        self.combo_motor_stt.setCurrentIndex(posicion if posicion >= 0 else 0)
+        tarjeta_stt.agregar_fila(
+            "Motor",
+            "Whisper funciona sin conexión y tu audio no sale de aquí. Google necesita internet y manda cada frase a un tercero.",
+            self.combo_motor_stt,
+        )
+
+        self.combo_whisper_modelo = QComboBox()
+        self.combo_whisper_modelo.addItems(["tiny", "base", "small", "medium", "large-v3"])
+        self.combo_whisper_modelo.setCurrentText(
+            self.config.get("Voice", "whisper_modelo") or "small")
+        self.fila_whisper_modelo = tarjeta_stt.agregar_fila(
+            "Modelo",
+            "Cuanto más grande, mejor entiende y más tarda. small es el equilibrio en CPU (~500 MB); large-v3 pasa de 3 GB. Se descarga solo la primera vez que se usa, no al guardar.",
+            self.combo_whisper_modelo,
+        )
+
+        self.combo_whisper_computo = QComboBox()
+        self.combo_whisper_computo.addItem("int8 (CPU)", "int8")
+        self.combo_whisper_computo.addItem("float16 (GPU)", "float16")
+        computo_actual = self.config.get("Voice", "whisper_computo") or "int8"
+        posicion = self.combo_whisper_computo.findData(computo_actual)
+        self.combo_whisper_computo.setCurrentIndex(posicion if posicion >= 0 else 0)
+        self.fila_whisper_computo = tarjeta_stt.agregar_fila(
+            "Precisión",
+            "int8 es lo que corresponde sin tarjeta gráfica. float16 solo tiene sentido con GPU.",
+            self.combo_whisper_computo,
+        )
+
+        self.combo_motor_stt.currentIndexChanged.connect(self._refrescar_filas_stt)
+        layout.addWidget(tarjeta_stt)
+
+        # ---------- palabra de activación (FASE 8.5) ----------
+        tarjeta_palabra = TarjetaAjustes("Palabra de activación")
+        self.check_palabra_clave = QCheckBox("No escuchar nada hasta oír la palabra")
+        self.check_palabra_clave.setChecked(
+            bool(self.config.get("Voice", "palabra_clave_activa")))
+        self.check_palabra_clave.setToolTip(
+            "Con esto encendido KALIX deja de responder si no le hablas primero por\n"
+            "su nombre. Es también lo que evita que se conteste a sí mismo: KALIX\n"
+            "nunca dice su propia palabra de activación, así que su eco no abre la\n"
+            "puerta. Si el detector falla, la puerta se queda ABIERTA: preferimos\n"
+            "que escuche de más a que se quede sordo sin explicar por qué."
+        )
+        tarjeta_palabra.agregar_bloque(self.check_palabra_clave)
+
+        self.combo_palabra_modelo = QComboBox()
+        self.combo_palabra_modelo.setEditable(True)  # para apuntar a un .onnx propio
+        self.combo_palabra_modelo.addItems(list(wake_word.MODELOS_INCLUIDOS))
+        self.combo_palabra_modelo.setCurrentText(
+            self.config.get("Voice", "palabra_clave_modelo") or "hey_jarvis")
+        self.fila_palabra_modelo = tarjeta_palabra.agregar_fila(
+            "Modelo",
+            "Ninguno de los incluidos dice «Kalix»: para eso hay que entrenar uno con el Colab de openWakeWord y escribir aquí la ruta a su .onnx.",
+            self.combo_palabra_modelo,
+        )
+
+        caja_sensibilidad, self.slider_palabra_umbral = self._control_decimal(
+            self.config.get("Voice", "palabra_clave_umbral") or 0.5)
+        self.fila_palabra_umbral = tarjeta_palabra.agregar_fila(
+            "Sensibilidad",
+            "Cuánto tiene que parecerse lo que oye. Súbelo si se despierta sola, bájalo si te ignora.",
+            caja_sensibilidad,
+        )
+
+        caja_vad, self.slider_palabra_vad = self._control_decimal(
+            self.config.get("Voice", "palabra_clave_vad") or 0.5)
+        self.fila_palabra_vad = tarjeta_palabra.agregar_fila(
+            "Filtro de voz humana",
+            "Descarta lo que no sea una voz antes de puntuar, para que un portazo o la música no abran la puerta.",
+            caja_vad,
+        )
+
+        self.check_palabra_clave.toggled.connect(self._refrescar_filas_palabra)
+        layout.addWidget(tarjeta_palabra)
+
+        self._refrescar_filas_stt()
+        self._refrescar_filas_palabra()
+
         layout.addStretch()
         return tab
+
+    def _control_decimal(self, valor):
+        """
+        Deslizador para un ajuste que va de 0,00 a 1,00.
+
+        Los dos umbrales de la palabra clave son fracciones y QSpinBox solo
+        maneja enteros, así que por dentro se mueve en centésimas y se muestra
+        con coma. Devuelve (layout, deslizador): el segundo hace falta para
+        leer el valor al guardar y al restablecer.
+        """
+        caja = QHBoxLayout()
+        caja.setContentsMargins(0, 0, 0, 0)
+        caja.setSpacing(10)
+
+        deslizador = QSlider(Qt.Orientation.Horizontal)
+        deslizador.setRange(0, 100)
+        deslizador.setValue(int(round(float(valor) * 100)))
+
+        etiqueta = QLabel(f"{deslizador.value() / 100:.2f}")
+        etiqueta.setObjectName("ValorAjuste")
+        deslizador.valueChanged.connect(lambda v: etiqueta.setText(f"{v / 100:.2f}"))
+
+        caja.addWidget(deslizador)
+        caja.addWidget(etiqueta)
+        return caja, deslizador
+
+    def _refrescar_filas_stt(self):
+        """Los ajustes de Whisper no pintan nada si el motor elegido es Google."""
+        es_whisper = self.combo_motor_stt.currentData() == "whisper"
+        self.fila_whisper_modelo.setEnabled(es_whisper)
+        self.fila_whisper_computo.setEnabled(es_whisper)
+
+    def _refrescar_filas_palabra(self):
+        """Igual con la palabra clave: sin puerta, sus tres ajustes sobran."""
+        activa = self.check_palabra_clave.isChecked()
+        for fila in (self.fila_palabra_modelo, self.fila_palabra_umbral,
+                     self.fila_palabra_vad):
+            fila.setEnabled(activa)
+
+    def _medir_ruido(self):
+        """
+        Mide el ruido de fondo sin congelar el panel.
+
+        La medición bloquea los dos segundos que dura, así que va en un hilo;
+        el resultado vuelve por una señal porque los widgets de Qt solo se
+        tocan desde el hilo de la interfaz.
+        """
+        self.btn_medir_ruido.setEnabled(False)
+        self.lbl_ruido.setVisible(True)
+        self.lbl_ruido.setText("Escuchando la habitación… quédate en silencio dos segundos.")
+
+        indice = self.combo_microfono.currentData()
+
+        def medir():
+            try:
+                self.ruido_medido.emit(
+                    VoiceEngine.medir_ruido_ambiente(indice), "")
+            except Exception as e:
+                self.ruido_medido.emit(-1.0, str(e))
+
+        threading.Thread(target=medir, daemon=True).start()
+
+    def _mostrar_ruido(self, medido, error):
+        """Vuelca la medición en el panel, ya de vuelta en el hilo de la GUI."""
+        self.btn_medir_ruido.setEnabled(True)
+
+        if error:
+            self.lbl_ruido.setText(
+                f"No pude medir: {error}\n"
+                f"Comprueba que el micrófono elegido arriba sigue conectado."
+            )
+            return
+
+        # Lo medido es el nivel del ruido, es decir, justo el punto en el que
+        # empieza a dispararse. Se deja un margen por encima para que haga
+        # falta una voz y no un ventilador.
+        sugerido = max(int(medido * 1.2), VoiceEngine.UMBRAL_SOSPECHOSO)
+        self.spin_umbral.setValue(sugerido)
+
+        if medido < VoiceEngine.UMBRAL_SOSPECHOSO:
+            self.lbl_ruido.setText(
+                f"Tu habitación mide {int(medido)}, que es bajo: con ese número KALIX "
+                f"se dispara con el ruido de fondo. Te dejo puesto {sugerido}. "
+                f"Si aun así se activa sola, súbelo; si te ignora, bájalo."
+            )
+        else:
+            self.lbl_ruido.setText(
+                f"Tu habitación mide {int(medido)}. Te dejo puesto {sugerido}, un poco "
+                f"por encima para que haga falta una voz. Ojo: ahora es un valor fijo, "
+                f"así que si cambias de cuarto o de micrófono, vuelve a medir."
+            )
 
     def _cargar_voces_en_vivo(self):
         """Reemplaza el catálogo de voces por el listado real de Microsoft."""
@@ -1186,8 +1392,6 @@ class SettingsWindow(QDialog):
         usuario escuche antes de decidir. Se hace en un hilo aparte porque
         speak_blocking() bloquea hasta que termina el audio.
         """
-        import threading
-
         try:
             motor = getattr(getattr(self.main_window, "neural", None), "voice", None)
             if motor is None:
@@ -1585,6 +1789,25 @@ class SettingsWindow(QDialog):
         if posicion >= 0:
             self.combo_microfono.setCurrentIndex(posicion)
 
+        # La medida anterior deja de valer en cuanto se restablece el umbral.
+        self.lbl_ruido.setVisible(False)
+
+        posicion = self.combo_motor_stt.findData(voz["motor_stt"])
+        if posicion >= 0:
+            self.combo_motor_stt.setCurrentIndex(posicion)
+        self.combo_whisper_modelo.setCurrentText(voz["whisper_modelo"])
+        posicion = self.combo_whisper_computo.findData(voz["whisper_computo"])
+        if posicion >= 0:
+            self.combo_whisper_computo.setCurrentIndex(posicion)
+
+        self.check_palabra_clave.setChecked(voz["palabra_clave_activa"])
+        self.combo_palabra_modelo.setCurrentText(voz["palabra_clave_modelo"])
+        self.slider_palabra_umbral.setValue(int(round(voz["palabra_clave_umbral"] * 100)))
+        self.slider_palabra_vad.setValue(int(round(voz["palabra_clave_vad"] * 100)))
+
+        self._refrescar_filas_stt()
+        self._refrescar_filas_palabra()
+
     def _restablecer_sistema(self):
         sistema = self.config.defaults("System")
         automatizacion = self.config.defaults("Automation")
@@ -1650,6 +1873,16 @@ class SettingsWindow(QDialog):
                 "energy_threshold": self.spin_umbral.value(),
                 "wake_word": self.input_wake_word.text().strip() or "kalix",
                 "mic_reactivo": self.check_mic_reactivo.isChecked(),
+                # FASE 8.4 y 8.5. Ninguno entra en _snapshot_reinicio() porque
+                # aplicar_config() los aplica en caliente: suelta el modelo de
+                # Whisper si cambió y rehace el detector de palabra clave.
+                "motor_stt": self.combo_motor_stt.currentData(),
+                "whisper_modelo": self.combo_whisper_modelo.currentText(),
+                "whisper_computo": self.combo_whisper_computo.currentData(),
+                "palabra_clave_activa": self.check_palabra_clave.isChecked(),
+                "palabra_clave_modelo": self.combo_palabra_modelo.currentText().strip() or "hey_jarvis",
+                "palabra_clave_umbral": self.slider_palabra_umbral.value() / 100.0,
+                "palabra_clave_vad": self.slider_palabra_vad.value() / 100.0,
             },
             "IA": {
                 "provider": self.combo_proveedor.currentData(),

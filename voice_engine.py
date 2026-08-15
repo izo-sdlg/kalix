@@ -131,6 +131,13 @@ class VoiceEngine:
                 # Umbral manual: desactivamos el ajuste dinámico para que no lo pise.
                 self.recognizer.energy_threshold = umbral
                 self.recognizer.dynamic_energy_threshold = False
+            else:
+                # Volver a "Automático" tiene que deshacer lo anterior. Sin este
+                # else, quien pusiera un umbral a mano y luego se arrepintiera se
+                # quedaba con el ajuste dinámico apagado hasta reiniciar KALIX:
+                # el número volvía a 0 en el archivo, pero el reconocedor seguía
+                # clavado en el último valor manual.
+                self.recognizer.dynamic_energy_threshold = True
 
             indice = int(config.get("Voice", "mic_index", -1))
             self.seleccionar_microfono(indice)
@@ -202,6 +209,37 @@ class VoiceEngine:
         except Exception as e:
             print(f"[VOICE ENGINE] ⚠️ No pude listar micrófonos: {e}")
             return []
+
+    #: Por debajo de esto, el micrófono se dispara con el ruido de la
+    #: habitación. Medido con voz real en este equipo: la calibración
+    #: automática del arranque dio 219 y la mitad de los turnos entraban
+    #: solos. No se sube el valor de fábrica a ciegas —depende del cuarto y
+    #: del micrófono— pero sí se avisa cuando la medida cae aquí abajo.
+    UMBRAL_SOSPECHOSO = 300
+
+    @staticmethod
+    def medir_ruido_ambiente(indice_microfono=-1, segundos=2.0):
+        """
+        Escucha el silencio de la habitación y devuelve el umbral que le toca.
+
+        Existe porque el valor de fábrica (0 = automático) se calibra UNA vez,
+        durante un segundo, en el instante del arranque: si justo entonces la
+        habitación estaba callada, el umbral queda tan bajo que después cualquier
+        ruido cuenta como voz. Aquí el usuario elige el momento —y ve el número
+        antes de aceptarlo, en vez de descubrirlo por el comportamiento.
+
+        Se abre un micrófono propio y no el de la escucha en curso: tocar el
+        reconocedor vivo cambiaría el umbral de KALIX a media medición.
+
+        Devuelve el umbral medido (float). Las excepciones se propagan: quien
+        llama tiene que poder decir POR QUÉ no se pudo medir.
+        """
+        reconocedor = sr.Recognizer()
+        microfono = (sr.Microphone() if indice_microfono is None or indice_microfono < 0
+                     else sr.Microphone(device_index=indice_microfono))
+        with microfono as fuente:
+            reconocedor.adjust_for_ambient_noise(fuente, duration=segundos)
+        return float(reconocedor.energy_threshold)
 
     @classmethod
     def listar_voces(cls, solo_espanol=True):
