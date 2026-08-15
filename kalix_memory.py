@@ -86,7 +86,14 @@ class MemoryBank:
         if len(respuesta_limpia) > limite_respuesta:
             respuesta_limpia = respuesta_limpia[:limite_respuesta] + "..."
 
-        texto = f"El usuario preguntó: {pregunta.strip()} | KALIX respondió: {respuesta_limpia}"
+        # El formato importa más de lo que parece: esto se le entrega al
+        # modelo como contexto, y el modelo imita lo que ve. Con el formato
+        # anterior ("El usuario preguntó: ... | KALIX respondió: ...") el
+        # modelo entendía que las respuestas se firman, y empezaba las suyas
+        # con "KALIX:" — que luego se oía en alto. Neutro y etiquetado como
+        # nota, no como diálogo a completar.
+        texto = (f"Nota de una charla anterior. Pregunta: {pregunta.strip()} "
+                 f"Respuesta: {respuesta_limpia}")
         return self.remember(texto, tipo="conversacion", origen="chat")
 
     # ==========================================================

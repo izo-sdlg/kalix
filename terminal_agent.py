@@ -41,12 +41,33 @@ class TerminalAgent:
     VALIDEZ_CONFIRMACION = 60  # segundos
 
     # Comandos que solo consultan: no cambian nada del sistema.
+    #
+    # Aquí NO entran los intérpretes ni los gestores de paquetes, aunque lo
+    # habitual sea usarlos para consultar. La clasificación mira el primer
+    # token, y para el primer token `python -V` y
+    # `python -c "import shutil; shutil.rmtree('C:/')"` son el mismo
+    # comando. Tenerlos en esta lista significaba que el nivel de seguridad
+    # "estricto" -que promete ejecutar solo consultas- dejaba pasar
+    # cualquier cosa envuelta en un intérprete, sin preguntar.
+    #
+    # Fuera de esta lista siguen funcionando: caen en NORMAL, que se ejecuta
+    # sin confirmación en los niveles "bajo" y "normal". Lo único que cambia
+    # es que "estricto" ya no los deja, que es lo que ese nivel promete.
     COMANDOS_SEGUROS = {
         "dir", "ls", "cd", "type", "cat", "echo", "whoami", "hostname",
         "ipconfig", "ping", "tracert", "nslookup", "netstat", "arp",
         "systeminfo", "tasklist", "ver", "date", "time", "vol", "tree",
-        "where", "find", "findstr", "more", "wmic", "getmac", "route",
-        "python", "pip", "git", "node", "npm", "code", "chcp", "set",
+        "where", "find", "findstr", "more", "getmac", "route", "chcp",
+    }
+
+    #: Ejecutan código arbitrario, aunque su uso normal sea inofensivo.
+    #: Se listan para poder explicar POR QUÉ no son "seguros" cuando el
+    #: nivel estricto los rechaza, en vez de soltar un "no catalogado".
+    INTERPRETES = {
+        "python", "python3", "py", "pip", "pip3", "node", "npm", "npx",
+        "git", "code", "wmic", "powershell", "pwsh", "cscript", "wscript",
+        "mshta", "rundll32", "regsvr32", "certutil", "curl", "bitsadmin",
+        "set",
     }
 
     # Patrones destructivos: exigen confirmación explícita del usuario.
@@ -121,6 +142,9 @@ class TerminalAgent:
         base = re.split(r'[\s/\\]', minusculas.lstrip())[0].replace(".exe", "")
         if base in self.COMANDOS_SEGUROS:
             return "SEGURO", "comando de solo consulta"
+
+        if base in self.INTERPRETES:
+            return "NORMAL", f"'{base}' puede ejecutar código arbitrario"
 
         return "NORMAL", "comando no catalogado"
 

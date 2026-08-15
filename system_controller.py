@@ -3,6 +3,7 @@ import re
 import subprocess
 import webbrowser
 from datetime import datetime
+from urllib.parse import quote, quote_plus
 import pywhatkit
 import pyautogui
 import time
@@ -211,22 +212,30 @@ class SystemController:
                 return self.abrir_navegador()
 
             if "bloc de notas" in nombre or "notepad" in nombre:
-                os.system("start notepad")
+                os.startfile("notepad.exe")
                 return "Ejecutando el Bloc de notas."
             elif "calculadora" in nombre:
-                os.system("start calc")
+                os.startfile("calc.exe")
                 return "Calculadora en pantalla."
             elif "archivos" in nombre or "explorador" in nombre:
-                os.system("start explorer")
+                os.startfile("explorer.exe")
                 return "Abriendo el Explorador de Archivos."
             elif "opera" in nombre:
-                os.system("start opera")
+                os.startfile("opera.exe")
                 return "Abriendo el navegador Opera."
             else:
                 if "spotify" in nombre:
-                    if os.system("start spotify:") == 0:
+                    # El protocolo spotify: lo registra la propia app. Si no
+                    # está instalada, os.startfile lanza OSError y seguimos
+                    # buscándola en el menú inicio, igual que antes -- pero
+                    # ahora nos enteramos de verdad: os.system("start ...")
+                    # devolvía 0 aunque el protocolo no existiera.
+                    try:
+                        os.startfile("spotify:")
                         return "Iniciando Spotify."
-                
+                    except OSError:
+                        pass
+
                 ruta_encontrada = self._buscar_en_menu_inicio(nombre)
                 if ruta_encontrada:
                     os.startfile(ruta_encontrada) 
@@ -256,12 +265,21 @@ class SystemController:
             "excel": "excel"
         }
         proceso_exe = procesos.get(nombre, nombre.replace(" ", ""))
+
+        # El nombre viene de una transcripción de voz. Con os.system iba a
+        # parar dentro de una línea de shell, donde un "&" o un ">" dictados
+        # por error dejan de ser texto y pasan a ser sintaxis. _run_oculto()
+        # pasa una lista de argumentos: taskkill recibe el nombre entero como
+        # un dato, se llame como se llame. Y de paso no parpadea la consola.
+        if not proceso_exe:
+            return "No entendí qué programa quieres cerrar."
+
         try:
-            resultado = os.system(f"taskkill /F /IM {proceso_exe}.exe /T")
-            if resultado == 0:
+            resultado = self._run_oculto(
+                ["taskkill", "/F", "/IM", f"{proceso_exe}.exe", "/T"])
+            if resultado.returncode == 0:
                 return f"He cerrado {nombre_programa}."
-            else:
-                return f"No encontré ningún proceso activo llamado {nombre_programa}."
+            return f"No encontré ningún proceso activo llamado {nombre_programa}."
         except Exception:
             return f"Error al intentar cerrar {nombre_programa}."
 
@@ -298,6 +316,40 @@ class SystemController:
     # ==========================================
     # SPOTIFY LOCAL RÁPIDO (SIN CREDENCIALES WEB)
     # ==========================================
+    @staticmethod
+    def _esperar_ventana(fragmento_titulo, segundos=15, intervalo=0.4):
+        """
+        Espera a que una ventana con ese título esté ACTIVA. True si llegó.
+
+        Se usa antes de simular teclas: escribir a ciegas tras un sleep fijo
+        significa que, si la aplicación tarda un segundo de más, el texto y
+        el Enter van a parar a la ventana que hubiera delante.
+
+        Si pygetwindow no está disponible se cae a una espera corta: es el
+        comportamiento de antes, y peor es no abrir Spotify.
+        """
+        try:
+            import pygetwindow as gw
+        except Exception:
+            time.sleep(4)
+            return True
+
+        fragmento = fragmento_titulo.lower()
+        limite = time.time() + segundos
+        while time.time() < limite:
+            try:
+                activa = gw.getActiveWindow()
+                titulo = (getattr(activa, "title", "") or "").lower()
+                if fragmento in titulo:
+                    # Un respiro extra: la ventana ya está delante pero la
+                    # interfaz puede seguir montándose.
+                    time.sleep(0.8)
+                    return True
+            except Exception:
+                pass
+            time.sleep(intervalo)
+        return False
+
     def reproducir_en_spotify(self, busqueda):
         """Abre la app física de Spotify y realiza la búsqueda local."""
         try:
@@ -308,11 +360,19 @@ class SystemController:
                 os.startfile(ruta_spotify) # Hacemos "doble clic" virtual directo en la app
             else:
                 return "No encontré la aplicación de Spotify instalada en la PC."
-            
-            # 2. Esperamos 4 segundos a que la aplicación abra y cargue en tu pantalla
-            # (Si tu PC tarda más en abrir Spotify, cámbialo a 5 o 6)
-            time.sleep(4)
-            
+
+            # 2. Esperar a que Spotify esté DELANTE, no a que pasen 4 segundos.
+            #
+            # La espera fija era una apuesta: si el equipo tardaba más, los
+            # pasos siguientes escribían la búsqueda y pulsaban Enter en la
+            # ventana que hubiera delante -tu documento, tu chat, tu
+            # terminal-. Ahora se comprueba de verdad, y si no aparece, se
+            # dice en vez de teclear a ciegas.
+            if not self._esperar_ventana("spotify", segundos=15):
+                return ("Spotify está tardando en abrir. No escribí nada para "
+                        "no teclear en la ventana equivocada; inténtalo otra vez "
+                        "cuando esté en pantalla.")
+
             # 3. Activamos el atajo universal de Spotify para buscar: Ctrl + K
             pyautogui.hotkey('ctrl', 'k')
             time.sleep(0.5)
@@ -359,7 +419,6 @@ class SystemController:
         Protocolo de Concentración:
         Cierra aplicaciones de ocio, abre VS Code y reproduce música lo-fi.
         """
-        import os
         import time
         import pyautogui
         # <--- NUEVO: Ocultar todo antes de que el RPA empiece a teclear a ciegas --->
@@ -378,10 +437,21 @@ class SystemController:
             # tiempo de estabilización a la app antes de simular el Ctrl+K.
         ]
         for app in distracciones:
-            # taskkill fuerza el cierre en Windows
-            os.system(f"taskkill /f /im {app} >nul 2>&1")
+            # taskkill fuerza el cierre en Windows. Sin consola de por medio:
+            # con os.system parpadeaba una ventana negra por cada aplicación.
+            try:
+                self._run_oculto(["taskkill", "/F", "/IM", app])
+            except Exception:
+                pass  # que no esté abierta no es un fallo
         # 2. Abrir el entorno de desarrollo (Visual Studio Code)
-        os.system("code .")
+        try:
+            # shell=True porque "code" es un .cmd y Windows no lo lanza sin
+            # intérprete. El comando es una constante: aquí no entra texto
+            # del usuario.
+            subprocess.Popen("code .", shell=True,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+        except Exception as e:
+            print(f"[SISTEMA] ⚠️ No pude abrir el editor: {e}")
         # 3. Darle 3 segundos a Windows para estabilizarse antes de usar RPA
         time.sleep(3)
         # 4. Reproducir en Spotify (Ahora sí, sin que KALIX se presione a sí mismo)
@@ -455,7 +525,13 @@ class SystemController:
     def obtener_clima(self, ciudad=None):
         """Consulta el clima actual. Sin ciudad, usa geolocalización por IP o DEFAULT_CITY del .env."""
         ciudad = (ciudad or os.getenv("DEFAULT_CITY", "")).strip()
-        ciudad_url = ciudad.replace(" ", "+")
+        # Las ciudades dictadas llegan con acentos ("Japón", "Bogotá") y a
+        # veces con la coma del país. Meterlas crudas en la URL es pedirle
+        # el clima de una cadena que el servicio no reconoce; hay que
+        # codificarlas. La coma se pasa a espacio porque wttr.in busca
+        # mejor con "osaka japon" que con "osaka, japon".
+        ciudad_url = quote(ciudad.replace(",", " ").strip().replace(" ", "+"),
+                           safe="+")
         try:
             url = f"https://wttr.in/{ciudad_url}?format=%C|%t|%f|%h|%w&lang=es"
             res = requests.get(url, timeout=6)
@@ -482,8 +558,12 @@ class SystemController:
             query_limpia = query.strip()
             if not query_limpia:
                 return "No entendí qué quieres que busque."
-            url = f"https://www.google.com/search?q={query_limpia.replace(' ', '+')}"
-            os.system(f'start "" "{url}"')
+            # quote_plus y no replace(' ','+'): la consulta viene dictada y
+            # puede traer acentos, "&", "#" o comillas. Sin codificar, unas
+            # rompen la URL y otras -con el `start ""` de antes- rompían la
+            # línea de shell entera.
+            url = f"https://www.google.com/search?q={quote_plus(query_limpia)}"
+            webbrowser.open(url)
             return f"Buscando '{query_limpia}' en Google."
         except Exception as e:
             return f"Error al abrir la búsqueda: {e}"
@@ -496,7 +576,9 @@ class SystemController:
                 return "No entendí qué dirección abrir."
             if not url_limpia.startswith(("http://", "https://")):
                 url_limpia = f"https://{url_limpia}"
-            os.system(f'start "" "{url_limpia}"')
+            # webbrowser en vez de `start "" "..."`: una URL con comillas
+            # cerraba la cadena y el resto se ejecutaba como comando.
+            webbrowser.open(url_limpia)
             return f"Abriendo {url_limpia} en el navegador."
         except Exception as e:
             return f"Error al abrir la URL: {e}"

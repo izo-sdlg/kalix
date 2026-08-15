@@ -2,9 +2,9 @@
   {
     "id": "kalix_despierta",
     "funcion": "procesar_comando",
-    "linea_condicion": 2572,
-    "cuerpo_ini": 2574,
-    "cuerpo_fin": 2576,
+    "linea_condicion": 2809,
+    "cuerpo_ini": 2811,
+    "cuerpo_fin": 2813,
     "frases": [
       "kalix despierta",
       "vuelve a escuchar",
@@ -16,9 +16,9 @@
   {
     "id": "deja_de_escuchar",
     "funcion": "procesar_comando",
-    "linea_condicion": 2578,
-    "cuerpo_ini": 2580,
-    "cuerpo_fin": 2583,
+    "linea_condicion": 2815,
+    "cuerpo_ini": 2817,
+    "cuerpo_fin": 2820,
     "frases": [
       "deja de escuchar",
       "modo silencio",
@@ -30,9 +30,9 @@
   {
     "id": "apagate",
     "funcion": "procesar_comando",
-    "linea_condicion": 2592,
-    "cuerpo_ini": 2596,
-    "cuerpo_fin": 2603,
+    "linea_condicion": 2835,
+    "cuerpo_ini": 2839,
+    "cuerpo_fin": 2846,
     "frases": [
       "apágate",
       "apagar sistema",

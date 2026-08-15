@@ -65,9 +65,13 @@ def kalix(monkeypatch):
 
 class TestQueSeEscribeYQueSeDice:
     def test_sin_texto_de_voz_dice_lo_mismo_que_escribe(self, kalix):
+        """
+        Lo mismo, pero SIN la etiqueta de consola: eso es decoración de
+        pantalla y el motor de voz la leería en alto.
+        """
         kalix._responder("[KALIX]: Listo.")
         assert kalix.consola == ["[KALIX]: Listo."]
-        assert kalix.voice.dichos == ["[KALIX]: Listo."]
+        assert kalix.voice.dichos == ["Listo."]
 
     def test_con_texto_de_voz_los_separa(self, kalix):
         """
@@ -94,19 +98,53 @@ class TestQueSeEscribeYQueSeDice:
         assert kalix.voice.dichos == []
 
 
-class TestLimpiezaAlDictar:
-    def test_quita_los_simbolos_que_se_leen_fatal(self, kalix):
-        kalix._responder("**Importante**: revisa el `archivo` → ya")
-        assert kalix.voice.dichos == ["Importante: revisa el archivo  ya"]
+class TestLaEtiquetaDeConsolaNoSeDicta:
+    """
+    El bug que hacía que KALIX se presentara antes de cada respuesta.
 
-    def test_lo_escrito_conserva_el_formato(self, kalix):
-        """La consola sí muestra el markdown; solo el dictado se limpia."""
-        kalix._responder("**Importante**")
-        assert kalix.consola == ["**Importante**"]
+    Nadie había escrito "di tu nombre": lo que pasaba es que el dictado por
+    defecto es lo mismo que se escribe, y lo que se escribe empieza por
+    "[KALIX]:". El motor de voz no ignora esa etiqueta, la LEE, así que
+    "quién es Michael Jackson" se contestaba con "KALIX: Michael Jackson
+    fue...". Lo mismo con ">>> [SISTEMA]" y compañía.
+    """
+
+    @pytest.mark.parametrize("escrito,dicho", [
+        ("[KALIX]: Michael Jackson fue un cantante.",
+         "Michael Jackson fue un cantante."),
+        ("[KALIX (Gmail)]:\nTienes 3 correos.", "Tienes 3 correos."),
+        ("[KALIX (Terminal)]:\nhecho", "hecho"),
+        (">>> [SISTEMA] Reactivado.", "Reactivado."),
+        (">>> [LECTOR] Hola mundo", "Hola mundo"),
+        (">>> [HIPOCAMPO] Vector almacenado", "Vector almacenado"),
+    ])
+    def test_la_etiqueta_se_escribe_pero_no_se_dice(self, escrito, dicho, kalix):
+        kalix._responder(escrito)
+        assert kalix.consola == [escrito]
+        assert kalix.voice.dichos == [dicho]
+
+    def test_un_corchete_con_contenido_de_verdad_se_respeta(self, kalix):
+        """
+        Solo se recorta lo que parece una etiqueta: corta y al principio.
+        Un texto que empiece por un corchete largo se dicta entero.
+        """
+        largo = "[esto es una frase entre corchetes bastante larga] y sigue"
+        kalix._responder(largo)
+        assert kalix.voice.dichos == [largo]
+
+    def test_una_respuesta_que_es_solo_etiqueta_no_se_dicta(self, kalix):
+        kalix._responder("[KALIX]:")
+        assert kalix.consola == ["[KALIX]:"]
+        assert kalix.voice.dichos == []
 
     def test_acepta_algo_que_no_sea_texto(self, kalix):
         kalix._responder(texto_voz=42)
         assert kalix.voice.dichos == ["42"]
+
+    def test_lo_escrito_conserva_el_formato(self, kalix):
+        """La consola muestra el markdown; limpiarlo es cosa del motor de voz."""
+        kalix._responder("**Importante**")
+        assert kalix.consola == ["**Importante**"]
 
 
 class TestModoBloqueante:
@@ -123,7 +161,7 @@ class TestModoBloqueante:
                     start=lambda: lanzados.append(kw["args"][0]))))
 
         kalix._responder("[KALIX]: hola")
-        assert lanzados == ["[KALIX]: hola"]
+        assert lanzados == ["hola"]
 
     def test_bloqueante_habla_en_este_hilo(self, kalix, monkeypatch):
         """
@@ -137,7 +175,7 @@ class TestModoBloqueante:
                     "con bloqueante=True no debe lanzar ningún hilo")))
 
         kalix._responder("[KALIX]: adiós", bloqueante=True)
-        assert kalix.voice.dichos == ["[KALIX]: adiós"]
+        assert kalix.voice.dichos == ["adiós"]
 
 
 class TestWidget:

@@ -6,15 +6,15 @@ from html import escape as html_escape  # el texto de KALIX se pinta como HTML
 import winreg # <--- NUEVO: Para el auto-arranque en Windows
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QFrame, QSplitter, QTextEdit, QPushButton, QLineEdit,
+    QLabel, QFrame, QTextEdit, QLineEdit,
     QProgressBar, QGraphicsOpacityEffect,
     QSystemTrayIcon, QMenu # <--- NUEVO: Para el Modo Fantasma
 )
 from PyQt6.QtGui import (
-    QIcon, QAction, QPixmap, QPainter, QColor, QFont, QRadialGradient
+    QAction, QPixmap, QPainter, QColor, QRadialGradient
 )
 from PyQt6.QtCore import (
-    Qt, QTimer, QRect, QPropertyAnimation, QEasingCurve, QPoint
+    Qt, QTimer, QRect, QPropertyAnimation, QEasingCurve, pyqtSignal
 )
 import qdarktheme
 import threading  # <--- ¡AQUÍ ESTÁ LA SOLUCIÓN!
@@ -22,6 +22,7 @@ import threading  # <--- ¡AQUÍ ESTÁ LA SOLUCIÓN!
 from kalix_widgets import DynamicWidget
 from kalix_espectro import EspectroWidget, AnilloMini
 from kalix_audio_nivel import LectorNivelMic
+from kalix_hotkeys import AtajoDeEmergencia
 from kalix_iconos import BotonIcono
 import kalix_paletas
 from config_manager import ConfigManager
@@ -150,6 +151,12 @@ class FondoWidget(QWidget):
 
 
 class KalixWindow(QMainWindow):
+    # El atajo global llega en el hilo de pynput. Tocar un widget de Qt
+    # desde ahí revienta la aplicación, así que la pulsación se reenvía por
+    # señal y se atiende en el hilo de la interfaz, que es donde se puede.
+    freno_signal = pyqtSignal()
+    apagado_signal = pyqtSignal()
+
     def __init__(self):
         super().__init__()
         self.config = ConfigManager()
@@ -171,7 +178,8 @@ class KalixWindow(QMainWindow):
         self._start_neural_engine()
         self.motor_macros = MacroEngine()
         self._start_scheduler()
-        
+        self._arrancar_atajo_de_emergencia()
+
         # =======================================================
         # <--- NUEVO: PRUEBA DE WIDGET AL INICIAR EL SISTEMA --->
         # =======================================================
@@ -978,6 +986,60 @@ class KalixWindow(QMainWindow):
             self.reloj.tarea_lista_signal.connect(self.neural.inyectar_pensamiento)
         self.reloj.start()
 
+    # ==============================================================
+    # 🛑 FRENO DE EMERGENCIA (atajo global)
+    # ==============================================================
+    def _arrancar_atajo_de_emergencia(self):
+        """
+        Monta el atajo del Panel de Control (por defecto ctrl+shift+q).
+
+        Existe porque el piloto automático y las macros toman el teclado y el
+        ratón: cuando eso se descontrola, no hay forma de pararlo desde la
+        propia interfaz, y decir "para" depende de que el micrófono acierte.
+
+        Si no se puede montar (permisos, combinación mal escrita) KALIX
+        arranca igual, pero se dice en la consola: un freno que no existe y
+        que el usuario cree tener es peor que no tenerlo.
+        """
+        self.freno_signal.connect(self._freno_de_emergencia)
+        self.apagado_signal.connect(self.close_application)
+
+        combinacion = self.config.get("Hotkeys", "kill_switch") or "ctrl+shift+q"
+        self.atajo_emergencia = AtajoDeEmergencia(
+            combinacion,
+            al_frenar=self.freno_signal.emit,
+            al_apagar=self.apagado_signal.emit,
+        )
+
+        if self.atajo_emergencia.arrancar():
+            self.terminal_text.append(
+                f"> 🛑 Freno de emergencia en <b>{combinacion}</b>. "
+                f"Púlsalo dos veces seguidas para apagar KALIX."
+            )
+        else:
+            self.terminal_text.append(
+                f"> ⚠️ No pude activar el freno de emergencia "
+                f"({self.atajo_emergencia.motivo})."
+            )
+
+    def _freno_de_emergencia(self):
+        """Primera pulsación: parar todo, sin apagar."""
+        detenido = []
+        if hasattr(self, "neural"):
+            detenido = self.neural.freno_de_emergencia()
+
+        # Las macros de la ventana son otras: el motor del núcleo graba, este
+        # reproduce desde la interfaz.
+        try:
+            if getattr(self.motor_macros, "grabando", False):
+                self.motor_macros.detener_escucha()
+        except Exception:
+            pass
+
+        resumen = ("Detuve " + ", ".join(detenido) if detenido
+                   else "No había nada en marcha")
+        self.show_dynamic_widget("Freno de emergencia", f"{resumen}.", "🛑", 6000)
+
     def _ejecutar_tarea_del_reloj(self, comando, descripcion, tarea_id):
         """KALIX despierta cuando el reloj interno detona una tarea agendada."""
         self.terminal_text.append(f"> ⏰ [RELOJ INTERNO]: ¡Es hora! -> {descripcion}")
@@ -1668,6 +1730,10 @@ class KalixWindow(QMainWindow):
         # para que Windows no deje esos dispositivos bloqueados tras el cierre.
         self._detener_lector_nivel()
 
+        atajo = getattr(self, "atajo_emergencia", None)
+        if atajo is not None:
+            atajo.detener()  # suelta el espía global de teclado
+
         if hasattr(self, 'neural'):
             try:
                 self.neural.centinela_activo = False
@@ -1698,5 +1764,19 @@ if __name__ == "__main__":
     app.setQuitOnLastWindowClosed(False) 
     
     kalix_app = KalixWindow()
-    kalix_app.show()
+
+    # "Arrancar minimizado" se guardaba en el Panel de Control y no lo leía
+    # nadie. Minimizado aquí significa Modo Fantasma: sin ventana, con el
+    # icono en la bandeja y el núcleo escuchando -que es para lo que se
+    # pide, arrancar con Windows sin que salte una ventana en la cara-.
+    if not kalix_app.config.get("System", "start_minimized"):
+        kalix_app.show()
+    else:
+        kalix_app.tray_icon.showMessage(
+            "KALIX en Modo Fantasma",
+            "Arranqué minimizado. Doble clic aquí para abrir la consola.",
+            QSystemTrayIcon.MessageIcon.Information,
+            3000,
+        )
+
     sys.exit(app.exec())

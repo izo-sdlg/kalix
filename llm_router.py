@@ -1,4 +1,5 @@
 import os
+import re
 import time
 
 import requests
@@ -66,6 +67,31 @@ class ErrorProveedor(ErrorLLM):
     """Cualquier otro fallo: respuesta rara, error interno del servicio."""
 
 
+#: Quién es KALIX cuando contesta.
+#:
+#: Hasta ahora no existía: a los tres proveedores se les mandaba la
+#: pregunta pelada. Lo único que veía el modelo con algo de contexto era la
+#: inyección de recuerdos, escrita como un diálogo ajeno ("El usuario
+#: preguntó... KALIX respondió..."), así que el modelo copiaba ese formato
+#: y empezaba sus respuestas presentándose. Y como nadie le había dicho que
+#: lo que escribe se va a LEER EN VOZ ALTA, contestaba con markdown, listas
+#: numeradas y emojis, que el motor de voz pronuncia uno por uno.
+PERSONALIDAD = """Eres KALIX, el asistente personal de escritorio del usuario, al que llamas "Arquitecto".
+
+Todo lo que escribes se convierte en voz y se reproduce por los altavoces. Por eso:
+
+- No empieces nunca con tu nombre ni te presentes. No escribas "KALIX:" ni nada
+  parecido delante de la respuesta: se oiría en alto.
+- Nada de emojis, markdown, asteriscos, almohadillas ni viñetas. El motor de voz
+  los lee literalmente. Escribe en prosa, como quien habla.
+- Si tienes que enumerar, hazlo hablando: "primero..., luego..., y por último...".
+- Sé breve. Dos o tres frases salvo que te pidan detalle: una parrafada tarda
+  minutos en escucharse y no se puede releer.
+- Español natural y directo, sin fórmulas de cortesía de relleno.
+- Si no sabes algo, dilo en una frase y ya.
+"""
+
+
 class LLMRouter:
     """
     FASE 1.2 - Capa LLM Híbrida.
@@ -94,7 +120,11 @@ class LLMRouter:
     #: responde por voz: más de unos segundos callado y el usuario se va.
     ESPERA_MAXIMA = 5
 
-    def __init__(self):
+    def __init__(self, config=None):
+        # El Panel de Control es opcional a propósito: los tests y las
+        # herramientas de línea de comandos crean el router sin él.
+        self.config = config
+
         # --- Claves y rutas ---
         self.gemini_key = os.getenv("GEMINI_API_KEY", "")
         self.openrouter_key = os.getenv("OPENROUTER_API_KEY", "")
@@ -141,9 +171,19 @@ class LLMRouter:
         if not self.gemini_key or self.gemini_key == "AQUI_PONDREMOS_TU_CLAVE":
             return
         try:
+            from google.genai import types
+
             self.client_gemini = genai.Client(api_key=self.gemini_key)
             modelo_chat = self.default_model if self.default_model.startswith("gemini") else "gemini-2.5-flash"
-            self.chat_session = self.client_gemini.chats.create(model=modelo_chat)
+            self.chat_session = self.client_gemini.chats.create(
+                model=modelo_chat,
+                # La personalidad va como system_instruction y no como primer
+                # mensaje del historial: así no se diluye a medida que la
+                # conversación crece ni se la puede llevar por delante un
+                # recorte de historial.
+                config=types.GenerateContentConfig(
+                    system_instruction=PERSONALIDAD),
+            )
         except Exception as e:
             print(f"[LLM ROUTER] ⚠️ No pude inicializar Gemini: {e}")
             self.client_gemini = None
@@ -167,10 +207,25 @@ class LLMRouter:
     # ==========================================================
     # 🧠 INYECCIÓN DE MEMORIA (común a todos los proveedores)
     # ==========================================================
+    def _cuantos_recuerdos(self):
+        """
+        Cuántos recuerdos inyectar por consulta.
+
+        Sale del Panel de Control ("IA / memoria"). Ese ajuste existía y se
+        guardaba, pero no lo leía nadie: recall() usaba su valor por defecto
+        pasara lo que pasara.
+        """
+        if self.config is None:
+            return 2
+        try:
+            return max(1, int(self.config.get("IA", "memory_top_k") or 2))
+        except (TypeError, ValueError):
+            return 2
+
     def _enriquecer_con_memoria(self, prompt):
         """Antepone al prompt los recuerdos relevantes del Hipocampo, si los hay."""
         try:
-            recuerdos = self.memory.recall(prompt)
+            recuerdos = self.memory.recall(prompt, top_k=self._cuantos_recuerdos())
         except Exception as e:
             print(f"[LLM ROUTER] ⚠️ Hipocampo no disponible: {e}")
             return prompt
@@ -256,7 +311,11 @@ class LLMRouter:
         prompt_enriquecido = self._enriquecer_con_memoria(prompt)
 
         # Conservamos solo los últimos turnos para no inflar el costo por tokens.
-        mensajes = list(self._historial_openrouter[-8:])
+        # La personalidad se antepone en CADA petición y no se guarda en el
+        # historial: si viviera dentro, el recorte a 8 turnos acabaría
+        # tirándola y KALIX volvería a responder con emojis a media charla.
+        mensajes = [{"role": "system", "content": PERSONALIDAD}]
+        mensajes += list(self._historial_openrouter[-8:])
         mensajes.append({"role": "user", "content": prompt_enriquecido})
 
         try:
@@ -341,7 +400,8 @@ class LLMRouter:
         try:
             res = requests.post(
                 f"{base_url}/api/generate",
-                json={"model": modelo, "prompt": prompt_enriquecido, "stream": False},
+                json={"model": modelo, "prompt": prompt_enriquecido,
+                      "system": PERSONALIDAD, "stream": False},
                 timeout=120,
             )
         except requests.exceptions.RequestException as e:
@@ -456,12 +516,32 @@ class LLMRouter:
             print(f"[LLM ROUTER] ⏳ El reintento tampoco funcionó: {e}")
             return None
 
+    #: "KALIX:", "KALIX,", "Kalix -" al principio de una respuesta.
+    #: La personalidad ya se lo pide, pero un modelo pequeño (Ollama con
+    #: phi3) se salta las instrucciones a la primera de cambio, y esto se
+    #: oye en alto. Es una red, no el arreglo: el arreglo es PERSONALIDAD.
+    _SE_PRESENTA = re.compile(r'^\s*kalix\s*[:,\-–—]+\s*', re.IGNORECASE)
+
+    @classmethod
+    def _quitar_presentacion(cls, texto):
+        """Quita el "KALIX:" con el que algunos modelos abren la respuesta."""
+        if not texto:
+            return texto
+        anterior = None
+        limpio = texto
+        while limpio != anterior:  # "KALIX: KALIX, ..." también existe
+            anterior = limpio
+            limpio = cls._SE_PRESENTA.sub('', limpio, count=1)
+        return limpio.lstrip()
+
     def _despachar(self, provider, prompt, model):
         p = provider.lower()
         if p == "gemini":
-            return self.query_gemini(prompt, model)
-        if p == "openrouter":
-            return self.query_openrouter(prompt, model)
-        if p == "ollama":
-            return self.query_ollama(prompt, model)
-        raise ErrorProveedor(f"Proveedor desconocido: {provider}", provider)
+            respuesta = self.query_gemini(prompt, model)
+        elif p == "openrouter":
+            respuesta = self.query_openrouter(prompt, model)
+        elif p == "ollama":
+            respuesta = self.query_ollama(prompt, model)
+        else:
+            raise ErrorProveedor(f"Proveedor desconocido: {provider}", provider)
+        return self._quitar_presentacion(respuesta)
