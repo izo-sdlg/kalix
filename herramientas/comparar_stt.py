@@ -60,23 +60,19 @@ ORDENES_CRITICAS = [
 ]
 
 
-def piezas_del_nucleo():
+def esqueleto_del_nucleo():
     """
-    El resolutor de órdenes y el vocabulario, sin arrancar KALIX entero.
-
-    Hacen falta para que la medición incluya la SEGUNDA PASADA: sin ellos
-    el motor transcribe una sola vez, y eso ya no es lo que KALIX hace al
-    escucharte. Medir sin la segunda pasada daría un número más bajo que
-    el real y llevaría a arreglar lo que ya está arreglado.
+    Un NeuralThread con lo justo para consultar la tabla de intenciones.
 
     __new__ y no NeuralThread(): el constructor abre la cámara, la base de
     datos, ChromaDB y las credenciales de Google. Aquí solo hace falta la
     tabla de intenciones, y para construirla basta con `simplificador`,
     que es lo único que mira una condición del registro.
 
-    Devuelve (comprobar_orden, hotwords) o (None, "") si algo falla: sin
-    estas piezas la herramienta sigue midiendo, avisando de que va sin
-    segunda pasada.
+    Devuelve None si algo falla, y quien llame decide si sigue sin ello.
+    Se construye aquí, en un solo sitio, porque hay más de una herramienta
+    que lo necesita: si NeuralThread pide mañana otro atributo, se añade
+    una vez.
     """
     import types
 
@@ -86,12 +82,31 @@ def piezas_del_nucleo():
         esqueleto = NeuralThread.__new__(NeuralThread)
         esqueleto.simplificador = types.SimpleNamespace(activa=False)
         esqueleto.registro = esqueleto._construir_registro()
-        return esqueleto._reconoce_orden, esqueleto._vocabulario_de_ordenes()
+        return esqueleto
     except Exception as e:
         print(f"  AVISO: no pude cargar la tabla de intenciones ({e}).")
         print("  Se mide SIN la segunda pasada, así que el número saldrá")
         print("  más bajo que lo que hace KALIX de verdad.\n")
+        return None
+
+
+def piezas_del_nucleo():
+    """
+    El resolutor de órdenes y el vocabulario, sin arrancar KALIX entero.
+
+    Hacen falta para que la medición incluya la SEGUNDA PASADA: sin ellos
+    el motor transcribe una sola vez, y eso ya no es lo que KALIX hace al
+    escucharte. Medir sin la segunda pasada daría un número más bajo que
+    el real y llevaría a arreglar lo que ya está arreglado.
+
+    Devuelve (comprobar_orden, hotwords) o (None, "") si algo falla: sin
+    estas piezas la herramienta sigue midiendo, avisando de que va sin
+    segunda pasada.
+    """
+    esqueleto = esqueleto_del_nucleo()
+    if esqueleto is None:
         return None, ""
+    return esqueleto._reconoce_orden, esqueleto._vocabulario_de_ordenes()
 
 
 def motor_hueco(modelo, computo, con_segunda_pasada=True):
