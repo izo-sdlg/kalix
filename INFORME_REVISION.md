@@ -3,9 +3,11 @@
 Revisión completa del código (≈15.900 líneas, 38 módulos) buscando errores,
 más los cuatro comportamientos que reportaste.
 
-**Estado: las tres partes están arregladas y aplicadas.** Suite en verde:
-**343 tests pasan** (antes de empezar, 262; los 81 nuevos cubren lo que se
-arregló aquí).
+**Estado: cerrado.** Suite en verde: **443 tests** (antes de empezar, 262).
+
+El diagnóstico y el plan de las transcripciones viven aparte, en
+[PLAN_TRANSCRIPCION.md](PLAN_TRANSCRIPCION.md); el protocolo de pruebas, en
+[PRUEBAS.md](PRUEBAS.md).
 
 ---
 
@@ -345,6 +347,135 @@ están anotados con `noqa`.
 
 ---
 
+---
+
+## Parte 4 — Segunda vuelta a la interrupción (tras tus pruebas)
+
+La primera tanda de arreglos no bastó. Probándolo en real aparecieron dos
+fallos que no se veían leyendo el código.
+
+### 25. El bucle mientras KALIX «piensa»
+
+Mientras espera la respuesta de la IA, KALIX está **mudo y con el micrófono
+abierto**. No hay eco propio que filtrar, así que el filtro anti-eco no
+interviene y **todo** lo que suene en la habitación se transcribe y entra en
+la cola. Al terminar de pensar, contestaba una cosa detrás de otra: el bucle.
+
+**Arreglado** — puerta del «pensando» en `encolar()`. Mientras hay una
+consulta a la IA en vuelo y KALIX está callado, solo pasa «cancelar»; lo
+demás se descarta y **se dice en la consola** (`🔇 Ignoré «hola»: estoy
+esperando a la IA`), porque descartarlo en silencio dejaría al usuario sin
+saber si no le oyó o le ignoró.
+
+«cancelar» ahora además **tira la respuesta que la IA esté cocinando**. No se
+puede matar una petición HTTP desde otro hilo, así que la llamada termina
+igual; lo que se descarta es su resultado. El efecto para ti es el mismo:
+KALIX deja de hablar de Nikola Tesla.
+
+Una excepción importante: la puerta **no** se aplica si además está hablando.
+Los dos estados coinciden más de lo que parece —mientras una respuesta suena
+en su hilo, el trabajador ya está pensando el comando siguiente—, y si la
+puerta ganara ahí, interrumpir una respuesta larga sería imposible justo
+cuando más falta hace.
+
+### 26. Por qué seguía hablando de Tesla tras abrir Spotify
+
+**El candado de audio hace cola.** Mi contador de cortes tomaba la foto
+*dentro* del candado:
+
+```python
+with self._audio_lock:
+    corte_al_empezar = self._corte_id   # ← demasiado tarde
+```
+
+Una respuesta ya generada que estaba **esperando turno** leía el contador
+*después* del corte, se daba por vigente, y en cuanto la interrumpida soltaba
+el candado arrancaba ella. Cortabas a KALIX y KALIX seguía hablando: no era
+la misma frase, era la siguiente de la fila (en tu prueba, la respuesta al
+«hola» que se coló mientras pensaba).
+
+**Arreglado**: la foto se toma al **encargar** la frase, antes de ponerse en
+la fila. Así un corte invalida todo lo encargado antes de él —vacía la fila
+entera— y lo que se pida después toma una foto nueva y se dice con
+normalidad.
+
+### Verificado de extremo a extremo
+
+Tu secuencia exacta, con hilos reales:
+
+```
+yo:  dime quien fue nikola tesla
+yo:  hola              → 🔇 Ignoré «hola»: estoy esperando a la IA
+kalix: RESPUESTA a 'dime quien fue nikola tesla'
+yo:  abre spotify      → corta la voz y ejecuta Spotify
+
+EJECUTADO : ['dime quien fue nikola tesla', 'abre spotify']
+DICHO     : ["RESPUESTA a 'dime quien fue nikola tesla'"]   ← nada más
+```
+
+Y cancelando durante el pensamiento:
+
+```
+yo:  dime quien fue nikola tesla
+yo:  cancelar
+DICHO: (nada — la respuesta se tiró)
+```
+
+17 tests nuevos en `tests/test_interrupcion.py`, incluido uno que reproduce
+la cola del candado con hilos de verdad.
+
+---
+
+## Parte 5 — Transcripción y la segunda vuelta de la interrupción
+
+Resumen; el detalle medido está en [PLAN_TRANSCRIPCION.md](PLAN_TRANSCRIPCION.md).
+
+### 27. El emparejado exigía las tildes
+
+`"apágate" in "apagate"` es `False`, así que una transcripción
+fonéticamente perfecta no disparaba el apagado y caía en `iot_dispositivo`,
+intentando apagar un aparato llamado «te». Además dejaba **24 frases
+inalcanzables** y obligaba a duplicar 59 a mano.
+
+Ahora `Intencion.casa()` compara sin tildes (la ñ se conserva: distingue
+palabras, y se comprobó que Whisper la produce bien). Las 59 duplicadas,
+fuera.
+
+De paso, el kill switch ya no casa por subcadena suelta: preguntarle
+*«¿cómo se dice apágate en inglés?»* **apagaba KALIX**.
+
+### 28. Mi propio `initial_prompt` empeoraba las órdenes cortas
+
+Lo había añadido yo en la primera tanda. Medido: 20/36 → 26/36 solo con
+quitarlo. Sesgaba hacia un vocabulario que no contenía «apágate» ni
+«cancelar». La temperatura queda fija en 0, que es determinista y por tanto
+depurable.
+
+### 29. Segunda pasada con `hotwords`
+
+Cuando la primera lectura da algo corto que KALIX no entiende, relee el
+mismo audio sesgando hacia el vocabulario de órdenes. Solo puede ascender lo
+que no se entendía; nunca toca lo que ya funcionaba, así que el dictado
+libre no corre riesgo. 28/36 → **33/36** en el banco.
+
+### 30. Cancelar dejaba el micrófono cerrado
+
+La petición HTTP sigue viva tras cancelar, así que el `pensando` no se
+apagaba hasta que Gemini contestaba. Durante esos segundos KALIX ignoraba la
+pregunta siguiente. Ahora va atado al turno y se abre en el acto. Y el aviso
+de descarte se da una sola vez, al cortar, no cuando llega la respuesta
+tardía (que aparecía después de la pregunta nueva y parecía referirse a ella).
+
+### 31. El arranque no avisaba de un umbral bajo
+
+La calibración automática daba 165 en este equipo, por debajo del 300 que el
+propio código marca como sospechoso, y no lo decía. Con 165 se acertaban
+20/24 órdenes; con 500, **24/24**. Ahora lo avisa en la consola al arrancar,
+con dónde arreglarlo. Solo avisa: subirlo a la fuerza dejaría sordo a quien
+tenga una habitación de verdad silenciosa.
+
+---
+
 ## Lo que queda fuera, a propósito
 
 - **Modelo de Whisper**: sigue en `small`+int8. Si tras los cambios del
@@ -378,11 +509,13 @@ Lo que no se puede probar sin micrófono, altavoces y teclado real:
 
 | | |
 |---|---|
-| Errores arreglados | 24 |
-| Tests | 262 → **343** (81 nuevos) |
-| Archivos de test nuevos | 4 |
+| Errores arreglados | 31 |
+| Tests | 262 → **443** (181 nuevos) |
+| Archivos de test nuevos | 7 |
 | Módulos nuevos | 1 (`kalix_hotkeys.py`) |
 | Llamadas a `os.system` | 9 → **0** |
 | Ajustes del Panel que nadie leía | 6 → **0** |
+
+**Transcripciones, medidas con la voz del usuario:** 20/24 → **24/24 (100%)**.
 
 Los cambios no están comiteados: `git diff` para revisarlos.
