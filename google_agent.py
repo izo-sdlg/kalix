@@ -196,7 +196,9 @@ class GoogleAgent:
                 try:
                     dt = datetime.datetime.fromisoformat(start.replace('Z', '+00:00'))
                     hora_fmt = dt.strftime("%A %d a las %I:%M %p")
-                except:
+                except (ValueError, AttributeError):
+                    # except desnudo, no: se tragaba también el Ctrl+C y el
+                    # SystemExit del apagado de KALIX.
                     hora_fmt = start
                     
                 summary = event.get('summary', 'Sin título')
@@ -217,22 +219,27 @@ class GoogleAgent:
 
         try:
             start_dt = datetime.datetime.fromisoformat(start_time_iso)
+
+            # La hora que dicta el usuario es SU hora, no UTC. Antes se
+            # mandaba tal cual con timeZone='UTC', así que "agéndamelo a las
+            # tres" acababa en el calendario a las nueve de la mañana en
+            # México (UTC-6) o a las cuatro de la tarde en España.
+            #
+            # astimezone() sobre una fecha sin zona la interpreta como local
+            # y le pega el desfase real de este equipo. Con el desfase ya en
+            # la cadena, Google no necesita que le digamos la zona.
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.astimezone()
             end_dt = start_dt + datetime.timedelta(minutes=duration_minutes)
 
             event = {
                 'summary': summary,
                 'description': description,
-                'start': {
-                    'dateTime': start_dt.isoformat(),
-                    'timeZone': 'UTC',
-                },
-                'end': {
-                    'dateTime': end_dt.isoformat(),
-                    'timeZone': 'UTC',
-                },
+                'start': {'dateTime': start_dt.isoformat()},
+                'end': {'dateTime': end_dt.isoformat()},
             }
 
-            created_event = self.calendar_service.events().insert(
+            self.calendar_service.events().insert(
                 calendarId='primary', body=event
             ).execute()
 
@@ -266,7 +273,7 @@ class GoogleAgent:
             if not files:
                 return f"No encontré ningún archivo en tu Google Drive que coincida con '{query_name}'."
 
-            respuesta = f"Encontré y abrí los siguientes archivos de tu Drive:\n"
+            respuesta = "Encontré y abrí los siguientes archivos de tu Drive:\n"
             
             # Recorremos todos los archivos encontrados
             for f in files:

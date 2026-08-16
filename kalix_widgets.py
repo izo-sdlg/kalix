@@ -1,8 +1,8 @@
 from PyQt6.QtWidgets import (
     QFrame, QHBoxLayout, QVBoxLayout, QLabel, QProgressBar,
-    QGraphicsOpacityEffect, QWidget
+    QGraphicsOpacityEffect
 )
-from PyQt6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, QParallelAnimationGroup
+from PyQt6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve
 
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
 import kalix_paletas

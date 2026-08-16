@@ -1,7 +1,6 @@
 import sqlite3
 import json
 from datetime import datetime
-import os
 
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
 

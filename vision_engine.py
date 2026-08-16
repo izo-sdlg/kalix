@@ -115,8 +115,11 @@ class VisionEngine:
 
     def clean_vision(self):
         if os.path.exists(self.temp_image_path):
+            # OSError y no un except desnudo: este se tragaba el Ctrl+C y el
+            # SystemExit, y borrar un temporal no es motivo para ignorar una
+            # petición de apagado.
             try: os.remove(self.temp_image_path)
-            except: pass
+            except OSError: pass
 
     def read_screen(self, screen_index=1):
         img_path = self.capture_screen(screen_index)

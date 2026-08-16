@@ -1,3 +1,4 @@
+import contextlib
 import os
 import re
 import json
@@ -10,7 +11,8 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 # Importamos los módulos originales
 from voice_engine import VoiceEngine
-from llm_router import LLMRouter 
+from llm_router import (LLMRouter, LimiteExcedido, SinConexion,
+                        SinCredenciales)
 from system_controller import SystemController
 from dev_agent import DevAgent
 from file_reader import FileReader
@@ -37,7 +39,8 @@ from terminal_agent import TerminalAgent      # <--- FASE 7.2: Consola controlad
 from native_ui import NativeUI                # <--- FASE 7.2: Control de ventanas
 from kalix_scan_ip import SecurityAuditor     # <--- FASE 7.3: Auditoría de exposición
 from kalix_heart import SystemMonitor         # <--- FASE 7.3: Reporte puntual del núcleo
-from kalix_intenciones import Intencion, Registro, coincide_por_raices  # <--- FASE 8.0
+from kalix_intenciones import (Intencion, Registro, coincide_por_raices,  # FASE 8.0
+                               normalizar as normalizar_intencion)
 
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
 
@@ -52,6 +55,10 @@ PATRON_ENVIO = re.compile(
     r'(?:manda|envía|envia|escribe)\s+(?:un\s+)?(correo|email|whatsapp|mensaje)\s+a\s+(.+?)\s+'
     r'(?:diciendo|que diga|con el mensaje|diciéndole|diciendole)\s+(.+)'
 )
+
+# El mismo patrón contra el texto SIN pasar por lower(), para poder sacar el
+# cuerpo del mensaje con sus mayúsculas y sus nombres propios intactos.
+PATRON_ENVIO_ORIGINAL = re.compile(PATRON_ENVIO.pattern, re.IGNORECASE)
 
 # El control de ventanas es un solo comando con seis verbos. El orden
 # importa poco aquí, pero el prefijo más largo debe poder distinguirse:
@@ -73,8 +80,86 @@ PREFIJOS_VENTANA = {
 #: Frases que cortan lo que esté sonando o esperando. Se atienden fuera de
 #: la cola: si entraran en ella, esperarían detrás del comando lento que
 #: precisamente se quiere cortar.
-FRASES_CANCELAR = ("cancelar", "cancela", "olvídalo", "olvidalo", "déjalo",
-                   "dejalo", "para", "calla", "cállate", "callate")
+#:
+#: Se escriben con tilde y se comparan sin ella, así que "olvidalo" y
+#: "cállate" valen igual que sus formas acentuadas. Las variantes duplicadas
+#: que había aquí ya no hacen falta.
+FRASES_CANCELAR = ("cancelar", "cancela", "olvídalo", "déjalo",
+                   "para", "calla", "cállate", "silencio", "basta")
+
+#: La misma lista, ya sin tildes, que es como se compara de verdad.
+_CANCELAR_NORM = frozenset(normalizar_intencion(f) for f in FRASES_CANCELAR)
+
+# La etiqueta con la que cada respuesta se identifica en la consola visual:
+#   "[KALIX]: ...", "[KALIX (Gmail)]:\n...", ">>> [DOWNLOADER] ..."
+#
+# Es decoración de pantalla, no parte de la respuesta. Se quita antes de
+# dictar porque el motor de voz no la ignora: la LEE. Ese era el motivo de
+# que KALIX se presentara antes de cada frase -"KALIX: Michael Jackson
+# fue..."- y de que dijera "sistema" o "downloader" sin venir a cuento.
+_ETIQUETA_DE_CONSOLA = re.compile(r'^\s*(?:>+\s*)?(?:\[[^\]\n]{0,40}\])\s*:?\s*')
+
+
+def partir_en_dos(texto, separador, desde_el_final=True):
+    """
+    Parte "X <separador> Y" y devuelve (X, Y), o (None, None) si no se puede.
+
+    Los manejadores hacían `resto.rsplit(" a ", 1)` a pelo y desempaquetaban
+    en dos variables. Cuando el usuario no decía el " a " -o el reconocedor
+    se lo comía- eso lanzaba un ValueError que subía hasta procesar_comando
+    y se contestaba con un "algo falló al ejecutar ese comando" que no dice
+    nada. Devolviendo None se puede explicar qué faltó.
+    """
+    partes = (texto.rsplit(separador, 1) if desde_el_final
+              else texto.split(separador, 1))
+    if len(partes) != 2:
+        return None, None
+    izquierda, derecha = partes[0].strip(), partes[1].strip()
+    if not izquierda or not derecha:
+        return None, None
+    return izquierda, derecha
+
+
+def quitar_palabras(texto, palabras):
+    """
+    Quita del texto las palabras o frases indicadas, respetando los límites
+    de palabra.
+
+    Existe porque el `for basura in [...]: texto = texto.replace(basura, "")`
+    repartido por los manejadores no borraba palabras: borraba SUBCADENAS.
+    Los efectos eran silenciosos y absurdos:
+
+        "abre la calculadora"        -> "calcudora"    (la "la" de calcuLAdora)
+        "cierra el excel"            -> "exc"          (el "el" de excEL)
+        "enciende la lámpara de la sala" -> "mpara de sa"
+
+    Y como el nombre resultante no existe, KALIX contestaba que no
+    encontraba el programa. Con \\b solo desaparecen las palabras sueltas.
+
+    Las frases largas se procesan primero: "en spotify" tiene que
+    consumirse entera antes de que "spotify" se lleve solo su mitad.
+    """
+    if not texto:
+        return ""
+    if not palabras:
+        return texto.strip()
+
+    patron = r'\b(?:' + '|'.join(
+        re.escape(p.strip()) for p in sorted(palabras, key=len, reverse=True)
+        if p.strip()) + r')\b'
+    return re.sub(r'\s+', ' ', re.sub(patron, ' ', texto)).strip()
+
+
+def quitar_etiqueta_de_consola(texto):
+    """
+    Deja solo lo que hay que decir: fuera la etiqueta y las flechas.
+
+    Solo toca el principio de la línea, y solo si lo que hay ahí es una
+    etiqueta corta entre corchetes. Un texto que empiece por un corchete
+    con contenido de verdad (más de 40 caracteres) se dicta entero.
+    """
+    limpio = _ETIQUETA_DE_CONSOLA.sub('', texto or '')
+    return re.sub(r'^\s*>+\s*', '', limpio).strip()
 
 
 class Estado:
@@ -110,10 +195,14 @@ class NeuralThread(QThread):
         self.config = ConfigManager()  # se crea primero: los demás módulos leen de él
 
         self.voice = VoiceEngine(config=self.config)  # FASE 3: voz configurable
-        self.brain = LLMRouter()
+        self.brain = LLMRouter(config=self.config)  # lee IA/memory_top_k
         self.manos = SystemController()
 
-        self.dev_agent = DevAgent(timeout=int(self.config.get("Automation", "script_timeout") or 15))
+        self.dev_agent = DevAgent(
+            # Paths/scripts_folder se guardaba en el Panel de Control y no lo
+            # leía nadie: los scripts iban siempre a "kalix_scripts".
+            scripts_dir=self.config.get("Paths", "scripts_folder") or "kalix_scripts",
+            timeout=int(self.config.get("Automation", "script_timeout") or 15))
         self.file_reader = FileReader()
         self.vision = VisionEngine()
         self.google = GoogleAgent()
@@ -159,11 +248,81 @@ class NeuralThread(QThread):
         self.ultima_intencion = None
         self.registro = self._construir_registro()
 
+        # El motor de voz no sabe qué órdenes existen, y no tiene por qué:
+        # aquí se le prestan las dos piezas que necesita para releer un
+        # audio corto que no entendió. Ver _reconoce_orden().
+        self.voice.comprobar_orden = self._reconoce_orden
+        self.voice.hotwords_ordenes = self._vocabulario_de_ordenes()
+
+        # Y por dónde avisar si el fusible anti-bucle salta. El motor de
+        # voz no tiene consola; esta clase sí. Sin esto el cambio de
+        # comportamiento ocurriría en silencio, que es exactamente el
+        # error que hizo falta medir para encontrar la primera vez.
+        self.voice.aviso_de_bucle = self.terminal_signal.emit
+
         # FASE 8.3: cola de comandos. Escuchar y ejecutar dejan de ser lo
         # mismo, así que KALIX sigue oyendo mientras responde.
         self._cola = queue.Queue()
         self._comando_en_curso = None
         self._comandos_creados = 0
+
+        # Turno actual. Sube cada vez que el usuario interrumpe o cancela.
+        # Todo lo que la IA devuelva de un turno viejo se tira: no se puede
+        # matar una petición HTTP a medias desde otro hilo, pero sí decidir
+        # que su respuesta ya no le interesa a nadie.
+        self._turno = 0
+
+        # Qué turno está esperando a la IA, o None. Ver la propiedad
+        # `pensando`, que es lo que lee el resto del código.
+        self._pensando_turno = None
+
+    # ============================================================
+    # 🔁 SEGUNDA PASADA DEL RECONOCEDOR
+    # ============================================================
+    def _reconoce_orden(self, texto):
+        """
+        ¿KALIX entiende esta transcripción como una orden?
+
+        Se la presta al motor de voz para que sepa si su primera lectura
+        sirvió. Es de solo lectura y sin efectos: se llama desde el hilo del
+        micrófono mientras el trabajador puede estar ejecutando otra cosa.
+
+        No usa _es_corte() a propósito: aquel además mira si hay algo en
+        marcha, y aquí la pregunta es otra -si la FRASE es reconocible-,
+        no si en este instante habría algo que cortar.
+        """
+        if not texto or not texto.strip():
+            return False
+
+        minusculas = texto.lower().strip()
+        if self._es_apagado_de_emergencia(minusculas):
+            return True
+        if normalizar_intencion(minusculas).strip(" .,;:¿?¡!") in _CANCELAR_NORM:
+            return True
+        return self.registro.resolver(minusculas, origen="voz") is not None
+
+    def _vocabulario_de_ordenes(self):
+        """
+        Las palabras con las que se relee un audio que no se entendió.
+
+        Solo el conjunto cerrado y crítico: cortar, confirmar y apagar. Se
+        saca de las mismas listas que usa el despachador, así que no puede
+        desincronizarse al añadir una orden nueva.
+
+        Corto a propósito, por dos motivos. Uno técnico: el prompt de
+        Whisper tiene un tope de tokens y una lista larga lo satura. Y uno
+        de fondo: sesgar hacia un vocabulario tiene precio, y solo compensa
+        para las órdenes donde fallar duele -las que cortan a KALIX o
+        confirman algo irreversible-. Por eso se filtran las de más de dos
+        palabras: las largas ya se transcriben bien.
+        """
+        palabras = list(FRASES_CANCELAR) + list(self.FRASES_DE_APAGADO)
+        for intencion in self.registro:
+            if intencion.modo == "exacto":
+                palabras += intencion.frases
+
+        cortas = (p.strip() for p in palabras if len(p.split()) <= 2)
+        return " ".join(dict.fromkeys(cortas))
 
     # ============================================================
     # 🗂️ REGISTRO DE INTENCIONES (FASE 8.0)
@@ -193,8 +352,7 @@ class NeuralThread(QThread):
                 id="confirmar_envio",
                 prioridad=2293,
                 handler=self._h_confirmar_envio,
-                frases=["confirmar envío", "confirmar envio",
-                        "confirma el envío", "confirma el envio"],
+                frases=["confirmar envío", "confirma el envío"],
                 descripcion="Confirma el borrador de mensaje pendiente.",
             ),
             Intencion(
@@ -209,7 +367,7 @@ class NeuralThread(QThread):
                 prioridad=2301,
                 handler=self._h_confirmar,
                 modo="exacto",
-                frases=["confirmar", "confirmo", "sí confirmo", "si confirmo",
+                frases=["confirmar", "confirmo", "sí confirmo",
                         "adelante", "sí, confirmo"],
                 descripcion="Confirma la acción irreversible en espera.",
             ),
@@ -218,8 +376,8 @@ class NeuralThread(QThread):
                 prioridad=2310,
                 handler=self._h_cancelar,
                 modo="exacto",
-                frases=["cancelar", "cancela", "olvídalo", "olvidalo",
-                        "no, cancela", "déjalo", "dejalo"],
+                frases=["cancelar", "cancela", "olvídalo", "no, cancela",
+                        "déjalo"],
                 descripcion="Descarta la acción en espera.",
             ),
 
@@ -229,7 +387,7 @@ class NeuralThread(QThread):
                 prioridad=2323,
                 handler=self._h_bloquea_la_pantalla,
                 frases=["bloquea la pantalla", "bloquea el equipo",
-                        "bloquea la sesión", "bloquea la sesion", "bloquea la pc"],
+                        "bloquea la sesión", "bloquea la pc"],
                 descripcion="Bloquea la sesión de Windows.",
             ),
             Intencion(
@@ -245,6 +403,12 @@ class NeuralThread(QThread):
                 handler=self._h_apaga_el_equipo,
                 frases=["apaga el equipo", "apaga la computadora", "apaga la pc",
                         "apaga el ordenador"],
+                # "apaga el equipo de música" es un aparato de la casa, no
+                # este PC. Sin esta exclusión ganaba por prioridad y KALIX
+                # se ofrecía a apagar el ordenador; la confirmación lo
+                # salvaba, pero el usuario no entendía qué había pasado.
+                excluye=["equipo de música", "equipo de musica",
+                         "equipo de sonido"],
                 descripcion="Apaga el equipo en 30 segundos. Pide confirmación.",
             ),
             Intencion(
@@ -267,16 +431,14 @@ class NeuralThread(QThread):
                 id="cierra_la_sesion",
                 prioridad=2349,
                 handler=self._h_cierra_la_sesion,
-                frases=["cierra la sesión", "cierra la sesion",
-                        "cerrar sesión de windows"],
+                frases=["cierra la sesión", "cerrar sesión de windows"],
                 descripcion="Cierra la sesión de Windows. Pide confirmación.",
             ),
             Intencion(
                 id="vacia_la_papelera",
                 prioridad=2353,
                 handler=self._h_vacia_la_papelera,
-                frases=["vacía la papelera", "vacia la papelera",
-                        "vaciar la papelera"],
+                frases=["vacía la papelera", "vaciar la papelera"],
                 descripcion="Vacía la papelera de reciclaje. Pide confirmación.",
             ),
 
@@ -293,9 +455,8 @@ class NeuralThread(QThread):
                 id="cuanta_bateria",
                 prioridad=2367,
                 handler=self._h_cuanta_bateria,
-                frases=["cuánta batería", "cuanta bateria", "nivel de batería",
-                        "nivel de bateria", "cómo está la batería",
-                        "como esta la bateria"],
+                frases=["cuánta batería", "nivel de batería",
+                        "cómo está la batería"],
                 descripcion="Informa del nivel de batería.",
             ),
 
@@ -325,8 +486,7 @@ class NeuralThread(QThread):
                 prioridad=2380,
                 handler=self._h_estado_del_sistema,
                 frases=["estado del sistema", "cómo está el sistema",
-                        "como esta el sistema", "estado del núcleo",
-                        "estado del nucleo", "signos vitales"],
+                        "estado del núcleo", "signos vitales"],
                 descripcion="Reporte de CPU, memoria y temperatura.",
             ),
             Intencion(
@@ -334,8 +494,8 @@ class NeuralThread(QThread):
                 prioridad=2390,
                 handler=self._h_escanea_mis_puertos,
                 frases=["escanea mis puertos", "analiza mi seguridad",
-                        "auditoría de seguridad", "auditoria de seguridad",
-                        "qué puertos tengo abiertos", "que puertos tengo abiertos",
+                        "auditoría de seguridad",
+                        "qué puertos tengo abiertos",
                         "escaneo de vulnerabilidades"],
                 descripcion="Audita los puertos abiertos del equipo.",
             ),
@@ -343,8 +503,8 @@ class NeuralThread(QThread):
                 id="que_hay_en_mi_red",
                 prioridad=2400,
                 handler=self._h_que_hay_en_mi_red,
-                frases=["qué hay en mi red", "que hay en mi red", "escanea la red",
-                        "qué equipos hay conectados", "que equipos hay conectados"],
+                frases=["qué hay en mi red", "escanea la red",
+                        "qué equipos hay conectados"],
                 descripcion="Descubre los equipos de la red local.",
             ),
 
@@ -362,8 +522,8 @@ class NeuralThread(QThread):
                 id="historial_de_comandos",
                 prioridad=2420,
                 handler=self._h_historial_de_comandos,
-                frases=["historial de comandos", "qué comandos has ejecutado",
-                        "que comandos has ejecutado"],
+                frases=["historial de comandos",
+                        "qué comandos has ejecutado"],
                 descripcion="Muestra los últimos comandos ejecutados.",
             ),
 
@@ -372,8 +532,8 @@ class NeuralThread(QThread):
                 id="que_ventanas_tengo",
                 prioridad=2430,
                 handler=self._h_que_ventanas_tengo,
-                frases=["qué ventanas tengo", "que ventanas tengo",
-                        "lista las ventanas", "ventanas abiertas"],
+                frases=["qué ventanas tengo", "lista las ventanas",
+                        "ventanas abiertas"],
                 descripcion="Lista las ventanas abiertas.",
             ),
             Intencion(
@@ -404,7 +564,7 @@ class NeuralThread(QThread):
                 id="que_hay_en_el_portapapeles",
                 prioridad=2470,
                 handler=self._h_que_hay_en_el_portapapeles,
-                frases=["qué hay en el portapapeles", "que hay en el portapapeles",
+                frases=["qué hay en el portapapeles",
                         "lee el portapapeles"],
                 descripcion="Lee el contenido del portapapeles.",
             ),
@@ -422,9 +582,9 @@ class NeuralThread(QThread):
                 id="tengo_correos",
                 prioridad=2490,
                 handler=self._h_tengo_correos,
-                frases=["tengo correos", "revisa mi correo", "lee mis correos",
-                        "correos sin leer", "revisa mi bandeja",
-                        "tengo algún correo", "tengo algun correo"],
+                frases=["tengo correos", "revisa mi correo",
+                        "lee mis correos", "correos sin leer",
+                        "revisa mi bandeja", "tengo algún correo"],
                 descripcion="Resume la bandeja de entrada de Gmail.",
             ),
             Intencion(
@@ -446,8 +606,7 @@ class NeuralThread(QThread):
                 id="estado_de_mensajeria",
                 prioridad=2520,
                 handler=self._h_estado_de_mensajeria,
-                frases=["estado de mensajería", "estado de mensajeria",
-                        "qué canales tienes"],
+                frases=["estado de mensajería", "qué canales tienes"],
                 descripcion="Informa de qué canales de mensajería están conectados.",
             ),
             Intencion(
@@ -462,8 +621,7 @@ class NeuralThread(QThread):
                 id="estado_de_google",
                 prioridad=2540,
                 handler=self._h_estado_de_google,
-                frases=["estado de google", "estás conectado a google",
-                        "estas conectado a google"],
+                frases=["estado de google", "estás conectado a google"],
                 descripcion="Informa del estado de la conexión con Google.",
             ),
 
@@ -489,7 +647,7 @@ class NeuralThread(QThread):
                 prioridad=2570,
                 handler=self._h_resume_texto,
                 modo="empieza",
-                frases=["resume", "resúmeme", "resumeme"],
+                frases=["resume", "resúmeme"],
                 excluye=["archivo"],  # "resume el archivo X" es otra intención
                 descripcion="Resume un texto o lo que hay en pantalla.",
             ),
@@ -498,7 +656,7 @@ class NeuralThread(QThread):
                 prioridad=2580,
                 handler=self._h_explicame,
                 modo="empieza",
-                frases=["explícame", "explicame", "explica"],
+                frases=["explícame", "explica"],
                 descripcion="Explica un tema, con nivel adaptable.",
             ),
             Intencion(
@@ -529,8 +687,8 @@ class NeuralThread(QThread):
                 id="genera_una_cita",
                 prioridad=2620,
                 handler=self._h_genera_una_cita,
-                frases=["genera una cita", "cita en apa", "hazme una cita",
-                        "referencia bibliográfica", "referencia bibliografica"],
+                frases=["genera una cita", "cita en apa",
+                        "hazme una cita", "referencia bibliográfica"],
                 descripcion="Genera una referencia bibliográfica.",
             ),
 
@@ -540,9 +698,8 @@ class NeuralThread(QThread):
                 prioridad=2630,
                 handler=self._h_simplifica_la_tarea,
                 frases=["simplifica la tarea", "ayúdame a organizar",
-                        "ayudame a organizar", "divide la tarea",
-                        "por dónde empiezo", "por donde empiezo",
-                        "descompón la tarea", "descompon la tarea"],
+                        "divide la tarea", "por dónde empiezo",
+                        "descompón la tarea"],
                 descripcion="Descompone una tarea grande en pasos guiados.",
             ),
             # Las dos condiciones se exigen a la vez: que haya una guía en
@@ -554,12 +711,12 @@ class NeuralThread(QThread):
                 prioridad=2640,
                 handler=self._h_simplificador_en_curso,
                 condicion=lambda t: bool(self.simplificador.activa),
-                frases=["siguiente paso", "siguiente", "ya lo hice", "listo el paso",
-                        "paso anterior", "vuelve atrás", "vuelve atras", "el anterior",
-                        "repite el paso", "repíteme el paso", "repiteme el paso",
-                        "cuál era el paso", "cómo voy", "como voy", "cuánto falta",
-                        "cuanto falta", "cancela la tarea", "deja la tarea",
-                        "termina la guía", "termina la guia"],
+                frases=["siguiente paso", "siguiente", "ya lo hice",
+                        "listo el paso", "paso anterior", "vuelve atrás",
+                        "el anterior", "repite el paso",
+                        "repíteme el paso", "cuál era el paso",
+                        "cómo voy", "cuánto falta", "cancela la tarea",
+                        "deja la tarea", "termina la guía"],
                 descripcion="Navega por los pasos de la guía de tarea en curso.",
             ),
 
@@ -576,7 +733,7 @@ class NeuralThread(QThread):
                 id="deten_el_lector",
                 prioridad=2660,
                 handler=self._h_deten_el_lector,
-                frases=["detén el lector", "deten el lector", "para de leer",
+                frases=["detén el lector", "para de leer",
                         "desactiva el lector"],
                 descripcion="Detiene el lector continuo.",
             ),
@@ -586,9 +743,9 @@ class NeuralThread(QThread):
                 id="analiza_tu_codigo",
                 prioridad=2670,
                 handler=self._h_analiza_tu_codigo,
-                frases=["analiza tu código", "analiza tu codigo",
-                        "analiza el archivo de código", "analiza el modulo",
-                        "analiza el módulo"],
+                frases=["analiza tu código",
+                        "analiza el archivo de código",
+                        "analiza el modulo"],
                 descripcion="Analiza un módulo del propio KALIX.",
             ),
             Intencion(
@@ -596,8 +753,7 @@ class NeuralThread(QThread):
                 prioridad=2680,
                 handler=self._h_tus_copias_de_seguridad,
                 frases=["tus copias de seguridad", "backups de código",
-                        "backups de codigo", "qué respaldos tienes",
-                        "que respaldos tienes"],
+                        "qué respaldos tienes"],
                 descripcion="Lista las copias de seguridad del código.",
             ),
             Intencion(
@@ -614,8 +770,8 @@ class NeuralThread(QThread):
                 id="que_recuerdas",
                 prioridad=2700,
                 handler=self._h_que_recuerdas,
-                frases=["qué recuerdas", "que recuerdas", "estado de tu memoria",
-                        "cuánto recuerdas", "cuanto recuerdas"],
+                frases=["qué recuerdas", "estado de tu memoria",
+                        "cuánto recuerdas"],
                 descripcion="Resume el estado de la memoria a largo plazo.",
             ),
             Intencion(
@@ -641,18 +797,17 @@ class NeuralThread(QThread):
                 id="que_hora_es",
                 prioridad=3010,
                 handler=self._h_que_hora_es,
-                frases=["qué hora es", "que hora es", "dime la hora",
-                        "sabes la hora", "qué día es hoy", "que dia es hoy",
-                        "qué fecha es", "que fecha es", "en qué fecha estamos",
-                        "en que fecha estamos"],
+                frases=["qué hora es", "dime la hora", "sabes la hora",
+                        "qué día es hoy", "qué fecha es",
+                        "en qué fecha estamos"],
                 descripcion="Dice la hora o la fecha del sistema.",
             ),
             Intencion(
                 id="que_clima_hace",
                 prioridad=3050,
                 handler=self._h_que_clima_hace,
-                frases=["qué clima hace", "que clima hace", "cómo está el clima",
-                        "como esta el clima", "reporte del clima", "dime el clima",
+                frases=["qué clima hace", "cómo está el clima",
+                        "reporte del clima", "dime el clima",
                         "el clima en"],
                 descripcion="Consulta el tiempo, opcionalmente de una ciudad.",
             ),
@@ -679,7 +834,7 @@ class NeuralThread(QThread):
                 prioridad=3040,
                 handler=self._h_luces_rgb,
                 frases=["luces rgb", "luz rgb", "iluminación rgb",
-                        "iluminacion rgb", "color rgb"],
+                        "color rgb"],
                 descripcion="Enciende, apaga o cambia el color de las luces RGB.",
             ),
 
@@ -695,8 +850,8 @@ class NeuralThread(QThread):
                 id="activa_el_piloto_automatico",
                 prioridad=3070,
                 handler=self._h_activa_el_piloto_automatico,
-                frases=["activa el piloto automático", "activa el piloto automatico",
-                        "inicia el piloto automático", "inicia el piloto automatico",
+                frases=["activa el piloto automático",
+                        "inicia el piloto automático",
                         "inicia el piloto con la macro",
                         "activa el piloto con la macro"],
                 descripcion="Repite una macro en bucle, con tope de seguridad.",
@@ -705,9 +860,8 @@ class NeuralThread(QThread):
                 id="deten_el_piloto_automatico",
                 prioridad=3080,
                 handler=self._h_deten_el_piloto_automatico,
-                frases=["detén el piloto automático", "detén el piloto automatico",
-                        "detén el piloto", "para el piloto automático",
-                        "para el piloto"],
+                frases=["detén el piloto automático", "detén el piloto",
+                        "para el piloto automático", "para el piloto"],
                 descripcion="Detiene el piloto automático.",
             ),
             Intencion(
@@ -813,7 +967,7 @@ class NeuralThread(QThread):
                 prioridad=3200,
                 handler=self._h_navega_a,
                 modo="empieza",
-                frases=["navega a", "abre la página", "abre la pagina"],
+                frases=["navega a", "abre la página"],
                 descripcion="Abre una URL en el navegador.",
             ),
 
@@ -899,17 +1053,15 @@ class NeuralThread(QThread):
                 id="cuanto_tengo_de",
                 prioridad=3300,
                 handler=self._h_cuanto_tengo_de,
-                frases=["cuánto tengo de", "cuanto tengo de", "cuántos tengo de",
-                        "cuantos tengo de"],
+                frases=["cuánto tengo de", "cuántos tengo de"],
                 descripcion="Consulta cuántas unidades hay de un artículo.",
             ),
             Intencion(
                 id="muestrame_el_inventario",
                 prioridad=3310,
                 handler=self._h_muestrame_el_inventario,
-                frases=["muéstrame el inventario", "muestrame el inventario",
-                        "qué hay en el inventario", "que hay en el inventario",
-                        "ver inventario"],
+                frases=["muéstrame el inventario",
+                        "qué hay en el inventario", "ver inventario"],
                 descripcion="Lista el inventario completo.",
             ),
             Intencion(
@@ -1003,7 +1155,7 @@ class NeuralThread(QThread):
                 handler=self._h_abre_la_carpeta_de_descargas,
                 frases=["abre la carpeta de descargas",
                         "muéstrame la carpeta de descargas",
-                        "muestrame la carpeta de descargas", "abre mis descargas"],
+                        "abre mis descargas"],
                 descripcion="Abre la carpeta de descargas en el explorador.",
             ),
 
@@ -1022,8 +1174,7 @@ class NeuralThread(QThread):
                 prioridad=3430,
                 handler=self._h_descarga_el_audio,
                 frases=["descarga el audio", "descarga la música",
-                        "descarga la musica", "descarga mp3",
-                        "descarga la canción", "descarga la cancion"],
+                        "descarga mp3", "descarga la canción"],
                 descripcion="Descarga solo el audio de un vídeo.",
             ),
             Intencion(
@@ -1219,10 +1370,15 @@ class NeuralThread(QThread):
 
     def _h_divide_la_pantalla_con(self, texto, texto_lower):
         resto = texto_lower.split("divide la pantalla con", 1)[1]
-        izquierda, derecha = resto.split(" y ", 1)
+        izquierda, derecha = partir_en_dos(resto, " y ", desde_el_final=False)
+        if izquierda is None:
+            self._responder(
+                "[KALIX]: Dime las dos ventanas: divide la pantalla con "
+                "chrome y spotify.")
+            return
         # "divide la pantalla con el navegador y spotify"
-        izquierda = self.manos.resolver_alias_navegador(izquierda.strip())
-        derecha = self.manos.resolver_alias_navegador(derecha.strip())
+        izquierda = self.manos.resolver_alias_navegador(izquierda)
+        derecha = self.manos.resolver_alias_navegador(derecha)
         self._responder(
             f"[KALIX]: {self.ui_nativa.dividir_pantalla(izquierda, derecha)}")
 
@@ -1258,8 +1414,19 @@ class NeuralThread(QThread):
         coincidencia = PATRON_ENVIO.search(texto_lower)
         tipo = coincidencia.group(1)
         destino = coincidencia.group(2).strip()
-        mensaje = coincidencia.group(3).strip()
         canal = "whatsapp" if tipo == "whatsapp" else "correo"
+
+        # El cuerpo del mensaje se saca del texto ORIGINAL. El patrón se
+        # busca sobre texto_lower porque es ahí donde casan las palabras
+        # clave, pero coger de ahí también el mensaje significaba enviar el
+        # correo entero en minúsculas, nombres propios incluidos.
+        #
+        # Se vuelve a buscar en vez de recortar por índices: texto_lower
+        # viene además recortado y sin el nombre de KALIX delante, así que
+        # las posiciones de una cadena no valen para la otra.
+        en_original = PATRON_ENVIO_ORIGINAL.search(texto)
+        mensaje = (en_original.group(3) if en_original
+                   else coincidencia.group(3)).strip()
 
         _listo, revision = self.comms.preparar_envio(canal, destino, mensaje)
         self._responder(f"[KALIX (Mensajería)]:\n{revision}", revision)
@@ -1534,8 +1701,15 @@ class NeuralThread(QThread):
             ">>> [SISTEMA] 🌦️ Consultando servicio meteorológico...")
         ciudad = None
         if " en " in texto_lower:
-            ciudad = texto_lower.split(" en ", 1)[1].strip()
-        self._responder(f"[KALIX]: {self.manos.obtener_clima(ciudad)}")
+            # rsplit y no split: "qué clima hace hoy en Osaka" tiene dos
+            # " en " potenciales y la ciudad va siempre en el último.
+            ciudad = texto_lower.rsplit(" en ", 1)[1].strip(" .,;:¿?¡!")
+            # Coletillas que el usuario añade al final y que no son parte
+            # del nombre de la ciudad.
+            ciudad = re.sub(
+                r'\s+(ahora|hoy|ahorita|en este momento|por favor)$', '',
+                ciudad).strip()
+        self._responder(f"[KALIX]: {self.manos.obtener_clima(ciudad or None)}")
 
     # ------------------------------------------------------------
     # Manejadores: volumen, brillo e iluminación
@@ -1582,10 +1756,9 @@ class NeuralThread(QThread):
     # Manejadores: macros, piloto automático y emulación
     # ------------------------------------------------------------
     def _h_ejecuta_la_macro(self, texto, texto_lower):
-        nombre_macro = texto_lower
-        for basura in ["ejecuta la macro", "inicia la macro", "inicia la rutina"]:
-            nombre_macro = nombre_macro.replace(basura, "")
-        nombre_macro = nombre_macro.strip()
+        nombre_macro = quitar_palabras(
+            texto_lower,
+            ["ejecuta la macro", "inicia la macro", "inicia la rutina"])
 
         self.terminal_signal.emit(
             f">>> [SISTEMA] Buscando habilidad: '{nombre_macro}'...")
@@ -1599,14 +1772,14 @@ class NeuralThread(QThread):
         self._responder(f"[KALIX]: {respuesta}")
 
     def _h_activa_el_piloto_automatico(self, texto, texto_lower):
-        resto = texto_lower
-        for basura in ["activa el piloto automático con la macro",
-                       "activa el piloto automatico con la macro",
-                       "inicia el piloto automático con la macro",
-                       "inicia el piloto automatico con la macro",
-                       "inicia el piloto con la macro",
-                       "activa el piloto con la macro"]:
-            resto = resto.replace(basura, "")
+        resto = quitar_palabras(
+            texto_lower,
+            ["activa el piloto automático con la macro",
+             "activa el piloto automatico con la macro",
+             "inicia el piloto automático con la macro",
+             "inicia el piloto automatico con la macro",
+             "inicia el piloto con la macro",
+             "activa el piloto con la macro"])
 
         numeros = re.findall(r'\d+', resto)
         repeticiones = int(numeros[0]) if numeros else None
@@ -1757,12 +1930,18 @@ class NeuralThread(QThread):
                 prompt = (texto if len(texto_lower.split()) > 4
                           else "Describe de forma concisa qué estás viendo en "
                                "esta imagen.")
-                respuesta = self.brain.query_vision(prompt=prompt,
-                                                    image_path=ruta_imagen)
-                self._responder(f"[KALIX (Visión)]: {re.sub(r'[*#_]', '', respuesta)}")
+                with self._pensando_con_ia() as turno:
+                    respuesta = self.brain.query_vision(prompt=prompt,
+                                                        image_path=ruta_imagen)
                 self.vision.clean_vision()
+                if not self._turno_vigente(turno):
+                    return
+                self._responder(f"[KALIX (Visión)]: {respuesta}")
+            else:
+                self._responder("[KALIX]: No pude capturar la pantalla.")
         except Exception as e:
             self.terminal_signal.emit(f">>> [ERROR VISIÓN]: {str(e)}")
+            self._responder(texto_voz=self._excusa_de_ia(e))
 
     def _h_lee_mi_pantalla(self, texto, texto_lower):
         screen_idx, pantalla_nom = 1, "la pantalla principal"
@@ -1791,10 +1970,14 @@ class NeuralThread(QThread):
                 "He extraído este texto de mi pantalla usando OCR. Resúmelo de "
                 "forma conversacional y dímelo de manera natural. Si es código "
                 f"o muy largo, dame solo el contexto general:\n\n{texto_extraido}")
-            respuesta = self.brain.generate(prompt=prompt, provider="gemini")
-            self._responder(f"[KALIX (OCR)]: {re.sub(r'[*#_]', '', respuesta)}")
+            with self._pensando_con_ia() as turno:
+                respuesta = self.brain.generate(prompt=prompt)
+            if not self._turno_vigente(turno):
+                return
+            self._responder(f"[KALIX (OCR)]: {respuesta}")
         except Exception as e:
             self.terminal_signal.emit(f">>> [ERROR OCR]: {str(e)}")
+            self._responder(texto_voz=self._excusa_de_ia(e))
 
     # ------------------------------------------------------------
     # Manejadores: calendario, Drive y web
@@ -1806,10 +1989,8 @@ class NeuralThread(QThread):
         self._responder(f"[KALIX (Calendar)]: {self.google.get_upcoming_events()}")
 
     def _h_busca_en_mi_drive(self, texto, texto_lower):
-        consulta = texto_lower
-        for basura in ["busca en mi drive", "busca en google drive"]:
-            consulta = consulta.replace(basura, "")
-        consulta = consulta.strip()
+        consulta = quitar_palabras(
+            texto_lower, ["busca en mi drive", "busca en google drive"])
         if not consulta:
             return
         self.widget_signal.emit("Google Drive", f"Buscando: {consulta}...",
@@ -1817,11 +1998,9 @@ class NeuralThread(QThread):
         self._responder(f"[KALIX (Drive)]: {self.google.search_drive_files(consulta)}")
 
     def _h_busca_en_internet(self, texto, texto_lower):
-        consulta = texto_lower
-        for basura in ["busca en internet", "busca en google", "búscame",
-                       "por favor"]:
-            consulta = consulta.replace(basura, "")
-        consulta = consulta.strip()
+        consulta = quitar_palabras(
+            texto_lower, ["busca en internet", "busca en google", "búscame",
+                          "buscame", "por favor"])
         self.widget_signal.emit("Búsqueda Web", f"Buscando: {consulta}...",
                                 "🌐", 5000)
         self._responder(f"[KALIX]: {self.manos.buscar_en_internet(consulta)}")
@@ -1845,21 +2024,31 @@ class NeuralThread(QThread):
         else:
             dato = texto_lower.split("guarda que ", 1)[1]
 
-        exito, _ = self.brain.memory.remember(dato.capitalize())
+        exito, motivo = self.brain.memory.remember(dato.capitalize())
         if exito:
             self.widget_signal.emit("Hipocampo", "Recuerdo inyectado.", "🧠", 4000)
             self._responder(
                 f">>> [HIPOCAMPO] ✅ Vector almacenado: '{dato}'",
                 "Dato guardado en mi memoria permanente.")
+        else:
+            # Sin este else, un fallo del Hipocampo era indistinguible del
+            # éxito: KALIX no decía nada y el usuario daba por guardado un
+            # dato que no lo estaba.
+            self._responder(f">>> [HIPOCAMPO] ❌ {motivo}",
+                            "No pude guardar ese dato en mi memoria.")
 
     def _h_te_acuerdas(self, texto, texto_lower):
         self.terminal_signal.emit(
             ">>> [SISTEMA] 🧠 Consultando Hipocampo Local (Ollama)...")
         try:
-            respuesta = self.brain.generate(prompt=texto, provider="ollama")
-            self._responder(f"[KALIX]: {re.sub(r'[*#_]', '', respuesta)}")
+            with self._pensando_con_ia() as turno:
+                respuesta = self.brain.generate(prompt=texto, provider="ollama")
+            if not self._turno_vigente(turno):
+                return
+            self._responder(f"[KALIX]: {respuesta}")
         except Exception as e:
             self.terminal_signal.emit(f">>> [ERROR MEMORIA LOCAL]: {str(e)}")
+            self._responder(texto_voz=self._excusa_de_ia(e))
 
     # ------------------------------------------------------------
     # Manejadores: agente de desarrollo
@@ -1873,7 +2062,12 @@ class NeuralThread(QThread):
             prompt = (f"Actúa como un desarrollador experto en Python. {texto}. "
                       f"Devuélveme ÚNICAMENTE el código en Python, sin markdown "
                       f"extra, solo el bloque ```python ... ```")
-            respuesta = self.brain.generate(prompt=prompt, provider="gemini")
+            with self._pensando_con_ia() as turno:
+                respuesta = self.brain.generate(prompt=prompt, provider="gemini")
+            if not self._turno_vigente(turno):
+                self.terminal_signal.emit(
+                    ">>> [DEV_AGENT] 🗑️ Descartado: lo cancelaste.")
+                return
             codigo = self.dev_agent.extract_code(respuesta)
 
             if not codigo:
@@ -1922,32 +2116,39 @@ class NeuralThread(QThread):
             f"[KALIX]: {self.file_controller.crear_archivo(nombre.strip(), contenido.strip())}")
 
     def _h_elimina_el_archivo(self, texto, texto_lower):
-        consulta = texto_lower
-        for basura in ["elimina el archivo", "borra el archivo", "llamado"]:
-            consulta = consulta.replace(basura, "")
+        consulta = quitar_palabras(
+            texto_lower, ["elimina el archivo", "borra el archivo", "llamado"])
         self._responder(
-            f"[KALIX]: {self.file_controller.eliminar_archivo(consulta.strip())}")
+            f"[KALIX]: {self.file_controller.eliminar_archivo(consulta)}")
 
     def _h_renombra_el_archivo(self, texto, texto_lower):
-        resto = texto_lower.replace("renombra el archivo", "").strip()
-        consulta, nuevo_nombre = resto.rsplit(" a ", 1)
+        resto = quitar_palabras(texto_lower, ["renombra el archivo"])
+        consulta, nuevo_nombre = partir_en_dos(resto, " a ")
+        if consulta is None:
+            self._responder(
+                "[KALIX]: No entendí el nombre nuevo. Dímelo así: renombra "
+                "el archivo notas a apuntes.")
+            return
         self._responder(
-            f"[KALIX]: {self.file_controller.renombrar_archivo(consulta.strip(), nuevo_nombre.strip())}")
+            f"[KALIX]: {self.file_controller.renombrar_archivo(consulta, nuevo_nombre)}")
 
     def _h_mueve_el_archivo(self, texto, texto_lower):
-        resto = texto_lower.replace("mueve el archivo", "").strip()
-        consulta, destino = resto.rsplit(" a ", 1)
+        resto = quitar_palabras(texto_lower, ["mueve el archivo"])
+        consulta, destino = partir_en_dos(resto, " a ")
+        if consulta is None:
+            self._responder(
+                "[KALIX]: No entendí a dónde moverlo. Dímelo así: mueve el "
+                "archivo notas a documentos.")
+            return
         self._responder(
-            f"[KALIX]: {self.file_controller.mover_archivo(consulta.strip(), destino.strip())}")
+            f"[KALIX]: {self.file_controller.mover_archivo(consulta, destino)}")
 
     def _h_leer_o_abrir_archivo(self, texto, texto_lower):
         abrir = "abre" in texto_lower
-        limpio = texto_lower
-        for basura in list(COMANDOS_ARCHIVO) + ["llamado", "descargas",
-                                                "documentos", "escritorio",
-                                                "por favor", "kalix"]:
-            limpio = limpio.replace(basura, " ")
-        objetivo = limpio.strip()
+        objetivo = quitar_palabras(
+            texto_lower,
+            list(COMANDOS_ARCHIVO) + ["llamado", "descargas", "documentos",
+                                      "escritorio", "por favor", "kalix"])
         if not objetivo:
             return
 
@@ -1955,22 +2156,35 @@ class NeuralThread(QThread):
             ruta = self.file_reader.find_file(objetivo)
             if ruta:
                 os.startfile(ruta)
+            else:
+                self._responder(f"[KALIX]: No encontré ningún archivo "
+                                f"llamado '{objetivo}'.")
             return
 
         contenido = self.file_reader.extract_text(objetivo)
         if "Error" in contenido:
+            self._responder(f"[KALIX]: {contenido}",
+                            "No pude leer ese archivo.")
             return
-        respuesta = self.brain.generate(prompt=f"Resume:\n{contenido}",
-                                        provider="ollama")
-        self._responder(f"[KALIX (Ollama)]: {respuesta}",
-                        re.sub(r'[*#_]', '', respuesta))
+
+        # provider=None: se usa el que tenga puesto el usuario. Forzar Ollama
+        # aquí dejaba la función muerta en cualquier equipo sin Ollama
+        # levantado, aunque Gemini estuviera perfectamente configurado.
+        try:
+            with self._pensando_con_ia():
+                respuesta = self.brain.generate(prompt=f"Resume:\n{contenido}")
+        except Exception as e:
+            self.terminal_signal.emit(f">>> [ERROR RESUMEN]: {e}")
+            self._responder(texto_voz=self._excusa_de_ia(e))
+            return
+        self._responder(f"[KALIX]: {respuesta}")
 
     # ------------------------------------------------------------
     # Manejadores: inventario
     # ------------------------------------------------------------
     def _h_agrega_al_inventario(self, texto, texto_lower):
-        resto = (texto_lower.replace("agrega al inventario", "")
-                            .replace("añade al inventario", "").strip())
+        resto = quitar_palabras(
+            texto_lower, ["agrega al inventario", "añade al inventario"])
         numeros = re.findall(r'\d+', resto)
         cantidad = int(numeros[0]) if numeros else 1
         nombre = re.sub(r'\d+', '', resto).strip()
@@ -1980,8 +2194,8 @@ class NeuralThread(QThread):
             f"Total actual: {total}.")
 
     def _h_quita_del_inventario(self, texto, texto_lower):
-        resto = (texto_lower.replace("quita del inventario", "")
-                            .replace("elimina del inventario", "").strip())
+        resto = quitar_palabras(
+            texto_lower, ["quita del inventario", "elimina del inventario"])
         numeros = re.findall(r'\d+', resto)
 
         if numeros:
@@ -2041,11 +2255,10 @@ class NeuralThread(QThread):
 
     def _h_presiona(self, texto, texto_lower):
         self.terminal_signal.emit(">>> [SISTEMA] ⌨️ Ejecutando pulsación...")
-        tecla = texto_lower
-        for palabra in ["presiona", "pulsa", "la tecla", "la", "tecla",
-                        "porfa", "por favor"]:
-            tecla = tecla.replace(palabra, "")
-        self._responder(f"[KALIX]: {self.manos.presionar_tecla(tecla.strip())}")
+        tecla = quitar_palabras(
+            texto_lower, ["presiona", "pulsa", "la tecla", "la", "tecla",
+                          "porfa", "por favor"])
+        self._responder(f"[KALIX]: {self.manos.presionar_tecla(tecla)}")
 
     # ------------------------------------------------------------
     # Manejadores: casa inteligente
@@ -2053,11 +2266,9 @@ class NeuralThread(QThread):
     def _h_iot_dispositivo(self, texto, texto_lower):
         estado = "on" if texto_lower.startswith(("enciende", "prende")) else "off"
 
-        dispositivo = texto_lower
-        for palabra in ["enciende", "prende", "apaga", "las", "los", "la", "el",
-                        "por favor"]:
-            dispositivo = dispositivo.replace(palabra, "")
-        dispositivo = dispositivo.strip()
+        dispositivo = quitar_palabras(
+            texto_lower, ["enciende", "prende", "apaga", "las", "los", "la",
+                          "el", "por favor"])
         if not dispositivo:
             return
 
@@ -2093,28 +2304,26 @@ class NeuralThread(QThread):
         self.terminal_signal.emit(f"[KALIX]: {self.manos.ejecutar_atajo(atajo)}")
 
     def _h_cerrar_programa(self, texto, texto_lower):
-        programa = texto_lower
-        for palabra in ["cerrar", "cierra", "mata", "el", "la"]:
-            programa = programa.replace(palabra, "")
-        programa = programa.strip()
+        programa = quitar_palabras(
+            texto_lower, ["cerrar", "cierra", "mata", "el", "la", "los", "las"])
         if programa:
             self.terminal_signal.emit(
                 f"[KALIX]: {self.manos.cerrar_programa(programa)}")
 
     def _h_abrir_programa(self, texto, texto_lower):
-        programa = texto_lower
-        for palabra in ["abrir", "abre", "inicia", "la"]:
-            programa = programa.replace(palabra, "")
-        programa = programa.strip()
+        programa = quitar_palabras(
+            texto_lower, ["abrir", "abre", "inicia", "el", "la", "los", "las"])
         if not programa:
             return
 
+        # abrir_url() en vez de os.system("start ..."): abre en el navegador
+        # predeterminado del usuario y no lanza una consola de por medio.
         if "youtube" in programa:
+            self.manos.abrir_url("https://www.youtube.com")
             respuesta = "Abriendo YouTube"
-            os.system("start https://www.youtube.com")
         elif "google" in programa:
+            self.manos.abrir_url("https://www.google.com")
             respuesta = "Abriendo Google"
-            os.system("start https://www.google.com")
         else:
             respuesta = self.manos.abrir_programa(programa)
 
@@ -2212,31 +2421,31 @@ class NeuralThread(QThread):
         self._responder(f"[KALIX]: {respuesta}")
 
     def _h_convierte_el_archivo(self, texto, texto_lower):
-        resto = texto_lower.replace("convierte el archivo", "").strip()
-        consulta, formato = resto.rsplit(" a ", 1)
+        resto = quitar_palabras(texto_lower, ["convierte el archivo"])
+        consulta, formato = partir_en_dos(resto, " a ")
+        if consulta is None:
+            self._responder(
+                "[KALIX]: No entendí a qué formato. Dímelo así: convierte el "
+                "archivo video punto mp4 a mp3.")
+            return
         self.terminal_signal.emit(
-            f">>> [FILE_PROCESSOR] Convirtiendo '{consulta.strip()}' a "
-            f"{formato.strip()}...")
+            f">>> [FILE_PROCESSOR] Convirtiendo '{consulta}' a {formato}...")
         try:
-            respuesta = self.file_processor.convertir_archivo(
-                consulta.strip(), formato.strip())
+            respuesta = self.file_processor.convertir_archivo(consulta, formato)
         except Exception as e:
             respuesta = f"Error al convertir el archivo: {e}"
         self._responder(f"[KALIX]: {respuesta}")
 
     def _h_spotify(self, texto, texto_lower):
-        busqueda = texto_lower
-        for basura in ["reproduce", "pon ", "en spotify", "spotify"]:
-            busqueda = busqueda.replace(basura, "")
-        busqueda = busqueda.strip()
+        busqueda = quitar_palabras(
+            texto_lower, ["reproduce", "pon", "en spotify", "spotify"])
         self.widget_signal.emit("Spotify", f"Buscando: {busqueda}...", "🎵", 6000)
         self._responder(f"[KALIX]: {self.manos.reproducir_en_spotify(busqueda)}")
 
     def _h_youtube(self, texto, texto_lower):
-        busqueda = texto_lower
-        for basura in ["busca en youtube", "reproduce", "pon ", "en youtube"]:
-            busqueda = busqueda.replace(basura, "")
-        busqueda = busqueda.strip()
+        busqueda = quitar_palabras(
+            texto_lower, ["busca en youtube", "reproduce", "pon", "en youtube",
+                          "youtube"])
         self.widget_signal.emit("YouTube", f"Reproduciendo: {busqueda}", "▶️", 6000)
         self._responder(f"[KALIX]: {self.manos.reproducir_en_youtube(busqueda)}")
 
@@ -2249,9 +2458,6 @@ class NeuralThread(QThread):
     # ============================================================
     # 🗣️ SALIDA UNIFICADA
     # ============================================================
-    #: Símbolos de formato que se leen fatal en voz alta.
-    _RUIDO_AL_DICTAR = re.compile(r'[*#_`•▸→]')
-
     def _responder(self, texto_consola=None, texto_voz=None, widget=None,
                    bloqueante=False):
         """
@@ -2280,7 +2486,16 @@ class NeuralThread(QThread):
         if not dictado:
             return
 
-        limpio = self._RUIDO_AL_DICTAR.sub('', str(dictado))
+        # Cuando no se pide un texto de voz aparte, lo que se dicta es lo
+        # mismo que se escribe -y lo que se escribe lleva la etiqueta de la
+        # consola. Hay que quitarla: si no, KALIX dice su propio nombre
+        # antes de cada respuesta ("KALIX: Michael Jackson fue...") porque
+        # está leyendo en voz alta el "[KALIX]:" del principio de la línea.
+        # El markdown y los emojis los quita ya el motor de voz.
+        limpio = quitar_etiqueta_de_consola(str(dictado))
+        if not limpio:
+            return
+
         if bloqueante:
             self.voice.speak_blocking(limpio)
         else:
@@ -2298,7 +2513,23 @@ class NeuralThread(QThread):
         puede salir de una frase que no era esa. Para lo que no tiene deshacer
         (apagar, vaciar la papelera, enviar un correo), pedimos una segunda
         señal explícita antes de actuar.
+
+        Salvo que el usuario haya desactivado las confirmaciones en el Panel
+        de Control. Ese interruptor existía desde hacía versiones y no lo
+        leía nadie: se podía desmarcar y KALIX seguía preguntando igual.
         """
+        if not self.config.get("Automation", "confirm_destructive"):
+            self.terminal_signal.emit(
+                f">>> [SISTEMA] ⚡ {descripcion} (sin confirmar: lo tienes "
+                f"desactivado en el Panel de Control)")
+            try:
+                resultado = accion()
+                if resultado:
+                    self._responder(f"[KALIX]: {resultado}")
+            except Exception as e:
+                self._responder(f"[KALIX]: No pude completar la acción: {e}")
+            return
+
         self._confirmacion_pendiente = {
             "descripcion": descripcion,
             "accion": accion,
@@ -2344,7 +2575,7 @@ class NeuralThread(QThread):
             return
         descripcion = self._confirmacion_pendiente["descripcion"]
         self._confirmacion_pendiente = None
-        self._responder(f"[KALIX]: Cancelado. No hice nada.", f"Cancelado. No hice nada.")
+        self._responder("[KALIX]: Cancelado. No hice nada.", "Cancelado. No hice nada.")
         self.terminal_signal.emit(f">>> [SISTEMA] 🚫 Descartado: {descripcion}")
 
     # ============================================================
@@ -2441,6 +2672,49 @@ class NeuralThread(QThread):
             self.cancelar_en_curso()
             return None
 
+        # --- Puerta del "pensando" ---
+        # Mientras espera a la IA, KALIX está mudo y con el micrófono
+        # abierto: no hay eco propio que filtrar, así que TODO lo que suene
+        # en la habitación se transcribe y entra en la cola. Eso es lo que
+        # encadenaba respuesta tras respuesta -pides una cosa, el micro pilla
+        # media frase tuya mientras piensa, y al terminar contesta las dos-.
+        #
+        # Durante ese rato solo se escucha "cancelar". Lo demás se descarta
+        # aquí y se dice en la consola, para que no parezca que no oyó.
+        #
+        # La puerta NO se aplica si además está hablando. Los dos estados
+        # coinciden más de lo que parece: mientras una respuesta suena en su
+        # hilo, el trabajador ya está pensando el comando siguiente. Si la
+        # puerta ganara ahí, interrumpir una respuesta larga sería imposible
+        # justo cuando más falta hace -que es el caso que hay que arreglar-.
+        # Hablando hay eco propio que filtrar y el filtro anti-eco ya sabe
+        # separar la voz del usuario; callado no hay nada que filtrar, y por
+        # eso hace falta la puerta.
+        hablando = bool(getattr(self.voice, "is_speaking", False))
+        if self.pensando and origen == "voz" and not hablando:
+            self.terminal_signal.emit(
+                f">>> [PENSANDO] 🔇 Ignoré «{texto.strip()}»: estoy esperando "
+                f"a la IA. Di «cancelar» si quieres que lo deje.")
+            return None
+
+        # Hablarle a KALIX mientras habla es interrumpirlo. Da igual que la
+        # orden sea "cállate" o "abre Spotify": el usuario ya no quiere oír
+        # lo de antes. Antes solo callaban las frases de corte, así que
+        # pedirle algo a mitad de una respuesta larga hacía las dos cosas a
+        # la vez -seguía recitando Y abría Spotify-.
+        #
+        # Va aquí y no en el trabajador porque el trabajador puede estar
+        # ocupado: callar tiene que ser inmediato, no esperar turno.
+        if hablando:
+            try:
+                self.voice.stop_audio()
+            except Exception:
+                pass
+            # Y se pasa de turno: lo que la IA estuviera cocinando para la
+            # pregunta anterior ya no se dice. Cortar tiene que borrar la
+            # respuesta, no solo bajar el volumen.
+            self._invalidar_turno()
+
         self._comandos_creados += 1
         comando = Comando(texto=texto, origen=origen,
                           identificador=f"cmd{self._comandos_creados}")
@@ -2452,15 +2726,100 @@ class NeuralThread(QThread):
         """
         ¿Es un "cállate" y hay algo que callar?
 
-        Solo cuenta como corte si de verdad hay algo en marcha. Si no,
-        "cancela" sigue significando lo de siempre -descartar la acción
-        pendiente de confirmar- y entra en la cola como un comando más.
+        Solo cuenta como corte si de verdad hay algo en marcha -incluida una
+        consulta a la IA en vuelo-. Si no hay nada, "cancela" sigue
+        significando lo de siempre -descartar la acción pendiente de
+        confirmar- y entra en la cola como un comando más.
         """
-        if texto.lower().strip() not in FRASES_CANCELAR:
+        # Sin tildes a los dos lados: "callate" y "cállate" son la misma
+        # orden, y el transcriptor entrega una u otra según le dé.
+        limpio = normalizar_intencion(texto).strip(" \t\n.,;:¿?¡!")
+
+        # "kalix, cancela" tiene que valer igual que "cancela". El nombre se
+        # quita en procesar_comando, pero el corte se decide ANTES de llegar
+        # ahí: a propósito, porque si entrara en la cola esperaría detrás del
+        # comando lento que precisamente se quiere cortar.
+        nombre = normalizar_intencion(
+            str(self.config.get("Voice", "wake_word") or "kalix"))
+        if nombre and limpio.startswith(nombre + " "):
+            limpio = limpio[len(nombre) + 1:].lstrip()
+
+        if limpio not in _CANCELAR_NORM:
             return False
+
         return bool(self._cola.qsize()
                     or self._comando_en_curso
+                    or self.pensando
                     or getattr(self.voice, "is_speaking", False))
+
+    @property
+    def pensando(self):
+        """
+        ¿Hay una consulta a la IA EN VIGOR esperando respuesta?
+
+        No es un simple booleano, y el motivo es un fallo real: al cancelar,
+        la petición HTTP sigue viva en su hilo, así que un booleano apagado
+        en el `finally` no se apagaba hasta que Gemini contestaba, varios
+        segundos después. Durante todo ese rato la puerta seguía cerrada y
+        KALIX ignoraba la siguiente pregunta:
+
+            >>> [SISTEMA] 🛑 Cortado.
+            >>> [PENSANDO] 🔇 Ignoré «dime quién fue Isaac Newton»...
+
+        Atándolo al turno, cancelar lo apaga en el acto: el turno que estaba
+        pensando deja de ser el vigente y la puerta se abre, aunque la
+        petición de antes siga en el aire.
+        """
+        return (self._pensando_turno is not None
+                and self._pensando_turno == self._turno)
+
+    @pensando.setter
+    def pensando(self, valor):
+        """Existe para poder montar el estado en los tests."""
+        self._pensando_turno = self._turno if valor else None
+
+    def _invalidar_turno(self):
+        """
+        Da por caducado lo que la IA esté cocinando ahora mismo.
+
+        No mata la petición -no se puede interrumpir una llamada HTTP desde
+        otro hilo-, pero cuando vuelva, quien la pidió verá que su turno ya
+        pasó y tirará la respuesta en vez de decirla. Para el usuario el
+        efecto es el mismo: KALIX deja de hablar de Nikola Tesla.
+
+        Aquí se avisa, y solo aquí. Antes lo decían dos sitios: uno al
+        cancelar y otro cuando la respuesta llegaba tarde, así que el
+        segundo aparecía en la consola después de la pregunta siguiente y
+        parecía referirse a ella.
+        """
+        if self.pensando:
+            self.terminal_signal.emit(
+                ">>> [IA] 🗑️ Descarto lo que estaba preparando.")
+        self._turno += 1
+        return self._turno
+
+    def _turno_vigente(self, turno):
+        """¿Sigue interesando la respuesta de este turno, o ya la cortaron?"""
+        return turno == self._turno
+
+    @contextlib.contextmanager
+    def _pensando_con_ia(self):
+        """
+        Marca el rato en que KALIX espera a la IA.
+
+        Devuelve el número de turno, para que quien lo use pueda comprobar
+        al volver si su respuesta sigue interesando.
+        """
+        turno = self._turno
+        self._pensando_turno = turno
+        try:
+            yield turno
+        finally:
+            # Solo se suelta si nadie entró detrás. Sin esta guarda, una
+            # petición vieja que termina tarde apagaría la puerta mientras
+            # la pregunta NUEVA sigue esperando a la IA.
+            if self._pensando_turno == turno:
+                self._pensando_turno = None
 
     def cancelar_en_curso(self):
         """
@@ -2482,6 +2841,14 @@ class NeuralThread(QThread):
                 descartados += 1
             self._cola.task_done()
 
+        # Pasar de turno tira la respuesta que la IA todavía esté preparando
+        # y, de paso, reabre el micrófono en el acto: el turno que estaba
+        # pensando deja de ser el vigente. Sin esto, decir "cancelar"
+        # mientras KALIX pensaba solo vaciaba la cola, y la pregunta
+        # siguiente se quedaba fuera hasta que Gemini contestara a la
+        # anterior. El propio _invalidar_turno() se encarga de decirlo.
+        self._invalidar_turno()
+
         try:
             self.voice.stop_audio()
         except Exception:
@@ -2490,6 +2857,59 @@ class NeuralThread(QThread):
         detalle = f" Descarté {descartados} en espera." if descartados else ""
         self.terminal_signal.emit(f">>> [SISTEMA] 🛑 Cortado.{detalle}")
         return descartados
+
+    def freno_de_emergencia(self):
+        """
+        Para TODO lo que KALIX esté haciendo, sin apagarlo.
+
+        Es lo que ejecuta el atajo global del Panel de Control. La diferencia
+        con cancelar_en_curso() es el alcance: aquel corta la voz y la cola,
+        pero deja corriendo lo que de verdad te impide usar el equipo -el
+        piloto automático repitiendo una macro sobre tu teclado y tu ratón-.
+
+        Devuelve una lista de lo que se detuvo, para poder decirlo.
+        """
+        detenido = []
+
+        descartados = self.cancelar_en_curso()
+        if descartados:
+            detenido.append(f"{descartados} comandos en espera")
+
+        # Lo primero de verdad: es lo único que el usuario no puede parar por
+        # sus propios medios, porque le está robando el teclado.
+        try:
+            if getattr(self.autopilot, "activo", False):
+                self.autopilot.detener()
+                detenido.append("el piloto automático")
+        except Exception:
+            pass
+
+        try:
+            if getattr(self.motor_macros, "grabando", False):
+                self.motor_macros.detener_escucha()
+                detenido.append("la grabación de macro")
+        except Exception:
+            pass
+
+        if self.centinela_activo:
+            self.centinela_activo = False
+            detenido.append("el centinela")
+
+        if self.lector_continuo_activo:
+            self.lector_continuo_activo = False
+            detenido.append("el lector continuo")
+
+        # Una acción irreversible a medio confirmar también se descarta: el
+        # freno significa "no hagas nada más", y eso incluye lo que estaba a
+        # una palabra de ejecutarse.
+        if self._confirmacion_pendiente:
+            self._confirmacion_pendiente = None
+            detenido.append("la confirmación pendiente")
+
+        resumen = ("Detuve " + ", ".join(detenido) + "."
+                   if detenido else "No había nada en marcha.")
+        self.terminal_signal.emit(f">>> [FRENO] 🛑 {resumen}")
+        return detenido
 
     def _anunciar(self, comando, estado):
         comando.estado = estado
@@ -2515,10 +2935,59 @@ class NeuralThread(QThread):
                 self._comando_en_curso = None
                 self._cola.task_done()
 
+    def _informar_del_umbral(self, calibrado, medido, efectivo):
+        """
+        Dice con qué umbral se está escuchando, y de dónde sale ese número.
+
+        Se cuenta SIEMPRE, no solo cuando hay algo que reprochar. El umbral
+        de escucha es el ajuste que más cambia el comportamiento de KALIX y
+        el que menos se ve: un valor bajo no da ningún error, solo hace que
+        la grabación se dispare con el ruido -y con el eco de los propios
+        altavoces, que es de donde salía el bucle-. Los efectos no se
+        atribuyen a su causa: parece que el reconocimiento "va a rachas" y
+        se acaba culpando al modelo.
+
+        Medido en este equipo: con 165 se acertaban 20 de 24 órdenes y con
+        500, las 24. Y en las mediciones de PLAN_ANTIECO.md, pasar de 179 a
+        500 llevó los falsos comandos de 2,9 por minuto a cero.
+
+        Todo va dentro de un try: esto se llama desde run(), que es el hilo
+        que escucha. Que un mensaje de diagnóstico deje a KALIX sordo sería
+        bastante peor que no decir nada.
+        """
+        try:
+            if not calibrado:
+                self.terminal_signal.emit(
+                    f">>> [MICRÓFONO] Umbral de escucha: {efectivo:.0f}, el que "
+                    f"fijaste en el Panel de Control. No se calibra el entorno: "
+                    f"tu número manda.")
+                return
+
+            if medido is not None and efectivo > medido:
+                # El suelo entró en acción. Se dice: un umbral que cambia a
+                # espaldas del usuario es justo lo que causó el problema
+                # que el suelo viene a arreglar.
+                self.terminal_signal.emit(
+                    f">>> [MICRÓFONO] Tu habitación mide {medido:.0f}, por debajo "
+                    f"del mínimo de {efectivo:.0f}. Escucho con {efectivo:.0f}.\n"
+                    f"    Con un umbral tan bajo la grabación se dispara con el "
+                    f"ruido de fondo -y con el eco de mis propios altavoces-.\n"
+                    f"    Si te ignora, bájalo en Panel de Control → Voz → "
+                    f"«Umbral de escucha».")
+                return
+
+            self.terminal_signal.emit(
+                f">>> [MICRÓFONO] Umbral de escucha: {efectivo:.0f} (calibrado "
+                f"con el ruido de tu habitación).")
+        except Exception as e:
+            print(f"[KALIX] No pude informar del umbral de escucha: {e}")
+
     def run(self):
         self.terminal_signal.emit(">>> [SISTEMA] Calibrando entorno acústico...")
-        with self.voice.microphone as source:
-            self.voice.recognizer.adjust_for_ambient_noise(source, duration=1)
+        # Calibrar es cosa del motor de voz, que es quien sabe si el usuario
+        # fijó el umbral a mano. Antes se calibraba aquí y sin preguntar, y
+        # eso borraba el ajuste del Panel de Control en cada arranque.
+        self._informar_del_umbral(*self.voice.calibrar_entorno(segundos=1))
 
         threading.Thread(target=self._worker_comandos, daemon=True).start()
 
@@ -2528,8 +2997,27 @@ class NeuralThread(QThread):
 
         # Este bucle ya solo escucha y apunta. Nunca se queda esperando a
         # que termine un comando, que es lo que antes dejaba a KALIX sordo.
+        fallos_seguidos = 0
         while self.running:
-            self.encolar(self.voice.listen(continuous=True), origen="voz")
+            try:
+                self.encolar(self.voice.listen(continuous=True), origen="voz")
+                fallos_seguidos = 0
+            except Exception as e:
+                # Abrir el micrófono puede fallar por causas ajenas a KALIX:
+                # desconectar el USB, que Windows lo reasigne, que otra app
+                # lo tome en exclusiva. listen() protege lo de dentro, pero
+                # no la apertura del stream, así que la excepción subía
+                # hasta aquí, mataba este hilo y KALIX se quedaba sordo para
+                # siempre sin decir ni una palabra.
+                fallos_seguidos += 1
+                if fallos_seguidos in (1, 10):
+                    self.terminal_signal.emit(
+                        f">>> [MICRÓFONO] ⚠️ No pude escuchar: {e}. Reintentando...")
+                if fallos_seguidos == 1:
+                    self._responder(
+                        texto_voz="Perdí el micrófono. Sigo intentándolo.")
+                # Sin pausa esto sería un bucle de errores a toda velocidad.
+                time.sleep(min(fallos_seguidos, 5))
     def _trabajo_academico(self, etiqueta, funcion):
         """
         Ejecuta una tarea del modo estudiante en segundo plano.
@@ -2583,23 +3071,44 @@ class NeuralThread(QThread):
                 return
 
         self.terminal_signal.emit(f"[USER]: {texto}")
-        if texto_lower.startswith("kalix "):
-            texto_lower = texto_lower.replace("kalix ", "", 1)
+
+        # Su propio nombre al principio de la frase no es parte de la orden.
+        # El nombre sale del Panel de Control ("Voz / Palabra clave"): estaba
+        # quemado como "kalix", así que quien lo cambiara en los ajustes
+        # seguía teniendo que decir "kalix" para que se le ignorara.
+        nombre = str(self.config.get("Voice", "wake_word") or "kalix").lower().strip()
+        if nombre and texto_lower.startswith(nombre + " "):
+            texto_lower = texto_lower[len(nombre) + 1:].lstrip()
 
         # --- Apagado de emergencia ---
         # No pasa por el registro a propósito: tiene que funcionar aunque la
         # tabla esté mal, y mata el proceso en vez de devolver una respuesta.
-        if any(c in texto_lower for c in ["apágate", "apagar sistema",
-                                          "desconéctate", "cierra el sistema"]):
+        if self._es_apagado_de_emergencia(texto_lower):
             # Bloqueante y no en un hilo: si no, os._exit() mata el proceso
             # antes de que dé tiempo a decir nada.
             self._responder(
                 ">>> [SISTEMA] ⚠️ Iniciando secuencia de apagado...",
                 "Desconectando sistemas centrales. Hasta luego, Arquitecto.",
                 bloqueante=True)
-            # Se libera el hardware antes de morir.
+            # Se libera el hardware antes de morir. os._exit() no ejecuta
+            # nada de lo que hay después -ni atexit, ni destructores, ni el
+            # _liberar_recursos() de la ventana-, así que lo que no se
+            # suelte aquí a mano no se suelta.
+            #
+            # Antes solo se paraba la cámara. Faltaba el motor de voz, y con
+            # él quedaban el dispositivo de audio tomado y los MP3
+            # temporales de la respuesta a medias tirados en la carpeta.
             self.centinela_activo = False
+            self.lector_continuo_activo = False
+            try:
+                self.autopilot.detener()
+            except Exception:
+                pass
             self.vision.stop_camera()
+            try:
+                self.voice.shutdown()   # mixer, hilo del TTS y temporales
+            except Exception:
+                pass
             os._exit(0)
 
         # --- Despacho ---
@@ -2620,6 +3129,35 @@ class NeuralThread(QThread):
         # --- Salida por defecto: nadie la reclamó, va a la IA ---
         self._chat_con_ia(texto)
 
+    #: Órdenes que matan el proceso. Sin tildes: es la forma normalizada
+    #: con la que se comparan, porque el transcriptor entrega "apagate"
+    #: tan a menudo como "apágate".
+    FRASES_DE_APAGADO = ("apagate", "apagar sistema", "desconectate",
+                         "cierra el sistema")
+
+    @classmethod
+    def _es_apagado_de_emergencia(cls, texto_lower):
+        """
+        ¿Esta frase pide apagar KALIX?
+
+        Dos cambios respecto a lo que había, y el segundo importa más:
+
+        1. Se comparan las formas sin tildes. Antes se exigía "apágate"
+           literal, así que la transcripción -perfectamente correcta-
+           "apagate" no disparaba el apagado y acababa en `iot_dispositivo`
+           intentando apagar un aparato llamado "te".
+
+        2. Tiene que ser la frase ENTERA o su principio, no una subcadena
+           en cualquier posición. Antes bastaba con que la palabra
+           apareciera en algún sitio: preguntarle "¿cómo se dice apágate en
+           inglés?" mataba el proceso. Al hacer el emparejado más laxo con
+           las tildes, dejar además la subcadena suelta habría multiplicado
+           ese riesgo.
+        """
+        normalizado = normalizar_intencion(texto_lower).strip(" .,;:¡!¿?")
+        return any(normalizado == frase or normalizado.startswith(frase + " ")
+                   for frase in cls.FRASES_DE_APAGADO)
+
     def _chat_con_ia(self, texto):
         """
         Conversación libre: lo que ninguna intención reclama.
@@ -2631,13 +3169,32 @@ class NeuralThread(QThread):
         self.terminal_signal.emit(
             f">>> [SISTEMA] Procesando con IA ({proveedor})...")
         try:
-            respuesta = self.brain.generate(
-                prompt=texto,
-                provider=proveedor,
-                con_respaldo=bool(self.config.get("IA", "auto_fallback")),
-            )
-            limpio = re.sub(r'[*#_]', '', respuesta)
-            self._responder(f"[KALIX]: {limpio}")
+            with self._pensando_con_ia() as turno:
+                respuesta = self.brain.generate(
+                    prompt=texto,
+                    provider=proveedor,
+                    con_respaldo=bool(self.config.get("IA", "auto_fallback")),
+                )
+
+            # Entre que se pidió y que llegó pueden haber pasado varios
+            # segundos, y en ese rato el usuario ha podido cortar o pedir
+            # otra cosa. Si su turno ya pasó, la respuesta no se dice ni se
+            # escribe: llegó tarde y ya no le interesa a nadie.
+            #
+            # Y se va en silencio. Avisar aquí ponía el mensaje en la
+            # consola DESPUÉS de la pregunta siguiente, como si hablara de
+            # ella. El aviso ya se dio al cortar, que es cuando el usuario
+            # lo esperaba.
+            if not self._turno_vigente(turno):
+                print(f"[KALIX] Respuesta del turno {turno} descartada "
+                      f"(llegó tarde).")
+                return
+
+            # Ya no se limpia el markdown aquí: de eso se encarga el motor
+            # de voz, que es quien sabe qué se lee mal. Lo que se escribe en
+            # la consola conserva el formato tal cual llegó.
+            limpio = respuesta
+            self._responder(f"[KALIX]: {respuesta}")
 
             # FASE 5.1: el turno se archiva en la memoria vectorial para que
             # KALIX recuerde de qué se habló en sesiones anteriores. En un
@@ -2650,7 +3207,26 @@ class NeuralThread(QThread):
                     daemon=True
                 ).start()
         except Exception as e:
+            # Antes esto solo se escribía en la consola. Si el usuario está
+            # en la otra punta de la habitación -que es el caso de uso de un
+            # asistente por voz- lo único que percibía era que KALIX se
+            # quedaba callado, sin saber si le había oído mal o si estaba
+            # pensando. Ahora se dice en alto qué pasó.
             self.terminal_signal.emit(f">>> [ERROR KERNEL]: {str(e)}")
+            self._responder(texto_voz=self._excusa_de_ia(e))
+
+    #: Qué se dice cuando la IA no puede contestar. Un mensaje por causa:
+    #: "no tengo conexión" y "se acabó la cuota" piden cosas distintas del
+    #: usuario, y con un único "algo falló" no hay forma de saber cuál es.
+    def _excusa_de_ia(self, error):
+        if isinstance(error, SinConexion):
+            return "No tengo conexión con la IA ahora mismo."
+        if isinstance(error, SinCredenciales):
+            return ("No hay ningún proveedor de IA configurado. Revisa la "
+                    "clave en el Panel de Control.")
+        if isinstance(error, LimiteExcedido):
+            return "La cuota de la IA está agotada. Inténtalo en un rato."
+        return "No pude contestar a eso."
 
     def procesar_comando_manual(self, texto):
         """
@@ -2688,13 +3264,14 @@ class NeuralThread(QThread):
             
             # Lógica 2: Si el scheduler manda un comando normal (ej: "abre spotify")
             else:
-                self.terminal_signal.emit(f">>> [SISTEMA] Redirigiendo comando autónomo al núcleo lógico...")
+                self.terminal_signal.emit(">>> [SISTEMA] Redirigiendo comando autónomo al núcleo lógico...")
                 try:
-                    # Inyectamos el texto directo al LLM o módulos sin usar voz
-                    respuesta = self.brain.generate(prompt=comando_lower, provider="gemini")
+                    # Sin provider: el que tenga puesto el usuario. Estaba
+                    # clavado en Gemini, así que una tarea programada fallaba
+                    # de madrugada en un equipo configurado con Ollama.
+                    respuesta = self.brain.generate(prompt=comando_lower)
                     # Bloqueante: procesar_inyeccion ya corre en su propio hilo.
-                    self._responder(f"[KALIX]: {re.sub(r'[*#_]', '', respuesta)}",
-                                    bloqueante=True)
+                    self._responder(f"[KALIX]: {respuesta}", bloqueante=True)
                 except Exception as e:
                     self.terminal_signal.emit(f">>> [ERROR KERNEL]: Fallo en tarea programada: {str(e)}")
                     

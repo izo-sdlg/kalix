@@ -51,13 +51,23 @@ NOMBRES_MANUALES = {
     "['cerrar', 'cierra', 'mata']": "cerrar_programa",   # salía "cerrar"
     "('abre', 'abrir', 'inicia')": "abrir_programa",     # salía "abre"
     "('enciende', 'prende', 'apaga')": "iot_dispositivo",  # salía "enciende"
+    # El apagado de emergencia dejó de tener las frases dentro del `if`:
+    # ahora vive en FRASES_DE_APAGADO y se compara sin tildes. Sin esta
+    # entrada el inventario le pone un nombre por número de línea y el
+    # golden deja de reconocerlo.
+    "_es_apagado_de_emergencia": "apagate",
 }
 
 # Fontanería, no intenciones. Se excluyen porque falsean la identificación:
 # son cuerpos de una o dos líneas que se ejecutan casi siempre, así que por
 # "rango más estrecho" le ganarían a la rama de verdad.
 EXCLUIDAS = (
-    "texto_lower.startswith('kalix ')",  # quita el prefijo
+    # Quita el nombre de KALIX del principio de la frase. Antes la palabra
+    # estaba quemada ("kalix "); ahora sale del Panel de Control, y la
+    # condición cambió de forma. Sigue siendo fontanería: si no se excluye,
+    # el arnés la cuenta como una rama más y se lleva las frases que solo
+    # pasan por ella de camino a otro sitio.
+    "nombre and texto_lower.startswith(nombre + ' ')",
     "intencion",                         # consulta al registro
 )
 

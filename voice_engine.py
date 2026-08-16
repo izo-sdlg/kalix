@@ -1,5 +1,6 @@
 import os
 import asyncio
+import collections
 import edge_tts
 import pygame
 import speech_recognition as sr
@@ -12,14 +13,154 @@ import glob      # NUEVO: Para encontrar archivos basura
 import wake_word  # FASE 8.5: palabra de activación en local
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
 
+
+# =====================================================================
+# 🔇 LO QUE NO SE DICE EN VOZ ALTA
+# =====================================================================
+#: Emojis y pictogramas. Edge TTS no los ignora: los LEE, y una respuesta
+#: que termina en "🎵" se escucha como "nota musical". Se quitan del
+#: dictado, nunca de lo que se escribe en pantalla.
+#:
+#: Los rangos van uno a uno en vez de un bloque enorme a propósito: un
+#: rango del tipo 24C2-1F251 se lleva por delante el CJK, la puntuación
+#: general y los signos matemáticos, que sí tienen sentido leer. Y se
+#: dejan fuera los símbolos por debajo de U+2000 (°, ±, ¿, ¡, acentos),
+#: que el motor sí pronuncia bien y significan algo: "22°C" se dice
+#: "veintidós grados", pero "22C" se dice "veintidós ce".
+_EMOJIS = re.compile(
+    "["
+    "\U00002190-\U000021FF"   # flechas
+    "\U00002300-\U000023FF"   # técnicos: ⌛ ⏰ ⏸ ⏹
+    "\U00002460-\U000024FF"   # alfanuméricos encerrados
+    "\U000025A0-\U000027BF"   # geométricos, misceláneos y dingbats: ▶ ★ ☀ ✅ ❌
+    "\U00002900-\U0000297F"   # flechas suplementarias
+    "\U00002B00-\U00002BFF"   # símbolos y flechas varios
+    "\U0001F000-\U0001FAFF"   # emoticonos, pictogramas, banderas, símbolos
+    "\U0000FE00-\U0000FE0F"   # selectores de variación (el ️ invisible de ⚠️)
+    "\U0000200D"              # unión de emojis (👨‍👩‍👦)
+    "\U000020E3"              # teclas (1️⃣)
+    "\U00003030\U0000303D\U00003297\U00003299"
+    "]+"
+)
+
+#: Símbolos de formato que se leen fatal en voz alta (markdown y viñetas).
+_RUIDO_DE_FORMATO = re.compile(r'[*#_`•▸]')
+
+
+def limpiar_para_voz(texto):
+    """
+    Deja el texto listo para dictarlo.
+
+    Quita el markdown que el LLM mete por costumbre y los emojis, que
+    Edge TTS pronuncia con todas sus letras. Existe aquí y no en quien
+    llama porque es la última puerta antes del audio: así protege también
+    a los sitios que hablan sin pasar por _responder() -el aviso de una
+    macro agendada, la prueba de voz del Panel de Control-.
+
+    Devuelve texto plano con los espacios ya colapsados: al borrar un
+    emoji del medio de una frase quedan dos espacios seguidos, y eso el
+    motor lo convierte en una pausa que no estaba escrita.
+    """
+    if not texto:
+        return ""
+    limpio = _EMOJIS.sub(" ", str(texto))
+    limpio = _RUIDO_DE_FORMATO.sub("", limpio)
+    return " ".join(limpio.split())
+
+
+#: Frases que siempre significan "calla", pase lo que pase. Nunca se
+#: descartan como eco aunque KALIX esté diciendo esas mismas palabras:
+#: son la única forma garantizada de callarlo.
+FRASES_DE_CORTE = frozenset({
+    "cancelar", "cancela", "olvídalo", "olvidalo", "déjalo", "dejalo",
+    "para", "calla", "cállate", "callate", "silencio", "basta",
+})
+
+
+def es_frase_de_corte(texto):
+    """¿Esto significa «calla», sin más?"""
+    return (texto or "").lower().strip(" .,;:¿?¡!") in FRASES_DE_CORTE
+
+
+def _duracion_de(audio):
+    """
+    Segundos de audio que trae una captura de speech_recognition.
+
+    Hace falta para saber CUÁNDO se grabó, no solo cuándo terminó de
+    transcribirse. Si el objeto no trae los datos esperados se devuelve 0:
+    quien llama se queda con una captura de duración cero, que es lo más
+    conservador -se trata como si hubiera ocurrido toda al final-.
+    """
+    try:
+        muestras = len(audio.frame_data) / float(audio.sample_width)
+        return muestras / float(audio.sample_rate)
+    except Exception:
+        return 0.0
+
+
 class VoiceEngine:
     # Filtro anti-eco: mientras KALIX habla, el micrófono capta el audio de
     # sus propios parlantes. Estas constantes controlan qué tan agresivo es
     # el filtro para no confundir ese eco con un comando nuevo, sin dejar de
     # poder interrumpirlo hablando de verdad (más cerca/fuerte que el eco).
-    UMBRAL_MULTIPLICADOR_HABLANDO = 3.5  # antes 1.5: el eco de los parlantes rara vez cruza este umbral
-    SIMILITUD_ECO_HABLANDO = 0.2         # mientras habla activamente, cualquier solapamiento moderado se descarta
-    SIMILITUD_ECO_GRACIA = 0.3           # ventana de gracia posterior: un poco más permisivo
+    #
+    # 2.0 y no 3.5: con 3.5 el usuario tenía que gritar para colarse por
+    # encima del eco, y en la práctica interrumpir a KALIX era imposible.
+    # Quien separa el eco del usuario ya no es el volumen sino _es_eco(),
+    # que compara lo oído contra el guion que se está diciendo.
+    UMBRAL_MULTIPLICADOR_HABLANDO = 2.0
+
+    # Cuánto tiene que parecerse lo oído al guion para darlo por eco.
+    # Es CONTENCIÓN, no similitud: la fracción de las palabras oídas que
+    # aparecen en lo que KALIX está diciendo.
+    #
+    # Antes esto era 0.2 y ese número, con órdenes cortas, hacía imposible
+    # interrumpir: "abre spotify" son dos palabras, así que bastaba con que
+    # UNA de ellas apareciera en la respuesta larga (0.5 >= 0.2) para tirar
+    # la orden entera. Con 0.75 hacen falta las dos, y "abre spotify" solo
+    # se descarta si KALIX estaba diciendo literalmente eso.
+    CONTENCION_ECO_HABLANDO = 0.75
+    #: En la ventana de gracia ya no suena nada: solo puede quedar
+    #: reverberación de las últimas palabras, así que se exige más para
+    #: descartar.
+    CONTENCION_ECO_GRACIA = 0.9
+
+    # Segunda pasada para órdenes cortas. Los rellena quien tenga la tabla
+    # de intenciones (NeuralThread); mientras estén vacíos no hay segunda
+    # pasada y todo funciona como antes. El motor de voz no sabe -ni debe
+    # saber- qué órdenes existen.
+    #
+    # Van como atributos de CLASE y no solo de instancia a propósito. Al
+    # ponerlos únicamente en __init__, cualquier VoiceEngine construido con
+    # __new__ -la herramienta de medida hace justo eso, para no abrir
+    # altavoces- se quedaba sin ellos, y la transcripción reventaba con un
+    # AttributeError que el except de más abajo convertía en un "(falló)"
+    # silencioso en cada turno. Aquí existen siempre, se construya como se
+    # construya el objeto.
+    comprobar_orden = None    # callable(texto) -> ¿KALIX lo entiende?
+    hotwords_ordenes = ""     # vocabulario con el que releer
+
+    #: El umbral que el usuario fijó a mano en el Panel, o 0 si lo dejó en
+    #: "Automático". Va a nivel de CLASE por el mismo motivo que los dos de
+    #: arriba, y aquí importa más: lo consulta listen(), que es el camino
+    #: por el que pasa absolutamente todo lo que KALIX oye.
+    umbral_manual = 0
+
+    #: Estado del fusible anti-bucle. También a nivel de clase: listen() lo
+    #: consulta en cada vuelta y un motor construido con __new__ -la
+    #: herramienta de medida hace eso- se quedaría sin él.
+    fusible_saltado = False
+
+    #: A dónde se avisa cuando salta. Lo rellena quien tenga una consola
+    #: donde escribir (NeuralThread); si nadie lo hace, se imprime.
+    aviso_de_bucle = None
+
+    #: Tope de captura de una frase. Corto mientras KALIX habla: su voz no
+    #: deja silencios, así que sin tope la grabación llegaría al máximo
+    #: SIEMPRE y ese es el rato exacto que KALIX pasa sordo. Largo el
+    #: resto del tiempo, para no partir por la mitad una orden extensa.
+    SEGUNDOS_DE_FRASE_HABLANDO = 4
+    SEGUNDOS_DE_FRASE_NORMAL = 12
 
     # Catálogo de voces neuronales en español (Microsoft Edge TTS).
     # Se usa como respaldo offline del listado en vivo de listar_voces().
@@ -52,7 +193,7 @@ class VoiceEngine:
         # 🧹 BARRIDO DE INICIO: Borra cualquier archivo MP3 huérfano de sesiones anteriores
         for archivo in glob.glob("kalix_temp_*.mp3"):
             try: os.remove(archivo)
-            except: pass
+            except OSError: pass
 
         pygame.mixer.init()
 
@@ -91,12 +232,34 @@ class VoiceEngine:
         self.speech_start_time = 0
         self.speech_end_time = 0
 
+        # Contador de cortes. Sube cada vez que alguien manda callar a
+        # KALIX. speak_blocking() se queda con su valor ANTES de generar el
+        # audio y lo vuelve a mirar antes de reproducirlo: si cambió por el
+        # camino, ya no hay nada que decir.
+        #
+        # Sin esto había una carrera real: generar el MP3 tarda lo que tarde
+        # la red, y is_speaking ya vale True durante ese rato. Un stop_audio()
+        # caído justo ahí ponía is_speaking a False... y acto seguido el
+        # play() arrancaba igualmente. Interrumpir a KALIX en el momento malo
+        # lo hacía empezar a hablar.
+        self._corte_id = 0
+
         # Karaoke: tiempos de cada palabra de la frase que se está diciendo.
         # speech_id cambia con cada frase nueva; la interfaz lo vigila para
         # saber cuándo empezar a encender palabras.
         self.palabras = []
         self.speech_id = 0
         self._ventana_gracia = 4.0  # se recalcula tras cada speak_blocking() según su duración
+
+        # Lo dicho recientemente: (t_inicio, t_fin, texto, gracia). Es
+        # contra esto -y no contra la última frase suelta- contra lo que se
+        # contrasta cada captura. Ver _lo_que_sonaba().
+        self._dicho = collections.deque(maxlen=self.FRASES_RECORDADAS)
+
+        # Cuenta del fusible: capturas seguidas nacidas dentro de la propia
+        # voz. Una sola captura nacida en silencio la pone a cero.
+        self._sospechas = 0
+        self._ultima_sospecha = 0.0
         
         # 🔒 EL CANDADO: Evita que dos voces se superpongan
         self._audio_lock = threading.Lock()
@@ -127,6 +290,7 @@ class VoiceEngine:
             self.habilitada = bool(config.get("System", "voice_enabled"))
 
             umbral = int(config.get("Voice", "energy_threshold") or 0)
+            self.umbral_manual = umbral
             if umbral > 0:
                 # Umbral manual: desactivamos el ajuste dinámico para que no lo pise.
                 self.recognizer.energy_threshold = umbral
@@ -216,6 +380,183 @@ class VoiceEngine:
     #: solos. No se sube el valor de fábrica a ciegas —depende del cuarto y
     #: del micrófono— pero sí se avisa cuando la medida cae aquí abajo.
     UMBRAL_SOSPECHOSO = 300
+
+    def _aplicar_suelo_de_umbral(self):
+        """
+        Impide que el modo automático baje del mínimo. Devuelve el umbral
+        que queda en vigor.
+
+        Por qué hace falta un suelo
+        ---------------------------
+        Con el umbral en "Automático", quien decide el número no es la
+        calibración del arranque: es `adjust_for_ambient_noise()` PRIMERO y
+        luego el ajuste dinámico de speech_recognition, que en cada escucha
+        arrastra el umbral hacia `ruido_de_la_sala * 1.5`
+        (`speech_recognition/__init__.py:505`). Converge en un segundo, así
+        que un valor puesto solo al arrancar se borra enseguida: por eso hay
+        que aplicarlo en CADA escucha y no una vez.
+
+        Y el número al que converge en una habitación callada es demasiado
+        bajo. Medido en este equipo, tres sesiones: 187, 169 y 179. Con ese
+        umbral el eco de los propios altavoces dispara la grabación, y de
+        ahí sale el bucle -KALIX se oye, se transcribe mal a sí mismo, y se
+        contesta-. Con el umbral respetado a 500 desapareció entero:
+        2,9 falsos comandos por minuto pasaron a 0, y las 3 de 6 frases que
+        se cortaban solas pasaron a 0 de 6. Está en PLAN_ANTIECO.md.
+
+        Por qué solo en automático
+        --------------------------
+        Un número puesto a mano es una decisión del usuario y se respeta,
+        aunque sea bajo. Además ahí el ajuste dinámico está apagado, así
+        que no se mueve solo y no hay nada de lo que protegerlo.
+        """
+        if self.umbral_manual > 0:
+            return self.recognizer.energy_threshold
+        if self.recognizer.energy_threshold < self.UMBRAL_SOSPECHOSO:
+            self.recognizer.energy_threshold = self.UMBRAL_SOSPECHOSO
+        return self.recognizer.energy_threshold
+
+    def calibrar_entorno(self, segundos=1.0):
+        """
+        Prepara el umbral de escucha para la sesión.
+
+        Se llama una vez al arrancar. Devuelve (calibrado, medido, efectivo)
+        para que quien llame pueda DECIRLO: un umbral que cambia a espaldas
+        del usuario es justo lo que causó el problema que esto arregla.
+
+        Antes, el arranque calibraba SIEMPRE. Y `adjust_for_ambient_noise()`
+        escribe `energy_threshold` sin mirar si el ajuste dinámico está
+        apagado, así que se llevaba por delante el número que el usuario
+        había puesto en el Panel de Control: con 500 puesto, KALIX escuchaba
+        con 187. El Panel prometía un ajuste que no se aplicaba, y encima el
+        aviso de "umbral bajo" callaba precisamente en ese caso, porque daba
+        por hecho que un valor manual se respetaba.
+        """
+        if self.umbral_manual > 0:
+            return False, None, float(self.recognizer.energy_threshold)
+
+        with self.microphone as fuente:
+            self.recognizer.adjust_for_ambient_noise(fuente, duration=segundos)
+        medido = float(self.recognizer.energy_threshold)
+        return True, medido, float(self._aplicar_suelo_de_umbral())
+
+    #: Lo que dice al calibrarse contra sí mismo. Tiene que durar lo
+    #: suficiente para que el eco se estabilice -unos segundos- y sonar
+    #: como una respuesta normal: si dijera una sola palabra se mediría el
+    #: eco de un pico, no el de una frase.
+    FRASE_DE_CALIBRACION = (
+        "Voy a hablar unos segundos para medir cuánto me oigo a mí mismo "
+        "por tu micrófono. No hace falta que digas nada: quédate en "
+        "silencio hasta que termine y te digo el número que sale."
+    )
+
+    #: Cuánto se recorta el eco medido para proponer el umbral.
+    #:
+    #: No es un margen de seguridad al uso, es una división: la puerta que
+    #: el sonido tiene que cruzar MIENTRAS KALIX habla no es el umbral,
+    #: es umbral * UMBRAL_MULTIPLICADOR_HABLANDO. Con 0.75, esa puerta
+    #: queda en eco * 1.5, o sea un 50% por encima del eco medido, y el
+    #: umbral en reposo se queda por debajo del eco -que da igual, porque
+    #: en reposo no hay eco-.
+    #:
+    #: Poner aquí el eco entero saldría caro por el otro lado: subiría el
+    #: umbral en reposo hasta el nivel de los altavoces y habría que
+    #: hablarle fuerte incluso con KALIX callado.
+    MARGEN_SOBRE_EL_ECO = 0.75
+
+    #: Percentil del eco que se toma como "su nivel". No el máximo: un
+    #: chasquido o una sílaba fuerte lo dispararían y el umbral saldría
+    #: alto de más para siempre.
+    PERCENTIL_DEL_ECO = 90
+
+    #: Cuánto se espera a que el MP3 esté generado y empiece a sonar.
+    #: Generoso a propósito: depende de la red, y quedarse corto haría
+    #: creer que no hay altavoces cuando lo que hay es una conexión lenta.
+    SEGUNDOS_ESPERANDO_A_SONAR = 20.0
+
+    def calibrar_contra_mi_voz(self, frase=None, segundos_de_ruido=1.0,
+                               espera_maxima=None):
+        """
+        Mide cuánto se oye KALIX a sí mismo y propone el umbral que le toca.
+
+        Por qué existe
+        --------------
+        Todo lo demás calibra contra el SILENCIO de la habitación, y el
+        silencio no es lo que hay que superar: lo que hay que superar es el
+        eco de los propios altavoces. Medir una cosa para protegerse de la
+        otra obliga a adivinar la distancia entre las dos, y esa distancia
+        es el suelo de 300 que hay hoy — un número inventado que funciona
+        en esta sala y nadie sabe si funciona en la siguiente.
+
+        Aquí no se adivina nada: KALIX habla, se escucha, y el número sale
+        de lo que de verdad le vuelve por el micrófono. Y se readapta si
+        cambias de altavoces, de sala o de volumen, que es justo lo que la
+        defensa de nivel no sabe hacer sola (ver PLAN_ANTIECO.md).
+
+        Devuelve {"ruido", "eco", "propuesto"}. Las excepciones se
+        propagan: quien llama tiene que poder decir POR QUÉ no se pudo.
+        """
+        import audioop
+
+        if not self.habilitada:
+            raise RuntimeError(
+                "la voz está desactivada, así que no hay eco que medir")
+
+        frase = frase or self.FRASE_DE_CALIBRACION
+        niveles = []
+
+        with self.microphone as fuente:
+            ancho = fuente.SAMPLE_WIDTH
+            ruido = self._medir_nivel(fuente, ancho, segundos=segundos_de_ruido)
+
+            hilo = threading.Thread(target=self.speak_blocking, args=(frase,),
+                                    daemon=True)
+            hilo.start()
+
+            # A que empiece a sonar de verdad: entre el encargo y el primer
+            # sonido está la generación del MP3, que depende de la red.
+            plazo = time.time() + (espera_maxima
+                                   if espera_maxima is not None
+                                   else self.SEGUNDOS_ESPERANDO_A_SONAR)
+            while not self.is_speaking and time.time() < plazo:
+                time.sleep(0.05)
+
+            while self.is_speaking:
+                try:
+                    trozo = fuente.stream.read(fuente.CHUNK)
+                except Exception:
+                    break
+                niveles.append(audioop.rms(trozo, ancho))
+
+            hilo.join(timeout=5)
+
+        if not niveles:
+            raise RuntimeError(
+                "no llegué a sonar, así que no pude medir mi propio eco")
+
+        niveles.sort()
+        posicion = int(len(niveles) * self.PERCENTIL_DEL_ECO / 100)
+        eco = float(niveles[min(posicion, len(niveles) - 1)])
+
+        propuesto = max(eco * self.MARGEN_SOBRE_EL_ECO,
+                        ruido * 1.5,
+                        float(self.UMBRAL_SOSPECHOSO))
+        return {"ruido": ruido, "eco": eco, "propuesto": int(propuesto)}
+
+    @staticmethod
+    def _medir_nivel(fuente, ancho, segundos=1.0):
+        """El nivel medio de lo que entra ahora mismo, en la escala del umbral."""
+        import audioop
+
+        lecturas = []
+        fin = time.time() + segundos
+        while time.time() < fin:
+            try:
+                lecturas.append(audioop.rms(fuente.stream.read(fuente.CHUNK),
+                                            ancho))
+            except Exception:
+                break
+        return (sum(lecturas) / len(lecturas)) if lecturas else 0.0
 
     @staticmethod
     def medir_ruido_ambiente(indice_microfono=-1, segundos=2.0):
@@ -321,6 +662,183 @@ class VoiceEngine:
         texto = re.sub(r'[^\w\s]', '', texto)
         return texto
 
+    # ==========================================================
+    # 📼 LO QUE SONÓ, Y CUÁNDO (PLAN_ANTIECO, Fase 1.2)
+    # ==========================================================
+    #: Cuántas frases dichas se recuerdan. Con capturas de 12 s como
+    #: máximo, cuatro sobran para cubrir cualquier solapamiento.
+    FRASES_RECORDADAS = 6
+
+    def _apuntar_lo_dicho(self, texto, sono_desde, sono_hasta, gracia):
+        """Guarda una frase ya sonada, con sus horas y su gracia."""
+        self._dicho.append((sono_desde, sono_hasta, texto, gracia))
+
+    def _lo_que_sonaba(self, inicio, fin):
+        """
+        Qué decía KALIX mientras se grababa esto.
+
+        Devuelve (sonando, en_gracia): dos listas de guiones. La primera
+        son las frases que SONABAN durante la captura; la segunda, las que
+        habían terminado hace poco y todavía pueden estar reverberando.
+
+        Se mira el solapamiento real de dos intervalos en vez de una
+        bandera booleana leída en un instante, que es lo que fallaba: la
+        bandera se miraba antes de grabar (y KALIX podía empezar después) o
+        después de transcribir (y para entonces podía haber terminado).
+        """
+        sonando, en_gracia = [], []
+        vivo = self.is_speaking
+
+        for t_ini, t_fin, texto, gracia in list(self._dicho):
+            if inicio <= t_fin and fin >= t_ini:
+                sonando.append(texto)
+            elif inicio <= (t_fin + gracia) and fin >= t_fin:
+                en_gracia.append(texto)
+
+        # La frase que suena AHORA todavía no está en el registro: se
+        # apunta al terminar. Si el micrófono estaba grabando mientras
+        # empezaba, cuenta igual.
+        if vivo and self.last_speech_text not in sonando:
+            if fin >= self.speech_start_time:
+                sonando.append(self.last_speech_text)
+
+        return sonando, en_gracia
+
+    # ==========================================================
+    # 🔌 EL FUSIBLE (PLAN_ANTIECO, Fase 1.2)
+    # ==========================================================
+    #: Capturas seguidas nacidas dentro de la voz de KALIX que hacen
+    #: saltar el fusible. Cinco y no dos: interrumpir varias veces
+    #: seguidas es normal en una conversación; lo que no es normal es que
+    #: NUNCA haya una captura nacida en silencio, y eso es justo lo que
+    #: pasa en un bucle -no hay nadie hablando, solo KALIX y su eco-.
+    CAPTURAS_PARA_EL_FUSIBLE = 5
+
+    #: Sin sospechas durante este rato, la cuenta se olvida. Un bucle es
+    #: continuo; cinco interrupciones repartidas en media hora no lo son.
+    SEGUNDOS_QUE_OLVIDAN_LA_SOSPECHA = 120
+
+    def _olvidar_sospechas(self):
+        """
+        Rompe la cadena.
+
+        Lo llama `listen()` cuando una captura nace en SILENCIO, que es lo
+        que un bucle no puede producir: si no hay nadie hablando, todo lo
+        que se oye nace dentro de la voz de KALIX. Una sola captura limpia
+        basta para volver a empezar de cero.
+        """
+        self._sospechas = 0
+
+    def _fusible_deja_pasar(self, texto, sonando):
+        """
+        ¿Se deja pasar esta captura, habiendo sonado voz propia?
+
+        El fusible no arregla el eco: garantiza que un bucle no pueda
+        desbocarse. Las mediciones de PLAN_ANTIECO.md dejaron el bucle en
+        cero, pero esa defensa es de nivel -depende de que el eco llegue
+        por debajo del umbral- y nada en el código se entera si un día
+        cambias de sala, de micrófono o subes el volumen de Windows. Esto
+        es lo que se entera.
+
+        Cuando salta, KALIX NO se queda sordo: mientras habla, solo
+        atiende las frases de corte. Es la propiedad que no se puede
+        perder -poder mandarle callar- y a la vez corta el bucle de raíz,
+        porque su eco casi nunca se transcribe como "cállate".
+        """
+        # Las frases de corte pasan siempre, con fusible o sin él. Es la
+        # única forma garantizada de callarlo.
+        if es_frase_de_corte(texto):
+            return True
+
+        if self.fusible_saltado and sonando:
+            return False
+
+        if not sonando:
+            return True
+
+        ahora = time.time()
+        if (ahora - self._ultima_sospecha) > self.SEGUNDOS_QUE_OLVIDAN_LA_SOSPECHA:
+            self._sospechas = 0
+        self._ultima_sospecha = ahora
+        self._sospechas += 1
+
+        if self._sospechas < self.CAPTURAS_PARA_EL_FUSIBLE:
+            return True
+
+        self.fusible_saltado = True
+        self._avisar_del_fusible()
+        return False
+
+    def _avisar_del_fusible(self):
+        """
+        Lo dice por donde el usuario esté mirando.
+
+        Callar esto sería repetir el error que hizo falta medir para
+        encontrar: un cambio de comportamiento que no se atribuye a su
+        causa. Quien avisa es NeuralThread, que tiene la consola; si nadie
+        se ha suscrito, al menos queda en el log.
+        """
+        mensaje = (
+            ">>> [MICRÓFONO] 🔁 Me estoy oyendo a mí mismo: cinco órdenes "
+            "seguidas han salido de mi propia voz.\n"
+            "    A partir de ahora, MIENTRAS HABLO solo atenderé «para», "
+            "«cállate» o «cancela».\n"
+            "    Cuando esté callado te escucho igual que siempre. Si esto "
+            "te sorprende, sube el «Umbral de escucha» en el Panel de "
+            "Control o baja el volumen de los altavoces.")
+        try:
+            if self.aviso_de_bucle is not None:
+                self.aviso_de_bucle(mensaje)
+                return
+        except Exception:
+            pass
+        print(mensaje)
+
+    def rearmar_fusible(self):
+        """Vuelve a confiar en el filtro. Lo usa quien haya arreglado la causa."""
+        self.fusible_saltado = False
+        self._sospechas = 0
+        self._ultima_sospecha = 0.0
+
+    def _es_eco(self, escuchado, guion, contencion_minima):
+        """
+        ¿Lo que se oyó es la propia voz de KALIX volviendo por el micrófono?
+
+        Se decide con dos reglas, en este orden:
+
+        1. Si la frase oída aparece TAL CUAL dentro del guion, es eco. Es
+           la señal más fiable que hay: el reconocedor no reproduce el
+           orden exacto de las palabras por casualidad.
+        2. Si no, se mira qué fracción de las palabras oídas están en el
+           guion. Por encima del mínimo, eco.
+
+        La regla 2 sola era el filtro anterior, con un mínimo de 0.2, y por
+        eso no se podía interrumpir a KALIX: en una orden de dos o tres
+        palabras basta que una sea "el", "la" o "de" para pasar de 0.2, y
+        cualquier respuesta larga las contiene todas.
+
+        Las frases de corte nunca son eco: KALIX puede estar diciendo la
+        palabra "para" en mitad de una explicación, pero si el usuario la
+        dice, quiere que se calle.
+        """
+        if not escuchado or not guion:
+            return False
+
+        if escuchado.lower().strip(" .,;:¿?¡!") in FRASES_DE_CORTE:
+            return False
+
+        oidas = self._limpiar_texto(escuchado).split()
+        dichas = self._limpiar_texto(guion).split()
+        if not oidas or not dichas:
+            return False
+
+        if len(oidas) >= 2 and " ".join(oidas) in " ".join(dichas):
+            return True
+
+        vocabulario = set(dichas)
+        comunes = sum(1 for palabra in oidas if palabra in vocabulario)
+        return (comunes / len(oidas)) >= contencion_minima
+
     def speak_blocking(self, text):
         """Convierte texto a voz bloqueando el hilo con archivos únicos y seguros."""
         if not text: return
@@ -332,19 +850,52 @@ class VoiceEngine:
             return
 
 
-        # Al usar el candado, si otro hilo intenta hacer hablar a KALIX, 
+        # El markdown y los emojis se quitan AQUÍ, en la última puerta antes
+        # del audio, para que también estén cubiertos los sitios que hablan
+        # sin pasar por _responder().
+        text = limpiar_para_voz(text)
+        if not text:
+            return
+
+        # La foto del contador se toma AQUÍ, antes de ponerse en la fila del
+        # candado, y no después de entrar en ella.
+        #
+        # La diferencia es todo el arreglo de la interrupción. El candado
+        # hace cola: mientras KALIX dice una respuesta larga, la siguiente ya
+        # puede estar generada y esperando turno. Tomando la foto dentro del
+        # candado, esa segunda respuesta leía el contador DESPUÉS del corte,
+        # se daba por vigente, y en cuanto la interrumpida soltaba el candado
+        # arrancaba ella. El usuario cortaba a KALIX y KALIX seguía hablando.
+        #
+        # Con la foto al entrar, todo lo que se encargó antes de la
+        # interrupción queda invalidado: el corte vacía la fila entera. Lo
+        # que se pida DESPUÉS de cortar toma una foto nueva y se dice
+        # normalmente.
+        corte_al_encargar = self._corte_id
+
+        # Al usar el candado, si otro hilo intenta hacer hablar a KALIX,
         # tendrá que esperar en fila a que termine el actual.
         with self._audio_lock:
+            if self._corte_id != corte_al_encargar:
+                return  # nos cortaron mientras esperábamos turno
+
             self.is_speaking = True
             self.speech_start_time = time.time()
             self.last_speech_text = text
             self.current_audio_file = f"kalix_temp_{uuid.uuid4().hex}.mp3"
-            
+            sono_desde = None  # se rellena cuando el audio arranca de verdad
+
             try:
                 future = asyncio.run_coroutine_threadsafe(
                     self._generate_audio(text, self.current_audio_file), self._tts_loop
                 )
                 palabras = future.result()  # bloquea este hilo hasta que el audio esté generado
+
+                if self._corte_id != corte_al_encargar:
+                    # Nos mandaron callar mientras se generaba el audio.
+                    # Reproducirlo ahora sería empezar a hablar DESPUÉS de
+                    # que el usuario ya nos interrumpiera.
+                    return
 
                 # La interfaz lee esto para encender el texto al ritmo de la voz.
                 # El id se incrementa AL FINAL, y hace de bandera: cuando cambia,
@@ -354,30 +905,47 @@ class VoiceEngine:
 
                 pygame.mixer.music.load(self.current_audio_file)
                 pygame.mixer.music.play()
+                sono_desde = time.time()
 
                 while pygame.mixer.music.get_busy() and self.is_speaking:
                     pygame.time.Clock().tick(10)
 
             except Exception as e:
                 print(f"[ERROR DE AUDIO]: {e}")
-                
+
             finally:
                 self.is_speaking = False
                 self.speech_end_time = time.time()
-                # Ventana de gracia proporcional a lo que duró la respuesta:
-                # una respuesta larga deja más reverberación/eco en el ambiente
-                # que una frase corta, así que le damos más margen después.
-                duracion_habla = self.speech_end_time - self.speech_start_time
-                self._ventana_gracia = min(max(duracion_habla * 0.6, 2.5), 8.0)
+                # Ventana de gracia proporcional a lo que SONÓ: una respuesta
+                # larga deja más reverberación en el ambiente que una frase
+                # corta, y merece más margen después.
+                #
+                # Se mide desde que arrancó el audio y no desde que entró la
+                # frase: entre ambas cosas está la generación del MP3, que
+                # depende de la red. Con el cálculo anterior, una respuesta
+                # de dos segundos generada en cuatro dejaba a KALIX filtrando
+                # como eco todo lo que oyera durante los siguientes tres y
+                # medio. Si nunca llegó a sonar, no hay eco que filtrar.
+                if sono_desde is None:
+                    self._ventana_gracia = 0.0
+                else:
+                    duracion_habla = self.speech_end_time - sono_desde
+                    self._ventana_gracia = min(max(duracion_habla * 0.6, 2.5), 8.0)
+                    # Al registro, con sus horas: una captura que solape
+                    # con este tramo se contrastará contra ESTE guion,
+                    # aunque para entonces ya se esté diciendo otro.
+                    self._apuntar_lo_dicho(text, sono_desde,
+                                           self.speech_end_time,
+                                           self._ventana_gracia)
 
                 try: pygame.mixer.music.unload()
-                except AttributeError: pass 
-                    
+                except (AttributeError, pygame.error): pass
+
                 # Le damos a Windows 0.1s para soltar el archivo completamente
-                time.sleep(0.1) 
+                time.sleep(0.1)
                 if os.path.exists(self.current_audio_file):
                     try: os.remove(self.current_audio_file)
-                    except Exception: pass
+                    except OSError: pass
 
     def posicion_ms(self):
         """
@@ -400,13 +968,44 @@ class VoiceEngine:
             self._tts_loop.call_soon_threadsafe(self._tts_loop.stop)
         self._tts_loop_thread.join(timeout=2)
 
+        # Soltar el dispositivo de salida. Sin esto, un reinicio de KALIX
+        # (que no es un proceso nuevo) se encuentra el mixer ya tomado.
+        try:
+            pygame.mixer.quit()
+        except Exception:
+            pass
+
+        # Los MP3 que quedaran a medio camino. El barrido del arranque los
+        # cazaría igual, pero solo si el próximo KALIX arranca desde esta
+        # misma carpeta, y eso no está garantizado.
+        for archivo in glob.glob("kalix_temp_*.mp3"):
+            try:
+                os.remove(archivo)
+            except OSError:
+                pass
+
     def stop_audio(self):
-        """Corta la voz de KALIX al instante."""
-        if pygame.mixer.music.get_busy():
-            pygame.mixer.music.stop()
+        """
+        Corta la voz de KALIX al instante.
+
+        Se puede llamar desde cualquier hilo y en cualquier momento: si el
+        audio todavía se está generando (aún no suena nada), el contador de
+        cortes hace que esa frase ya no llegue a reproducirse.
+        """
+        # Lo primero, y pase lo que pase con el mixer: es la señal que mira
+        # speak_blocking() para no reproducir una frase ya cortada.
+        self._corte_id += 1
         self.is_speaking = False
         self.speech_end_time = time.time()
-        
+
+        try:
+            if pygame.mixer.music.get_busy():
+                pygame.mixer.music.stop()
+        except pygame.error:
+            # El mixer puede no estar inicializado (o ya cerrado, durante el
+            # apagado). No es motivo para dejar a KALIX sin poder callarse.
+            return
+
         # Soltamos el archivo si se interrumpe
         try:
             pygame.mixer.music.unload()
@@ -416,6 +1015,29 @@ class VoiceEngine:
     # ==========================================================
     # 🎧 RECONOCIMIENTO DE VOZ (FASE 8.4)
     # ==========================================================
+    #: Anchura de la búsqueda de Whisper. Es el ajuste que más cambia la
+    #: calidad de la transcripción por lo poco que cuesta en una frase corta.
+    WHISPER_BEAM = 5
+
+    # Aquí había un `initial_prompt` con un ejemplo de órdenes ("abre
+    # Spotify, busca en YouTube, pon Chrome...") para empujar al modelo
+    # hacia los nombres propios que salen a diario. Se quitó porque
+    # empeoraba justo lo que venía a arreglar.
+    #
+    # Medido sobre 36 órdenes cortas en dos voces y tres niveles de ruido:
+    #
+    #     con el prompt      20/36 disparan la orden correcta
+    #     sin el prompt      26/36
+    #
+    # Un 30% de mejora relativa por quitarlo, y sin coste en las frases
+    # largas (5/12 en ambos casos). El motivo es que con un audio de un
+    # segundo la evidencia acústica es escasa y el prior manda: el prompt
+    # sesgaba hacia un vocabulario que no contenía "apágate" ni "cancelar",
+    # que son precisamente las que fallaban.
+    #
+    # Sesgar hacia las órdenes SÍ funciona, pero con `hotwords` y solo en
+    # una segunda pasada: aplicado a todo, hunde el dictado libre (0/12).
+
     def _cargar_whisper(self):
         """
         Carga el modelo la primera vez que hace falta, no al arrancar.
@@ -460,10 +1082,87 @@ class VoiceEngine:
             return ""
         return " ".join(texto.split()).strip(cls.PUNTUACION_DE_BORDE)
 
+    #: Hasta cuántas palabras cuenta como "orden corta" para reintentar con
+    #: el vocabulario. Por encima de esto es dictado libre, y ahí sesgar
+    #: hacia las órdenes destroza la transcripción (medido: 0 de 12).
+    MAX_PALABRAS_SEGUNDA_PASADA = 4
+
+    def _merece_segunda_pasada(self, texto):
+        """
+        ¿Vale la pena releer este audio sesgando hacia las órdenes?
+
+        Solo si se cumplen las tres cosas: que haya texto, que sea corto, y
+        que KALIX NO haya entendido nada con él. Es decir, solo en el caso
+        en el que la alternativa era mandarlo al chat con la IA — que cuesta
+        segundos y una llamada de red, bastante más que una relectura.
+
+        Si no hay quien compruebe (nadie configuró el resolutor), no hay
+        segunda pasada: sin saber si la primera acertó, releer sería tirar
+        una moneda.
+        """
+        if not texto or not texto.strip():
+            return False
+        if self.comprobar_orden is None or not self.hotwords_ordenes:
+            return False
+        if len(texto.split()) > self.MAX_PALABRAS_SEGUNDA_PASADA:
+            return False
+        try:
+            return not self.comprobar_orden(texto)
+        except Exception:
+            return False
+
+    def _pasada_whisper(self, modelo, muestras, hotwords=None):
+        """Una lectura del audio. `hotwords` sesga hacia esas palabras."""
+        segmentos, _ = modelo.transcribe(
+            muestras,
+            language="es",
+            task="transcribe",
+            # beam_size=1 (búsqueda voraz) era lo que destrozaba las frases
+            # largas: "cómo está el clima en Osaka, Japón" salía como "cómo
+            # está el jabón". Sin búsqueda, el modelo se queda con la primera
+            # palabra que le encaja y arrastra el error al resto de la frase.
+            # Con 5 hay marcha atrás, y en una orden de tres segundos el
+            # coste no se nota.
+            beam_size=self.WHISPER_BEAM,
+            # Temperatura fija a 0: decodificación determinista.
+            #
+            # Antes había una lista de reintentos [0, 0.2, 0.4, 0.6] con la
+            # idea de reintentar cuando la confianza fuera baja. Se midió y
+            # NO se dispara nunca con estas órdenes: los resultados con y sin
+            # ella son idénticos, fallo por fallo, y ocho pasadas del mismo
+            # audio dan siempre lo mismo.
+            #
+            # Se deja en 0 explícito porque el determinismo importa: si una
+            # orden falla, falla siempre igual y se puede medir y arreglar.
+            # Con muestreo aleatorio el mismo audio daría respuestas
+            # distintas y no habría nada que depurar.
+            temperature=0.0,
+            condition_on_previous_text=False,  # si no, se inventa continuaciones
+            vad_filter=True,        # descarta los silencios del principio
+            # El VAD por defecto exige 2 segundos de silencio para cerrar un
+            # tramo y no deja margen a los lados: con eso, una sílaba floja
+            # al principio o al final del comando ("...en Osaka") se descarta
+            # como si fuera ruido. Estos valores cortan lo que sobra sin
+            # comerse los bordes de la voz. (Quitar el VAD del todo se probó
+            # y sale peor: 25/36 contra 26/36.)
+            vad_parameters=dict(min_silence_duration_ms=300,
+                                speech_pad_ms=250),
+            no_speech_threshold=0.6,
+            # Solo en la segunda pasada. Aplicado siempre hunde el dictado
+            # libre: 0 de 12 frases largas correctas.
+            **({"hotwords": hotwords} if hotwords else {}),
+        )
+        return self.normalizar_transcripcion(
+            " ".join(s.text for s in segmentos))
+
     def _transcribir_con_whisper(self, audio):
         """
         Transcribe en local. Devuelve None si no se pudo (para que quien
         llame decida si recurre a Google).
+
+        Puede leer el audio DOS veces. La segunda, sesgando hacia el
+        vocabulario de órdenes, y solo cuando la primera devolvió algo
+        corto que KALIX no entendió. Ver _merece_segunda_pasada().
         """
         modelo = self._cargar_whisper()
         if modelo is None:
@@ -478,15 +1177,22 @@ class VoiceEngine:
             crudo = audio.get_raw_data(convert_rate=16000, convert_width=2)
             muestras = np.frombuffer(crudo, dtype=np.int16).astype(np.float32) / 32768.0
 
-            segmentos, _ = modelo.transcribe(
-                muestras,
-                language="es",
-                beam_size=1,            # una orden corta no necesita búsqueda
-                vad_filter=True,        # descarta los silencios del principio
-                condition_on_previous_text=False,  # si no, se inventa continuaciones
-            )
-            return self.normalizar_transcripcion(
-                " ".join(s.text for s in segmentos))
+            texto = self._pasada_whisper(modelo, muestras)
+
+            if self._merece_segunda_pasada(texto):
+                # El mismo audio, releído con el vocabulario delante.
+                segundo = self._pasada_whisper(
+                    modelo, muestras, hotwords=self.hotwords_ordenes)
+                # Solo se acepta si AHORA sí se entiende. La segunda lectura
+                # puede ascender algo que no se entendía a una orden, nunca
+                # cambiar algo que ya funcionaba: así el dictado libre no
+                # corre ningún riesgo.
+                if segundo and self.comprobar_orden(segundo):
+                    print(f"[VOZ] 🔁 '{texto}' no se entendía; "
+                          f"releído con el vocabulario: '{segundo}'")
+                    return segundo
+
+            return texto
         except Exception as e:
             print(f"[VOZ] ⚠️ Whisper falló al transcribir ({e}).")
             return None
@@ -570,59 +1276,116 @@ class VoiceEngine:
         return False
 
     def listen(self, continuous=False):
-        """Escucha con Full-Duplex y Filtro Acústico V4 (anti-eco reforzado)."""
+        """
+        Escucha una frase y la devuelve transcrita, o "" si no hubo nada.
+
+        Mientras KALIX habla el micrófono sigue abierto (full-duplex): eso
+        es lo que permite interrumpirlo. Lo que se oye entonces se contrasta
+        contra el guion que está diciendo, y si no es su propio eco, se le
+        manda callar en el acto y la orden sale hacia la cola.
+        """
         with self.microphone as source:
             # La puerta va antes de todo: si no ha sonado la palabra, no se
             # graba ni se transcribe nada.
             if not self._esperar_palabra_clave(source):
                 return ""
-            if not continuous:
+            # Recalibrar aquí solo tiene sentido en modo suelto, y solo si
+            # el usuario no fijó su propio número: adjust_for_ambient_noise()
+            # escribe el umbral sin mirar si el ajuste dinámico está apagado,
+            # así que sin esta guarda se lleva por delante lo del Panel.
+            if not continuous and not self.umbral_manual:
                 self.recognizer.adjust_for_ambient_noise(source, duration=0.5)
-            
-            umbral_normal = self.recognizer.energy_threshold
 
-            if self.is_speaking:
-                self.recognizer.energy_threshold = umbral_normal * self.UMBRAL_MULTIPLICADOR_HABLANDO
+            # El suelo, en cada vuelta y no solo al arrancar: en modo
+            # automático el ajuste dinámico rebaja el umbral hacia el ruido
+            # de la sala continuamente, y en una habitación callada eso lo
+            # deja tan bajo que el eco de los altavoces dispara la
+            # grabación. Ver _aplicar_suelo_de_umbral().
+            self._aplicar_suelo_de_umbral()
+
+            # Foto del estado ANTES de grabar: es el que decide cómo hay que
+            # escuchar. Mirarlo otra vez después de transcribir daría una
+            # respuesta distinta -para entonces KALIX ya pudo terminar- y
+            # las dos mitades de la decisión dejarían de encajar.
+            hablando = self.is_speaking
+            umbral_normal = self.recognizer.energy_threshold
+            if hablando:
+                self.recognizer.energy_threshold = (
+                    umbral_normal * self.UMBRAL_MULTIPLICADOR_HABLANDO)
 
             try:
-                limite_tiempo = 3 if self.is_speaking else 10
-                audio = self.recognizer.listen(source, timeout=1, phrase_time_limit=limite_tiempo)
-
-                text = self._transcribir(audio)
-
-                # ==========================================
-                # FILTRO V4 (Ventana de Gracia dinámica)
-                # ==========================================
-                is_recently_speaking = self.is_speaking or (time.time() - self.speech_end_time < self._ventana_gracia)
-
-                if is_recently_speaking and text:
-                    texto_limpio = self._limpiar_texto(text)
-                    guion_limpio = self._limpiar_texto(self.last_speech_text)
-
-                    palabras_escuchadas = set(texto_limpio.split())
-                    palabras_dichas = set(guion_limpio.split())
-
-                    if len(palabras_escuchadas) > 0:
-                        comunes = palabras_escuchadas.intersection(palabras_dichas)
-                        similitud = len(comunes) / len(palabras_escuchadas)
-                        umbral_similitud = self.SIMILITUD_ECO_HABLANDO if self.is_speaking else self.SIMILITUD_ECO_GRACIA
-
-                        if similitud >= umbral_similitud:
-                            return ""
-                            
-                    if len(text.strip()) < 4:
-                        return ""
-
-                    self.stop_audio()
-                    return text.lower() 
-
-                return text.lower()
-                
+                audio = self.recognizer.listen(
+                    source, timeout=1,
+                    phrase_time_limit=(self.SEGUNDOS_DE_FRASE_HABLANDO if hablando
+                                       else self.SEGUNDOS_DE_FRASE_NORMAL))
+                # El sello se toma AQUÍ, no después de transcribir.
+                #
+                # Es el arreglo del agujero A1: la ventana de gracia se
+                # comparaba contra time.time() DESPUÉS de Whisper, que en
+                # este equipo tarda entre 1 y 4 segundos. Un audio grabado
+                # en pleno eco llegaba al filtro con la gracia ya caducada
+                # y no se comprobaba nada.
+                fin_captura = time.time()
+                inicio_captura = fin_captura - _duracion_de(audio)
             except sr.WaitTimeoutError:
-                return "" 
-            except sr.UnknownValueError:
-                return "" 
+                return ""
             except Exception:
                 return ""
             finally:
-                self.recognizer.energy_threshold = umbral_normal
+                # Solo se restaura si lo tocamos nosotros. Restaurarlo
+                # siempre tiraba a la basura, en cada vuelta del bucle, la
+                # calibración que el propio reconocedor va aprendiendo del
+                # ruido de la habitación cuando el umbral está en automático.
+                if hablando:
+                    self.recognizer.energy_threshold = umbral_normal
+
+            try:
+                texto = self._transcribir(audio)
+            except sr.UnknownValueError:
+                return ""
+            except Exception:
+                return ""
+
+        if not texto or not texto.strip():
+            return ""
+
+        # ==========================================
+        # FILTRO ANTI-ECO
+        # ==========================================
+        # Contra QUÉ se compara: todo lo que sonó mientras se grababa, no
+        # la última frase dicha.
+        #
+        # Es el arreglo del agujero A2. `last_speech_text` se sobrescribe
+        # en cada speak_blocking(), así que una captura que abarcaba dos
+        # frases seguidas se comparaba solo contra la segunda y la
+        # contención se hundía. Y de paso arregla A3: si KALIX empezó a
+        # hablar A MITAD de la captura, la foto de antes de grabar decía
+        # que no, pero el solapamiento real dice que sí.
+        sonando, en_gracia = self._lo_que_sonaba(inicio_captura, fin_captura)
+
+        if sonando or en_gracia:
+            guion = " ".join(sonando or en_gracia)
+            contencion = (self.CONTENCION_ECO_HABLANDO if sonando
+                          else self.CONTENCION_ECO_GRACIA)
+            if self._es_eco(texto, guion, contencion):
+                self._olvidar_sospechas()   # el filtro hizo su trabajo
+                return ""
+
+            # Pasó el filtro habiendo sonado voz propia. Puede ser el
+            # usuario interrumpiendo -lo normal- o eco que el filtro no
+            # supo reconocer, que es como empieza un bucle. El fusible
+            # cuenta y decide.
+            if not self._fusible_deja_pasar(texto, bool(sonando)):
+                return ""
+
+            # No es eco: el usuario está hablando encima. Callar es lo
+            # primero, antes incluso de devolver la orden, para que el
+            # corte se note ya y no cuando el comando termine de ejecutarse.
+            if self.is_speaking:
+                self.stop_audio()
+        else:
+            # Una captura nacida en silencio rompe la cadena: si hubiera
+            # un bucle, no habría silencios.
+            self._olvidar_sospechas()
+
+        return texto.lower()

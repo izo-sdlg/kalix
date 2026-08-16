@@ -10,9 +10,6 @@ ventana con la API es instantáneo y fiable; hacerlo arrastrando el ratón
 depende de que nada se interponga.
 """
 
-import re
-import time
-
 import kalix_console  # noqa: F401
 
 try:
