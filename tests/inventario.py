@@ -51,6 +51,11 @@ NOMBRES_MANUALES = {
     "['cerrar', 'cierra', 'mata']": "cerrar_programa",   # salía "cerrar"
     "('abre', 'abrir', 'inicia')": "abrir_programa",     # salía "abre"
     "('enciende', 'prende', 'apaga')": "iot_dispositivo",  # salía "enciende"
+    # El apagado de emergencia dejó de tener las frases dentro del `if`:
+    # ahora vive en FRASES_DE_APAGADO y se compara sin tildes. Sin esta
+    # entrada el inventario le pone un nombre por número de línea y el
+    # golden deja de reconocerlo.
+    "_es_apagado_de_emergencia": "apagate",
 }
 
 # Fontanería, no intenciones. Se excluyen porque falsean la identificación:

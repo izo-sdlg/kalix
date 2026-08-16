@@ -35,8 +35,55 @@ decide. Es la puerta de escape, no el camino habitual: cuanto menos se
 use, más útil es la tabla para generar esquemas después.
 """
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Callable, Optional
+
+
+def sin_tildes(texto):
+    """
+    Quita las tildes y las diéresis, deja la ñ en paz.
+
+    Los transcriptores no son fiables con los acentos escritos. Whisper
+    entrega "apagate" tan a menudo como "apágate" -es la misma palabra
+    dicha igual de bien, solo cambia la ortografía-, y el emparejado
+    literal del despachador no las daba por iguales.
+
+    Eso tenía dos consecuencias, y la segunda es peor que la primera:
+
+      1. 24 frases disparadoras eran inalcanzables si se perdía la tilde
+         ('detén el piloto', 'qué tengo pendiente', 'búscame'...).
+      2. "apagate" no casaba con el apagado de emergencia y acababa en
+         `iot_dispositivo`, que intentaba apagar un aparato de la casa
+         llamado "te". Una orden bien reconocida hacía otra cosa, en
+         silencio.
+
+    La ñ se conserva a propósito: en español distingue palabras
+    ("año"/"ano"), no es un adorno como la tilde. Se saca de la
+    descomposición, se procesa el resto y se vuelve a poner.
+    """
+    if not texto:
+        return ""
+    # La ñ y la Ñ se protegen antes de descomponer.
+    protegido = texto.replace("ñ", "\0n").replace("Ñ", "\0N")
+    descompuesto = unicodedata.normalize("NFD", protegido)
+    limpio = "".join(c for c in descompuesto
+                     if unicodedata.category(c) != "Mn")
+    return limpio.replace("\0n", "ñ").replace("\0N", "Ñ")
+
+
+def normalizar(texto):
+    """
+    Lo que se compara de verdad: minúsculas y sin tildes.
+
+    NO recorta los espacios, y eso es deliberado. Media docena de frases
+    disparadoras terminan en espacio a propósito -"recuerda que ",
+    "escribe ", "pon "- para exigir que venga algo detrás, y `requiere`
+    usa piezas como " a " donde los espacios SON la condición. Recortar
+    aquí convertía `requiere=[" a "]` en `"a"`, que aparece dentro de
+    "renombr**a**" y hacía casar la intención sin el argumento.
+    """
+    return sin_tildes((texto or "").lower())
 
 
 def coincide_por_raices(texto, raices):
@@ -86,34 +133,50 @@ class Intencion:
                 f"Intención '{self.id}': sin frases y sin condición, "
                 f"no puede dispararse nunca.")
 
+        # Las versiones sin tildes se calculan UNA vez, al construir la
+        # tabla, y no en cada frase que llega. Duplicados aparte: la tabla
+        # traía 58 frases escritas dos veces, con y sin tilde, para esquivar
+        # a mano lo que ahora se resuelve aquí; si quedan, se colapsan.
+        self._frases_norm = list(dict.fromkeys(normalizar(f) for f in self.frases))
+        self._requiere_norm = [normalizar(p) for p in self.requiere]
+        self._excluye_norm = [normalizar(p) for p in self.excluye]
+
     def casa(self, texto, origen="voz"):
         """¿Esta intención atiende este texto?"""
         if self.solo_voz and origen != "voz":
             return False
 
+        # A la condición se le pasa el texto TAL CUAL. Son expresiones
+        # regulares y consultas de estado escritas contra el texto real; si
+        # se les quitaran las tildes por debajo, un patrón que busca
+        # "envía|envia" seguiría funcionando pero otro que solo espere la
+        # forma acentuada dejaría de casar sin que nadie se entere.
         if self.condicion is not None and not self.condicion(texto):
             return False
 
-        if self.frases and not self._casan_las_frases(texto):
+        normalizado = normalizar(texto)
+
+        if self.frases and not self._casan_las_frases(normalizado):
             return False
 
-        if any(pieza not in texto for pieza in self.requiere):
+        if any(pieza not in normalizado for pieza in self._requiere_norm):
             return False
 
-        if any(pieza in texto for pieza in self.excluye):
+        if any(pieza in normalizado for pieza in self._excluye_norm):
             return False
 
         return True
 
     def _casan_las_frases(self, texto):
+        """`texto` llega ya normalizado desde casa()."""
         if self.modo == "contiene":
-            return any(f in texto for f in self.frases)
+            return any(f in texto for f in self._frases_norm)
         if self.modo == "empieza":
-            return texto.startswith(tuple(self.frases))
+            return texto.startswith(tuple(self._frases_norm))
         if self.modo == "exacto":
-            return texto.strip() in self.frases
+            return texto.strip() in self._frases_norm
         if self.modo == "todas":
-            return coincide_por_raices(texto, self.frases)
+            return coincide_por_raices(texto, self._frases_norm)
         return False
 
 
@@ -169,3 +232,22 @@ class Registro:
             if len(candidatas) > 1:
                 encontradas.append((frase, [i.id for i in candidatas]))
         return encontradas
+
+    def frases_redundantes(self):
+        """
+        Frases que solo se diferencian de otra en las tildes.
+
+        Antes hacían falta -el emparejado era literal- y hoy sobran. Sirve
+        para limpiar la tabla y, sobre todo, para que una intención nueva
+        no tenga que acordarse de duplicar nada.
+        """
+        sobrantes = []
+        for intencion in self._intenciones:
+            vistas = {}
+            for frase in intencion.frases:
+                clave = normalizar(frase)
+                if clave in vistas:
+                    sobrantes.append((intencion.id, vistas[clave], frase))
+                else:
+                    vistas[clave] = frase
+        return sobrantes

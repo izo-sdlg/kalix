@@ -103,6 +103,21 @@ class VoiceEngine:
     #: descartar.
     CONTENCION_ECO_GRACIA = 0.9
 
+    # Segunda pasada para órdenes cortas. Los rellena quien tenga la tabla
+    # de intenciones (NeuralThread); mientras estén vacíos no hay segunda
+    # pasada y todo funciona como antes. El motor de voz no sabe -ni debe
+    # saber- qué órdenes existen.
+    #
+    # Van como atributos de CLASE y no solo de instancia a propósito. Al
+    # ponerlos únicamente en __init__, cualquier VoiceEngine construido con
+    # __new__ -la herramienta de medida hace justo eso, para no abrir
+    # altavoces- se quedaba sin ellos, y la transcripción reventaba con un
+    # AttributeError que el except de más abajo convertía en un "(falló)"
+    # silencioso en cada turno. Aquí existen siempre, se construya como se
+    # construya el objeto.
+    comprobar_orden = None    # callable(texto) -> ¿KALIX lo entiende?
+    hotwords_ordenes = ""     # vocabulario con el que releer
+
     #: Tope de captura de una frase. Corto mientras KALIX habla: su voz no
     #: deja silencios, así que sin tope la grabación llegaría al máximo
     #: SIEMPRE y ese es el rato exacto que KALIX pasa sordo. Largo el
@@ -479,12 +494,27 @@ class VoiceEngine:
         if not text:
             return
 
+        # La foto del contador se toma AQUÍ, antes de ponerse en la fila del
+        # candado, y no después de entrar en ella.
+        #
+        # La diferencia es todo el arreglo de la interrupción. El candado
+        # hace cola: mientras KALIX dice una respuesta larga, la siguiente ya
+        # puede estar generada y esperando turno. Tomando la foto dentro del
+        # candado, esa segunda respuesta leía el contador DESPUÉS del corte,
+        # se daba por vigente, y en cuanto la interrumpida soltaba el candado
+        # arrancaba ella. El usuario cortaba a KALIX y KALIX seguía hablando.
+        #
+        # Con la foto al entrar, todo lo que se encargó antes de la
+        # interrupción queda invalidado: el corte vacía la fila entera. Lo
+        # que se pida DESPUÉS de cortar toma una foto nueva y se dice
+        # normalmente.
+        corte_al_encargar = self._corte_id
+
         # Al usar el candado, si otro hilo intenta hacer hablar a KALIX,
         # tendrá que esperar en fila a que termine el actual.
         with self._audio_lock:
-            # Dentro del candado: quien esperaba en fila no debe darse por
-            # cortado por un stop_audio() dirigido a la frase anterior.
-            corte_al_empezar = self._corte_id
+            if self._corte_id != corte_al_encargar:
+                return  # nos cortaron mientras esperábamos turno
 
             self.is_speaking = True
             self.speech_start_time = time.time()
@@ -498,7 +528,7 @@ class VoiceEngine:
                 )
                 palabras = future.result()  # bloquea este hilo hasta que el audio esté generado
 
-                if self._corte_id != corte_al_empezar:
+                if self._corte_id != corte_al_encargar:
                     # Nos mandaron callar mientras se generaba el audio.
                     # Reproducirlo ahora sería empezar a hablar DESPUÉS de
                     # que el usuario ya nos interrumpiera.
@@ -620,17 +650,24 @@ class VoiceEngine:
     #: calidad de la transcripción por lo poco que cuesta en una frase corta.
     WHISPER_BEAM = 5
 
-    #: Contexto que se le da a Whisper antes de transcribir. No es una
-    #: orden, es un ejemplo de "así habla esta persona": empuja al modelo
-    #: hacia estos nombres propios en vez de hacia palabras comunes que
-    #: suenan parecido. Se mantiene corto y en forma de frase normal; una
-    #: lista larga de palabras sueltas hace que el modelo se las invente en
-    #: los silencios.
-    VOCABULARIO_KALIX = (
-        "Órdenes para KALIX, mi asistente: abre Spotify, busca en YouTube, "
-        "pon Chrome, revisa mi Gmail, ejecuta la macro, cómo está el clima "
-        "en Osaka, sube el volumen, lee el portapapeles."
-    )
+    # Aquí había un `initial_prompt` con un ejemplo de órdenes ("abre
+    # Spotify, busca en YouTube, pon Chrome...") para empujar al modelo
+    # hacia los nombres propios que salen a diario. Se quitó porque
+    # empeoraba justo lo que venía a arreglar.
+    #
+    # Medido sobre 36 órdenes cortas en dos voces y tres niveles de ruido:
+    #
+    #     con el prompt      20/36 disparan la orden correcta
+    #     sin el prompt      26/36
+    #
+    # Un 30% de mejora relativa por quitarlo, y sin coste en las frases
+    # largas (5/12 en ambos casos). El motivo es que con un audio de un
+    # segundo la evidencia acústica es escasa y el prior manda: el prompt
+    # sesgaba hacia un vocabulario que no contenía "apágate" ni "cancelar",
+    # que son precisamente las que fallaban.
+    #
+    # Sesgar hacia las órdenes SÍ funciona, pero con `hotwords` y solo en
+    # una segunda pasada: aplicado a todo, hunde el dictado libre (0/12).
 
     def _cargar_whisper(self):
         """
@@ -676,10 +713,87 @@ class VoiceEngine:
             return ""
         return " ".join(texto.split()).strip(cls.PUNTUACION_DE_BORDE)
 
+    #: Hasta cuántas palabras cuenta como "orden corta" para reintentar con
+    #: el vocabulario. Por encima de esto es dictado libre, y ahí sesgar
+    #: hacia las órdenes destroza la transcripción (medido: 0 de 12).
+    MAX_PALABRAS_SEGUNDA_PASADA = 4
+
+    def _merece_segunda_pasada(self, texto):
+        """
+        ¿Vale la pena releer este audio sesgando hacia las órdenes?
+
+        Solo si se cumplen las tres cosas: que haya texto, que sea corto, y
+        que KALIX NO haya entendido nada con él. Es decir, solo en el caso
+        en el que la alternativa era mandarlo al chat con la IA — que cuesta
+        segundos y una llamada de red, bastante más que una relectura.
+
+        Si no hay quien compruebe (nadie configuró el resolutor), no hay
+        segunda pasada: sin saber si la primera acertó, releer sería tirar
+        una moneda.
+        """
+        if not texto or not texto.strip():
+            return False
+        if self.comprobar_orden is None or not self.hotwords_ordenes:
+            return False
+        if len(texto.split()) > self.MAX_PALABRAS_SEGUNDA_PASADA:
+            return False
+        try:
+            return not self.comprobar_orden(texto)
+        except Exception:
+            return False
+
+    def _pasada_whisper(self, modelo, muestras, hotwords=None):
+        """Una lectura del audio. `hotwords` sesga hacia esas palabras."""
+        segmentos, _ = modelo.transcribe(
+            muestras,
+            language="es",
+            task="transcribe",
+            # beam_size=1 (búsqueda voraz) era lo que destrozaba las frases
+            # largas: "cómo está el clima en Osaka, Japón" salía como "cómo
+            # está el jabón". Sin búsqueda, el modelo se queda con la primera
+            # palabra que le encaja y arrastra el error al resto de la frase.
+            # Con 5 hay marcha atrás, y en una orden de tres segundos el
+            # coste no se nota.
+            beam_size=self.WHISPER_BEAM,
+            # Temperatura fija a 0: decodificación determinista.
+            #
+            # Antes había una lista de reintentos [0, 0.2, 0.4, 0.6] con la
+            # idea de reintentar cuando la confianza fuera baja. Se midió y
+            # NO se dispara nunca con estas órdenes: los resultados con y sin
+            # ella son idénticos, fallo por fallo, y ocho pasadas del mismo
+            # audio dan siempre lo mismo.
+            #
+            # Se deja en 0 explícito porque el determinismo importa: si una
+            # orden falla, falla siempre igual y se puede medir y arreglar.
+            # Con muestreo aleatorio el mismo audio daría respuestas
+            # distintas y no habría nada que depurar.
+            temperature=0.0,
+            condition_on_previous_text=False,  # si no, se inventa continuaciones
+            vad_filter=True,        # descarta los silencios del principio
+            # El VAD por defecto exige 2 segundos de silencio para cerrar un
+            # tramo y no deja margen a los lados: con eso, una sílaba floja
+            # al principio o al final del comando ("...en Osaka") se descarta
+            # como si fuera ruido. Estos valores cortan lo que sobra sin
+            # comerse los bordes de la voz. (Quitar el VAD del todo se probó
+            # y sale peor: 25/36 contra 26/36.)
+            vad_parameters=dict(min_silence_duration_ms=300,
+                                speech_pad_ms=250),
+            no_speech_threshold=0.6,
+            # Solo en la segunda pasada. Aplicado siempre hunde el dictado
+            # libre: 0 de 12 frases largas correctas.
+            **({"hotwords": hotwords} if hotwords else {}),
+        )
+        return self.normalizar_transcripcion(
+            " ".join(s.text for s in segmentos))
+
     def _transcribir_con_whisper(self, audio):
         """
         Transcribe en local. Devuelve None si no se pudo (para que quien
         llame decida si recurre a Google).
+
+        Puede leer el audio DOS veces. La segunda, sesgando hacia el
+        vocabulario de órdenes, y solo cuando la primera devolvió algo
+        corto que KALIX no entendió. Ver _merece_segunda_pasada().
         """
         modelo = self._cargar_whisper()
         if modelo is None:
@@ -694,36 +808,22 @@ class VoiceEngine:
             crudo = audio.get_raw_data(convert_rate=16000, convert_width=2)
             muestras = np.frombuffer(crudo, dtype=np.int16).astype(np.float32) / 32768.0
 
-            segmentos, _ = modelo.transcribe(
-                muestras,
-                language="es",
-                task="transcribe",
-                # beam_size=1 (búsqueda voraz) era lo que destrozaba las
-                # frases largas: "cómo está el clima en Osaka, Japón" salía
-                # como "cómo está el jabón". Sin búsqueda, el modelo se
-                # queda con la primera palabra que le encaja y arrastra el
-                # error al resto de la frase. Con 5 hay marcha atrás, y en
-                # una orden de tres segundos el coste no se nota.
-                beam_size=self.WHISPER_BEAM,
-                # Si la mejor pasada sale con poca confianza, se reintenta
-                # con más temperatura en vez de entregar el disparate.
-                temperature=[0.0, 0.2, 0.4, 0.6],
-                condition_on_previous_text=False,  # si no, se inventa continuaciones
-                vad_filter=True,        # descarta los silencios del principio
-                # El VAD por defecto exige 2 segundos de silencio para
-                # cerrar un tramo y no deja margen a los lados: con eso, una
-                # sílaba floja al principio o al final del comando ("...en
-                # Osaka") se descarta como si fuera ruido. Estos valores
-                # cortan lo que sobra sin comerse los bordes de la voz.
-                vad_parameters=dict(min_silence_duration_ms=300,
-                                    speech_pad_ms=250),
-                # Nombres propios que el modelo no puede adivinar de un
-                # audio corto y que aparecen todo el rato en las órdenes.
-                initial_prompt=self.VOCABULARIO_KALIX,
-                no_speech_threshold=0.6,
-            )
-            return self.normalizar_transcripcion(
-                " ".join(s.text for s in segmentos))
+            texto = self._pasada_whisper(modelo, muestras)
+
+            if self._merece_segunda_pasada(texto):
+                # El mismo audio, releído con el vocabulario delante.
+                segundo = self._pasada_whisper(
+                    modelo, muestras, hotwords=self.hotwords_ordenes)
+                # Solo se acepta si AHORA sí se entiende. La segunda lectura
+                # puede ascender algo que no se entendía a una orden, nunca
+                # cambiar algo que ya funcionaba: así el dictado libre no
+                # corre ningún riesgo.
+                if segundo and self.comprobar_orden(segundo):
+                    print(f"[VOZ] 🔁 '{texto}' no se entendía; "
+                          f"releído con el vocabulario: '{segundo}'")
+                    return segundo
+
+            return texto
         except Exception as e:
             print(f"[VOZ] ⚠️ Whisper falló al transcribir ({e}).")
             return None
