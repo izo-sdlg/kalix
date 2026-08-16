@@ -25,7 +25,7 @@ demuestra.
 | Fase 0 · el banco de pruebas | ✅ hecha |
 | Fase 1.0 · respetar el umbral del Panel | ✅ hecha |
 | Fase 1.0b · suelo del modo automático | ✅ hecha |
-| Fase 1.0c · calibrar contra la propia voz | 📌 apuntada |
+| Fase 1.0c · calibrar contra la propia voz | ✅ hecha |
 | Fase 1.1 · por qué tarda en oírte | ✅ cerrada, sin cambios |
 | Fase 1.2 · el blindaje | ✅ hecha |
 | Fases 2 y 3 | 🗄️ archivadas |
@@ -35,8 +35,9 @@ sintetizador a volumen máximo: FC = 0,0 en todas las condiciones medidas tras
 la Fase 1. Y blindado: si vuelve, KALIX lo detecta, lo dice y se protege sin
 dejar de poder callarse.
 
-Queda **1.0c** (calibrar contra su propia voz) como la única mejora de fondo
-apuntada, y no urge: es lo que quitaría el último número adivinado del sistema.
+Y el último número adivinado —el suelo de 300— deja de mandar: con el botón
+«Contra mi voz» del Panel, el umbral sale del eco real de tus altavoces en tu
+sala. El suelo se queda como red por si nadie calibra nunca.
 
 ## El contrato: lo que no se rompe
 
@@ -551,17 +552,45 @@ Las tres alternativas que se valoraron y por qué no:
 El argumento que decidió: quedarse sordo se nota al primer intento y se arregla
 en el Panel; el bucle lleva semanas sin atribuirse a su causa.
 
-### 1.0c · Calibrar contra su propia voz · 📌 APUNTADA
+### 1.0c · Calibrar contra su propia voz · ✅ HECHA
 
-El arreglo de fondo, para cuando haya ganas. El suelo sigue siendo un número
-adivinado; lo que de verdad hay que superar no es el ruido de la sala sino **el
-eco de KALIX**, y ese se puede medir: que diga una frase y mire con cuánta
-energía le vuelve por el micrófono.
+El arreglo de fondo. Todo lo demás calibra contra el **silencio** de la
+habitación, y el silencio no es lo que hay que superar: lo que hay que superar
+es el eco de los propios altavoces. Medir una cosa para protegerse de la otra
+obliga a adivinar la distancia entre las dos, y esa distancia era el suelo de
+300 — un número que funciona en esta sala y del que nadie sabe si funciona en
+la siguiente.
 
-Ventaja sobre todo lo demás: no adivina nada y se readapta si cambias el
-volumen o mueves los altavoces — que es exactamente la fragilidad que deja la
-Fase 1. Coste: rutina de calibración + un segundo botón en el Panel («Calibrar
-contra mi voz», junto al «Medir» que ya existe) + tests. Medio día.
+`VoiceEngine.calibrar_contra_mi_voz()` no adivina: KALIX habla unos segundos,
+se escucha por el micrófono, y el umbral sale del eco real. Botón **«Contra mi
+voz»** en el Panel de Control, al lado del «Medir» de siempre.
+
+**La aritmética, que es lo que importa.** Se propone `eco × 0.75`, y parece
+poco hasta que se recuerda que la puerta que un sonido tiene que cruzar
+*mientras KALIX habla* no es el umbral, es `umbral ×
+UMBRAL_MULTIPLICADOR_HABLANDO`. Así:
+
+```
+eco medido        800
+umbral propuesto  600   (eco x 0.75)
+puerta al hablar 1200   (umbral x 2.0)  ->  el eco queda un 50% por debajo
+```
+
+Proponer el eco entero saldría caro por el otro lado: subiría el umbral en
+reposo hasta el nivel de los altavoces y habría que hablarle fuerte incluso con
+KALIX callado, cuando no hay ningún eco del que protegerse.
+
+Dos detalles medidos, no supuestos:
+
+- Se toma el **percentil 90** del eco, no el máximo. Con el máximo, un
+  chasquido o una sílaba fuerte dejaría el umbral alto para siempre.
+- El suelo y el ruido de la sala siguen contando: el umbral queda por encima de
+  los tres (eco, ruido, suelo). Con auriculares en una sala con jaleo, manda el
+  ruido.
+
+Con esto, el único número adivinado que quedaba deja de mandar: sigue ahí como
+suelo, pero solo actúa si nadie ha calibrado. Y se readapta — que es justo lo
+que la defensa de nivel no sabía hacer sola.
 
 ### 1.1 · Por qué tarda en oírte · ✅ CERRADA SIN CAMBIOS
 

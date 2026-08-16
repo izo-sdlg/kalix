@@ -440,6 +440,124 @@ class VoiceEngine:
         medido = float(self.recognizer.energy_threshold)
         return True, medido, float(self._aplicar_suelo_de_umbral())
 
+    #: Lo que dice al calibrarse contra sí mismo. Tiene que durar lo
+    #: suficiente para que el eco se estabilice -unos segundos- y sonar
+    #: como una respuesta normal: si dijera una sola palabra se mediría el
+    #: eco de un pico, no el de una frase.
+    FRASE_DE_CALIBRACION = (
+        "Voy a hablar unos segundos para medir cuánto me oigo a mí mismo "
+        "por tu micrófono. No hace falta que digas nada: quédate en "
+        "silencio hasta que termine y te digo el número que sale."
+    )
+
+    #: Cuánto se recorta el eco medido para proponer el umbral.
+    #:
+    #: No es un margen de seguridad al uso, es una división: la puerta que
+    #: el sonido tiene que cruzar MIENTRAS KALIX habla no es el umbral,
+    #: es umbral * UMBRAL_MULTIPLICADOR_HABLANDO. Con 0.75, esa puerta
+    #: queda en eco * 1.5, o sea un 50% por encima del eco medido, y el
+    #: umbral en reposo se queda por debajo del eco -que da igual, porque
+    #: en reposo no hay eco-.
+    #:
+    #: Poner aquí el eco entero saldría caro por el otro lado: subiría el
+    #: umbral en reposo hasta el nivel de los altavoces y habría que
+    #: hablarle fuerte incluso con KALIX callado.
+    MARGEN_SOBRE_EL_ECO = 0.75
+
+    #: Percentil del eco que se toma como "su nivel". No el máximo: un
+    #: chasquido o una sílaba fuerte lo dispararían y el umbral saldría
+    #: alto de más para siempre.
+    PERCENTIL_DEL_ECO = 90
+
+    #: Cuánto se espera a que el MP3 esté generado y empiece a sonar.
+    #: Generoso a propósito: depende de la red, y quedarse corto haría
+    #: creer que no hay altavoces cuando lo que hay es una conexión lenta.
+    SEGUNDOS_ESPERANDO_A_SONAR = 20.0
+
+    def calibrar_contra_mi_voz(self, frase=None, segundos_de_ruido=1.0,
+                               espera_maxima=None):
+        """
+        Mide cuánto se oye KALIX a sí mismo y propone el umbral que le toca.
+
+        Por qué existe
+        --------------
+        Todo lo demás calibra contra el SILENCIO de la habitación, y el
+        silencio no es lo que hay que superar: lo que hay que superar es el
+        eco de los propios altavoces. Medir una cosa para protegerse de la
+        otra obliga a adivinar la distancia entre las dos, y esa distancia
+        es el suelo de 300 que hay hoy — un número inventado que funciona
+        en esta sala y nadie sabe si funciona en la siguiente.
+
+        Aquí no se adivina nada: KALIX habla, se escucha, y el número sale
+        de lo que de verdad le vuelve por el micrófono. Y se readapta si
+        cambias de altavoces, de sala o de volumen, que es justo lo que la
+        defensa de nivel no sabe hacer sola (ver PLAN_ANTIECO.md).
+
+        Devuelve {"ruido", "eco", "propuesto"}. Las excepciones se
+        propagan: quien llama tiene que poder decir POR QUÉ no se pudo.
+        """
+        import audioop
+
+        if not self.habilitada:
+            raise RuntimeError(
+                "la voz está desactivada, así que no hay eco que medir")
+
+        frase = frase or self.FRASE_DE_CALIBRACION
+        niveles = []
+
+        with self.microphone as fuente:
+            ancho = fuente.SAMPLE_WIDTH
+            ruido = self._medir_nivel(fuente, ancho, segundos=segundos_de_ruido)
+
+            hilo = threading.Thread(target=self.speak_blocking, args=(frase,),
+                                    daemon=True)
+            hilo.start()
+
+            # A que empiece a sonar de verdad: entre el encargo y el primer
+            # sonido está la generación del MP3, que depende de la red.
+            plazo = time.time() + (espera_maxima
+                                   if espera_maxima is not None
+                                   else self.SEGUNDOS_ESPERANDO_A_SONAR)
+            while not self.is_speaking and time.time() < plazo:
+                time.sleep(0.05)
+
+            while self.is_speaking:
+                try:
+                    trozo = fuente.stream.read(fuente.CHUNK)
+                except Exception:
+                    break
+                niveles.append(audioop.rms(trozo, ancho))
+
+            hilo.join(timeout=5)
+
+        if not niveles:
+            raise RuntimeError(
+                "no llegué a sonar, así que no pude medir mi propio eco")
+
+        niveles.sort()
+        posicion = int(len(niveles) * self.PERCENTIL_DEL_ECO / 100)
+        eco = float(niveles[min(posicion, len(niveles) - 1)])
+
+        propuesto = max(eco * self.MARGEN_SOBRE_EL_ECO,
+                        ruido * 1.5,
+                        float(self.UMBRAL_SOSPECHOSO))
+        return {"ruido": ruido, "eco": eco, "propuesto": int(propuesto)}
+
+    @staticmethod
+    def _medir_nivel(fuente, ancho, segundos=1.0):
+        """El nivel medio de lo que entra ahora mismo, en la escala del umbral."""
+        import audioop
+
+        lecturas = []
+        fin = time.time() + segundos
+        while time.time() < fin:
+            try:
+                lecturas.append(audioop.rms(fuente.stream.read(fuente.CHUNK),
+                                            ancho))
+            except Exception:
+                break
+        return (sum(lecturas) / len(lecturas)) if lecturas else 0.0
+
     @staticmethod
     def medir_ruido_ambiente(indice_microfono=-1, segundos=2.0):
         """

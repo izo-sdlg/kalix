@@ -286,6 +286,10 @@ class SettingsWindow(QDialog):
     #: hilo de la interfaz, de ahí la señal en vez de un setText directo.
     ruido_medido = pyqtSignal(float, str)
 
+    #: (eco medido, umbral propuesto, mensaje de error). Igual que la de
+    #: arriba, pero esta bloquea lo que dure la frase de calibración.
+    eco_medido = pyqtSignal(float, float, str)
+
     PROVEEDORES = [
         ("gemini", "Gemini (Google, nube)"),
         ("openrouter", "OpenRouter (Claude, GPT, Llama...)"),
@@ -336,6 +340,7 @@ class SettingsWindow(QDialog):
 
         self._build_ui()
         self.ruido_medido.connect(self._mostrar_ruido)
+        self.eco_medido.connect(self._mostrar_eco)
 
     def _snapshot_reinicio(self):
         """Valores que el núcleo solo relee al arrancar (LLMRouter lee el .env en su __init__)."""
@@ -1161,8 +1166,22 @@ class SettingsWindow(QDialog):
             "Escucha dos segundos tu habitación en silencio y propone el umbral"
         )
         self.btn_medir_ruido.clicked.connect(self._medir_ruido)
+
+        # El hermano del anterior, y el que de verdad acierta: mide el eco
+        # de los altavoces en vez del silencio de la sala. El silencio no
+        # es lo que hay que superar; el eco sí.
+        self.btn_medir_eco = QPushButton("Contra mi voz")
+        self.btn_medir_eco.setFixedWidth(110)
+        self.btn_medir_eco.setToolTip(
+            "KALIX habla unos segundos, se escucha por tu micrófono y calcula\n"
+            "el umbral a partir de su propio eco. Es el que evita que se oiga\n"
+            "a sí mismo. Necesita los altavoces encendidos."
+        )
+        self.btn_medir_eco.clicked.connect(self._medir_eco)
+
         umbral_caja.addWidget(self.spin_umbral, 1)
         umbral_caja.addWidget(self.btn_medir_ruido)
+        umbral_caja.addWidget(self.btn_medir_eco)
         tarjeta_mic.agregar_fila(
             "Umbral de escucha",
             "Qué tan fuerte tiene que ser un sonido para contar como voz. Súbelo si KALIX reacciona al ruido de fondo.",
@@ -1342,6 +1361,76 @@ class SettingsWindow(QDialog):
                 self.ruido_medido.emit(-1.0, str(e))
 
         threading.Thread(target=medir, daemon=True).start()
+
+    def _medir_eco(self):
+        """
+        Calibra contra el eco de los propios altavoces.
+
+        Es la medición que de verdad decide si KALIX se va a oír a sí
+        mismo: el silencio de la sala no es lo que hay que superar, lo es
+        su propia voz volviendo por el micrófono.
+
+        Se usa el motor de voz VIVO -no uno nuevo- porque hace falta que
+        hable de verdad, con la voz, la velocidad y el volumen que tiene
+        configurados ahora mismo. Un motor recién hecho hablaría con otros
+        ajustes y mediría otro eco.
+        """
+        motor = self._motor_de_voz_vivo()
+        if motor is None:
+            self.lbl_ruido.setVisible(True)
+            self.lbl_ruido.setText(
+                "Para esto necesito el motor de voz en marcha. Abre el Panel "
+                "de Control con KALIX ya arrancado y vuelve a intentarlo.")
+            return
+
+        self.btn_medir_eco.setEnabled(False)
+        self.btn_medir_ruido.setEnabled(False)
+        self.lbl_ruido.setVisible(True)
+        self.lbl_ruido.setText(
+            "Voy a hablar unos segundos y a escucharme. Sube los altavoces "
+            "a como los tengas siempre y quédate en silencio…")
+
+        def medir():
+            try:
+                resultado = motor.calibrar_contra_mi_voz()
+                self.eco_medido.emit(resultado["eco"],
+                                     float(resultado["propuesto"]), "")
+            except Exception as e:
+                self.eco_medido.emit(-1.0, -1.0, str(e))
+
+        threading.Thread(target=medir, daemon=True).start()
+
+    def _motor_de_voz_vivo(self):
+        """
+        El VoiceEngine que KALIX está usando, si esta ventana lo alcanza.
+
+        Mismo camino que usa la prueba de voz de más abajo: el motor vive
+        en el hilo neural, colgado de la ventana principal.
+        """
+        neural = getattr(getattr(self, "main_window", None), "neural", None)
+        return getattr(neural, "voice", None) if neural is not None else None
+
+    def _mostrar_eco(self, eco, propuesto, error):
+        """El resultado de la calibración contra su propia voz."""
+        self.btn_medir_eco.setEnabled(True)
+        self.btn_medir_ruido.setEnabled(True)
+
+        if error:
+            self.lbl_ruido.setText(
+                f"No pude medirme: {error}\n"
+                f"Comprueba que los altavoces están encendidos y que la "
+                f"respuesta por voz está activada.")
+            return
+
+        self.spin_umbral.setValue(int(propuesto))
+        puerta = int(propuesto * VoiceEngine.UMBRAL_MULTIPLICADOR_HABLANDO)
+        self.lbl_ruido.setText(
+            f"Mi eco por tu micrófono mide {int(eco)}. Te dejo puesto "
+            f"{int(propuesto)}: mientras hablo, un sonido tiene que pasar de "
+            f"{puerta} para que le haga caso, así que mi propia voz se queda "
+            f"fuera y la tuya no.\n"
+            f"Si cambias de altavoces, de sitio o de volumen, vuelve a "
+            f"pulsarlo.")
 
     def _mostrar_ruido(self, medido, error):
         """Vuelca la medición en el panel, ya de vuelta en el hilo de la GUI."""
