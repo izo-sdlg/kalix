@@ -254,6 +254,12 @@ class NeuralThread(QThread):
         self.voice.comprobar_orden = self._reconoce_orden
         self.voice.hotwords_ordenes = self._vocabulario_de_ordenes()
 
+        # Y por dónde avisar si el fusible anti-bucle salta. El motor de
+        # voz no tiene consola; esta clase sí. Sin esto el cambio de
+        # comportamiento ocurriría en silencio, que es exactamente el
+        # error que hizo falta medir para encontrar la primera vez.
+        self.voice.aviso_de_bucle = self.terminal_signal.emit
+
         # FASE 8.3: cola de comandos. Escuchar y ejecutar dejan de ser lo
         # mismo, así que KALIX sigue oyendo mientras responde.
         self._cola = queue.Queue()
@@ -2929,52 +2935,59 @@ class NeuralThread(QThread):
                 self._comando_en_curso = None
                 self._cola.task_done()
 
-    def _avisar_si_el_umbral_es_bajo(self):
+    def _informar_del_umbral(self, calibrado, medido, efectivo):
         """
-        Dice en la consola cuándo el arranque calibró demasiado bajo.
+        Dice con qué umbral se está escuchando, y de dónde sale ese número.
 
-        La calibración automática mide UN segundo, justo en el instante de
-        arrancar. Si la habitación estaba callada, el umbral queda tan bajo
-        que después la grabación se dispara con el ruido de fondo: KALIX
-        empieza a grabar ANTES de que hables y captura la orden a medias.
+        Se cuenta SIEMPRE, no solo cuando hay algo que reprochar. El umbral
+        de escucha es el ajuste que más cambia el comportamiento de KALIX y
+        el que menos se ve: un valor bajo no da ningún error, solo hace que
+        la grabación se dispare con el ruido -y con el eco de los propios
+        altavoces, que es de donde salía el bucle-. Los efectos no se
+        atribuyen a su causa: parece que el reconocimiento "va a rachas" y
+        se acaba culpando al modelo.
 
-        El efecto es de los que no se atribuyen a su causa. No falla
-        siempre, solo cuando hay algo de ruido, así que parece que el
-        reconocimiento "va a rachas" — y se acaba culpando al modelo. En una
-        medición real se vio: con el umbral en 165 se acertaban 20 de 24
-        órdenes; con 500, las 24.
+        Medido en este equipo: con 165 se acertaban 20 de 24 órdenes y con
+        500, las 24. Y en las mediciones de PLAN_ANTIECO.md, pasar de 179 a
+        500 llevó los falsos comandos de 2,9 por minuto a cero.
 
-        Solo se avisa. No se sube el número a la fuerza porque depende del
-        cuarto y del micrófono, y un umbral alto de más deja a KALIX sordo,
-        que es peor.
-
-        Todo va dentro de un try: esto se llama desde run(), y run() es el
-        hilo que escucha. Que un aviso de diagnóstico deje a KALIX sordo
-        sería bastante peor que no avisar.
+        Todo va dentro de un try: esto se llama desde run(), que es el hilo
+        que escucha. Que un mensaje de diagnóstico deje a KALIX sordo sería
+        bastante peor que no decir nada.
         """
         try:
-            if int(self.config.get("Voice", "energy_threshold") or 0) > 0:
-                return  # el usuario lo fijó a mano: es cosa suya
+            if not calibrado:
+                self.terminal_signal.emit(
+                    f">>> [MICRÓFONO] Umbral de escucha: {efectivo:.0f}, el que "
+                    f"fijaste en el Panel de Control. No se calibra el entorno: "
+                    f"tu número manda.")
+                return
 
-            minimo = getattr(VoiceEngine, "UMBRAL_SOSPECHOSO", 300)
-            medido = self.voice.recognizer.energy_threshold
-            if medido >= minimo:
+            if medido is not None and efectivo > medido:
+                # El suelo entró en acción. Se dice: un umbral que cambia a
+                # espaldas del usuario es justo lo que causó el problema
+                # que el suelo viene a arreglar.
+                self.terminal_signal.emit(
+                    f">>> [MICRÓFONO] Tu habitación mide {medido:.0f}, por debajo "
+                    f"del mínimo de {efectivo:.0f}. Escucho con {efectivo:.0f}.\n"
+                    f"    Con un umbral tan bajo la grabación se dispara con el "
+                    f"ruido de fondo -y con el eco de mis propios altavoces-.\n"
+                    f"    Si te ignora, bájalo en Panel de Control → Voz → "
+                    f"«Umbral de escucha».")
                 return
 
             self.terminal_signal.emit(
-                f">>> [MICRÓFONO] ⚠️ La calibración dio {medido:.0f}, por debajo "
-                f"de {minimo}. Con un umbral así la grabación se dispara con el "
-                f"ruido de fondo y las órdenes cortas salen a medias.\n"
-                f"    Arréglalo en el Panel de Control → Voz → «Umbral de "
-                f"escucha»: pulsa «Medir» o escribe un número entre 400 y 800.")
+                f">>> [MICRÓFONO] Umbral de escucha: {efectivo:.0f} (calibrado "
+                f"con el ruido de tu habitación).")
         except Exception as e:
-            print(f"[KALIX] No pude comprobar el umbral de escucha: {e}")
+            print(f"[KALIX] No pude informar del umbral de escucha: {e}")
 
     def run(self):
         self.terminal_signal.emit(">>> [SISTEMA] Calibrando entorno acústico...")
-        with self.voice.microphone as source:
-            self.voice.recognizer.adjust_for_ambient_noise(source, duration=1)
-        self._avisar_si_el_umbral_es_bajo()
+        # Calibrar es cosa del motor de voz, que es quien sabe si el usuario
+        # fijó el umbral a mano. Antes se calibraba aquí y sin preguntar, y
+        # eso borraba el ajuste del Panel de Control en cada arranque.
+        self._informar_del_umbral(*self.voice.calibrar_entorno(segundos=1))
 
         threading.Thread(target=self._worker_comandos, daemon=True).start()
 
