@@ -7,7 +7,7 @@ from dotenv import set_key, find_dotenv, load_dotenv
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel,
     QSlider, QComboBox, QPushButton, QMessageBox, QFileDialog, QColorDialog,
-    QWidget, QLineEdit, QCheckBox, QSpinBox,
+    QWidget, QLineEdit, QCheckBox, QSpinBox, QTextEdit,
     QScrollArea, QStackedWidget, QFrame,
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QRectF, QPointF
@@ -15,6 +15,7 @@ from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 
 import kalix_console  # noqa: F401
 import kalix_paletas
+import kalix_personalidades
 import wake_word  # FASE 8.5: el catálogo de modelos de palabra clave
 from kalix_iconos import BotonIcono
 from config_manager import ConfigManager
@@ -582,7 +583,7 @@ class SettingsWindow(QDialog):
 
             QLabel {{ color: {texto}; font-family: {ui}; font-size: 12.5px; }}
             QCheckBox {{ color: {texto}; font-family: {ui}; font-size: 12.5px; spacing: 8px; }}
-            QComboBox, QLineEdit, QSpinBox {{
+            QComboBox, QLineEdit, QSpinBox, QTextEdit {{
                 background: {kalix_paletas.rgba(p['lienzo'], 0.55)};
                 color: {texto};
                 border: 1px solid rgba(255,255,255,0.12);
@@ -592,7 +593,7 @@ class SettingsWindow(QDialog):
                 font-size: 12.5px;
                 min-height: 20px;
             }}
-            QComboBox:focus, QLineEdit:focus, QSpinBox:focus {{
+            QComboBox:focus, QLineEdit:focus, QSpinBox:focus, QTextEdit:focus {{
                 border-color: {kalix_paletas.rgba(senal, 0.55)};
             }}
             QComboBox QAbstractItemView {{
@@ -973,6 +974,55 @@ class SettingsWindow(QDialog):
         tarjeta.agregar_bloque(self.check_fallback)
         layout.addWidget(tarjeta)
 
+        # ---------- personalidad ----------
+        # Va aquí arriba, antes de las claves: es lo que se cambia a
+        # menudo. Las claves se ponen una vez y no se vuelven a mirar.
+        tarjeta_pers = TarjetaAjustes("Personalidad")
+        self.combo_personalidad = QComboBox()
+        for personalidad in kalix_personalidades.listar():
+            self.combo_personalidad.addItem(personalidad.nombre, personalidad.id)
+        posicion = self.combo_personalidad.findData(
+            self.config.get("IA", "personalidad") or kalix_personalidades.ID_PREDETERMINADA)
+        if posicion >= 0:
+            self.combo_personalidad.setCurrentIndex(posicion)
+        tarjeta_pers.agregar_fila(
+            "Cómo suena",
+            "Cambia el tono, no lo que sabe hacer. Se aplica al instante.",
+            self.combo_personalidad,
+        )
+
+        self.lbl_personalidad = QLabel()
+        self.lbl_personalidad.setObjectName("AyudaAjuste")
+        self.lbl_personalidad.setWordWrap(True)
+        tarjeta_pers.agregar_bloque(self.lbl_personalidad)
+
+        self.texto_personalidad = QTextEdit()
+        self.texto_personalidad.setPlainText(self.config.get("IA", "personalidad_texto") or "")
+        self.texto_personalidad.setPlaceholderText(
+            "Describe cómo quieres que hable. Por ejemplo: hablas como un\n"
+            "controlador aéreo, frases cortas y cerradas, confirmas cada\n"
+            "orden antes de ejecutarla."
+        )
+        self.texto_personalidad.setFixedHeight(104)
+        self.contenedor_personalidad = tarjeta_pers.agregar_bloque(self.texto_personalidad)
+
+        # Acompaña siempre a la ranura personalizada, no es un aviso que se
+        # cierre: es la respuesta a "¿por qué mi personalidad no usa emojis
+        # si se lo he pedido?", y esa pregunta llega tarde, cuando el texto
+        # ya está escrito.
+        aviso = QLabel(
+            "Escribas lo que escribas, KALIX seguirá sin emojis, sin markdown y "
+            "sin presentarse: lo que dice se lee en voz alta y esas reglas no se "
+            "pueden desactivar."
+        )
+        aviso.setObjectName("AyudaAjuste")
+        aviso.setWordWrap(True)
+        self.aviso_personalidad = tarjeta_pers.agregar_bloque(aviso)
+
+        self.combo_personalidad.currentIndexChanged.connect(self._refrescar_personalidad)
+        self._refrescar_personalidad()
+        layout.addWidget(tarjeta_pers)
+
         # ---------- gemini ----------
         tarjeta_gemini = TarjetaAjustes("Gemini (Google)")
         self.input_gemini = QLineEdit()
@@ -999,13 +1049,29 @@ class SettingsWindow(QDialog):
         self.input_openrouter.setPlaceholderText("sk-or-v1-...")
         tarjeta_or.agregar_fila("Clave de API", "Da acceso a Claude, GPT y Llama con una sola clave.", self.input_openrouter)
 
+        modelo_or = QWidget()
+        modelo_or.setStyleSheet("background: transparent;")
+        caja_or = QHBoxLayout(modelo_or)
+        caja_or.setContentsMargins(0, 0, 0, 0)
+        caja_or.setSpacing(7)
         self.combo_modelo_openrouter = QComboBox()
         self.combo_modelo_openrouter.setEditable(True)
         self.combo_modelo_openrouter.addItems(self.MODELOS_OPENROUTER)
         self.combo_modelo_openrouter.setCurrentText(
             os.getenv("OPENROUTER_MODEL", "anthropic/claude-3.5-sonnet")
         )
-        tarjeta_or.agregar_fila("Modelo", "Se escribe tal cual lo pide OpenRouter.", self.combo_modelo_openrouter)
+        self.btn_gratuitos_openrouter = QPushButton("Gratuitos")
+        self.btn_gratuitos_openrouter.setFixedWidth(74)
+        self.btn_gratuitos_openrouter.setToolTip(
+            "Consultar el catálogo y quedarse solo con los que cuestan cero")
+        self.btn_gratuitos_openrouter.clicked.connect(self._detectar_modelos_gratuitos)
+        caja_or.addWidget(self.combo_modelo_openrouter, 1)
+        caja_or.addWidget(self.btn_gratuitos_openrouter)
+        tarjeta_or.agregar_fila(
+            "Modelo",
+            "Pulsa Gratuitos para ver los que no cobran. La lista se lee en vivo.",
+            modelo_or,
+        )
         layout.addWidget(tarjeta_or)
 
         # ---------- ollama ----------
@@ -1049,6 +1115,75 @@ class SettingsWindow(QDialog):
 
         layout.addStretch()
         return tab
+
+    def _refrescar_personalidad(self, *_):
+        """
+        Pone al día la línea de debajo del desplegable y enseña o esconde
+        la caja de texto.
+
+        La caja solo tiene sentido con "Personalizada" seleccionada. Si se
+        quedara siempre visible, un texto viejo ahí dentro parecería estar
+        en vigor cuando en realidad no se está usando.
+        """
+        personalidad = kalix_personalidades.obtener(self.combo_personalidad.currentData())
+        self.lbl_personalidad.setText(personalidad.resumen)
+
+        es_personalizada = personalidad.id == kalix_personalidades.ID_PERSONALIZADA
+        self.contenedor_personalidad.setVisible(es_personalizada)
+        self.aviso_personalidad.setVisible(es_personalizada)
+
+    def _detectar_modelos_gratuitos(self):
+        """
+        Llena el desplegable con los modelos de OpenRouter que cuestan cero.
+
+        La lista se pide en vivo al catálogo en vez de traerla escrita en
+        el código: los identificadores cambian, y una lista fija envejece
+        hasta ofrecer modelos que ya no existen — que es peor que no
+        ofrecer ninguno, porque el fallo aparece al preguntar, no al
+        elegir.
+
+        No hace falta clave para MIRAR el catálogo, solo para usarlo. Es a
+        propósito: así se puede ver qué hay gratis antes de decidir si
+        merece la pena darse de alta.
+        """
+        try:
+            from llm_router import LLMRouter
+            router = LLMRouter.__new__(LLMRouter)  # sin ChromaDB ni SDK: solo se consulta
+            router.openrouter_key = self.input_openrouter.text().strip()
+            modelos = router.listar_modelos_openrouter(solo_gratuitos=True)
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"No pude consultar a OpenRouter:\n{e}")
+            return
+
+        if not modelos:
+            QMessageBox.warning(
+                self, "OpenRouter",
+                "No pude leer el catálogo. Comprueba que hay conexión a internet."
+            )
+            return
+
+        actual = self.combo_modelo_openrouter.currentText()
+        self.combo_modelo_openrouter.clear()
+        self.combo_modelo_openrouter.addItems(modelos)
+        # La selección se conserva SIEMPRE, aunque el modelo que hubiera
+        # sea de pago. Antes, si no estaba en la lista, se quedaba el
+        # primero por orden alfabético: eso dejó a KALIX configurado con
+        # un modelo especializado en código sin que nadie lo eligiera, y
+        # el fallo no se ve al guardar sino al preguntar. El botón enseña
+        # opciones; elegir sigue siendo del Arquitecto.
+        self.combo_modelo_openrouter.setCurrentText(actual)
+
+        aviso = "" if self.input_openrouter.text().strip() else (
+            "\n\nTodavía te falta la clave de API: sin ella se pueden mirar, "
+            "pero no usar."
+        )
+        QMessageBox.information(
+            self, "OpenRouter",
+            f"{len(modelos)} modelos gratuitos ahora mismo. Elige uno en la lista:\n\n• "
+            + "\n• ".join(modelos[:15])
+            + ("\n• ..." if len(modelos) > 15 else "")
+            + aviso
+        )
 
     def _detectar_modelos_ollama(self):
         """Consulta al servidor de Ollama qué modelos hay descargados."""
@@ -1854,6 +1989,14 @@ class SettingsWindow(QDialog):
         self.check_historial.setChecked(ia["save_history"])
         self.spin_memoria.setValue(ia["memory_top_k"])
 
+        posicion = self.combo_personalidad.findData(ia["personalidad"])
+        if posicion >= 0:
+            self.combo_personalidad.setCurrentIndex(posicion)
+        # El texto personalizado NO se borra, por la misma razón que no
+        # se borran las claves de API: restablecer el tono es un clic,
+        # y volver a escribir el prompt que costó una tarde no lo es.
+        self._refrescar_personalidad()
+
         # Los modelos vuelven al recomendado; las CLAVES se conservan a
         # propósito (recuperarlas implica entrar a cada portal y regenerarlas).
         self.combo_modelo_gemini.setCurrentText(self.MODELOS_GEMINI[0])
@@ -1978,6 +2121,12 @@ class SettingsWindow(QDialog):
                 "auto_fallback": self.check_fallback.isChecked(),
                 "save_history": self.check_historial.isChecked(),
                 "memory_top_k": self.spin_memoria.value(),
+                # FASE 8.6. No entra en _snapshot_reinicio(): el router
+                # la aplica en caliente desde _aplicar_en_caliente().
+                # El texto se guarda aunque esté seleccionada otra
+                # personalidad, para no perderlo al ir y volver.
+                "personalidad": self.combo_personalidad.currentData(),
+                "personalidad_texto": self.texto_personalidad.toPlainText().strip(),
             },
             "Automation": {
                 "confirm_destructive": self.check_confirmar.isChecked(),
@@ -2110,6 +2259,17 @@ class SettingsWindow(QDialog):
                 aplicados.append("voz")
             except Exception as e:
                 print(f"[SETTINGS] ⚠️ Voz no aplicada en caliente: {e}")
+
+        # Personalidad (FASE 8.6). El router relee la configuración y, si
+        # hace falta, rehace la sesión de Gemini. Solo se anuncia si cambió
+        # de verdad: decir "aplicado: personalidad" cada vez que se guarda
+        # cualquier cosa acaba significando nada.
+        if neural is not None and hasattr(neural, "brain"):
+            try:
+                if neural.brain.aplicar_personalidad(self.config):
+                    aplicados.append("personalidad")
+            except Exception as e:
+                print(f"[SETTINGS] ⚠️ Personalidad no aplicada en caliente: {e}")
 
         # Carpeta de descargas
         if neural is not None and hasattr(neural, "media_downloader"):

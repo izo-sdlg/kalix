@@ -30,6 +30,8 @@ class RouterFalso(LLMRouter):
         self.disponibles = set(disponibles)
         self.llamados = []                # a quién se llamó, en orden
         self.default_provider = "gemini"
+        self.ultimo_proveedor = None
+        self._limitados_hasta = {}        # cuarentena tras un límite
 
     def proveedor_disponible(self, provider):
         return provider in self.disponibles
@@ -184,3 +186,170 @@ class TestClasificacionDeFallos:
         fallo = LLMRouter._clasificar_fallo(
             Exception("429: your api key exceeded its quota"), "gemini")
         assert isinstance(fallo, LimiteExcedido)
+
+
+class TestModelosGratuitosDeOpenRouter:
+    """
+    El filtro del botón "Gratuitos" del Panel de Control.
+
+    Nace de que Gemini agotara su cuota gratuita de 20 peticiones al día y
+    hubiera que buscarle a KALIX un segundo cerebro que no cobrara. La
+    lista se lee del catálogo en vivo porque los identificadores caducan.
+    """
+
+    def test_gratuito_es_el_que_cuesta_cero(self):
+        assert LLMRouter._es_gratuito({"pricing": {"prompt": "0", "completion": "0"}})
+
+    def test_de_pago_es_el_que_cobra_algo(self):
+        assert not LLMRouter._es_gratuito(
+            {"pricing": {"prompt": "0", "completion": "0.0000002"}})
+
+    @pytest.mark.parametrize("modelo", [
+        {},                                    # sin bloque de precios
+        {"pricing": {}},                       # vacío
+        {"pricing": {"prompt": "0"}},          # incompleto
+        {"pricing": {"prompt": "gratis", "completion": "0"}},  # no numérico
+    ])
+    def test_ante_la_duda_no_promete_gratis(self, modelo):
+        """
+        Un modelo colado en la lista de gratuitos se descubre en la
+        factura; uno excluido de más, pulsando otra vez. No es simétrico.
+        """
+        assert not LLMRouter._es_gratuito(modelo)
+
+    def test_un_generador_de_musica_no_es_un_cerebro(self):
+        """
+        El caso real que obligó a mirar la modalidad: los modelos lyria de
+        Google declaran prompt y completion a cero -se cobran por segundo
+        de audio- y pasaban el filtro del precio. Elegir uno como cerebro
+        de KALIX falla en la primera pregunta.
+        """
+        lyria = {"pricing": {"prompt": "0", "completion": "0"},
+                 "architecture": {"output_modalities": ["text", "audio"]}}
+        assert LLMRouter._es_gratuito(lyria)          # el precio no lo delata
+        assert not LLMRouter._responde_con_texto(lyria)  # la modalidad sí
+
+    def test_un_modelo_de_texto_pasa(self):
+        assert LLMRouter._responde_con_texto(
+            {"architecture": {"output_modalities": ["text"]}})
+
+    def test_sin_dato_de_modalidad_no_se_descarta_a_ciegas(self):
+        """Un catálogo que deje de traer el campo no puede vaciar la lista."""
+        assert LLMRouter._responde_con_texto({})
+        assert LLMRouter._responde_con_texto({"architecture": {}})
+
+
+class TestRescateAntesDeBajarALocal:
+    """
+    El salto de nube a local es el más caro de la cadena: se pasa de un
+    modelo de decenas de miles de millones de parámetros a uno de tres,
+    que obedece la personalidad a medias y se nota en cada frase.
+
+    Y muchos límites son de segundos: los modelos gratuitos de OpenRouter
+    comparten pozo entre todos sus usuarios y contestan "temporarily
+    rate-limited upstream, retry shortly". Antes, con Ollama levantado
+    -que lo está siempre-, ese 429 pasajero mandaba la pregunta a phi3 sin
+    esperar los cinco segundos que la habrían salvado.
+    """
+
+    def test_espera_y_reintenta_la_nube_antes_de_caer_a_lo_local(self):
+        intentos = {"n": 0}
+
+        class RouterCongestionado(RouterFalso):
+            def _despachar(self, provider, prompt, model):
+                self.llamados.append(provider)
+                if provider == "openrouter":
+                    intentos["n"] += 1
+                    if intentos["n"] == 1:
+                        raise LimiteExcedido("pozo compartido", "openrouter")
+                    return "el modelo grande, a la segunda"
+                if provider == "gemini":
+                    raise LimiteExcedido("cuota diaria", "gemini")
+                return "phi3 respondiendo peor"
+
+        router = RouterCongestionado({})
+        assert router.generate("hola") == "el modelo grande, a la segunda"
+        assert router.ultimo_proveedor == "openrouter"
+        assert "ollama" not in router.llamados
+
+    def test_si_la_nube_sigue_caida_se_responde_igual_desde_local(self):
+        """Callar no es una opción: se intenta el rescate y, si no, phi3."""
+        router = RouterFalso({
+            "gemini": LimiteExcedido("cuota diaria", "gemini"),
+            "openrouter": LimiteExcedido("pozo compartido", "openrouter"),
+            "ollama": "phi3 al rescate",
+        })
+        assert router.generate("hola") == "phi3 al rescate"
+        assert router.ultimo_proveedor == "ollama"
+
+    def test_con_otra_nube_disponible_no_espera(self):
+        """
+        La espera es solo para no caer a local. Si queda otra nube, cambiar
+        de proveedor es instantáneo y dormir no.
+        """
+        router = RouterFalso({
+            "gemini": LimiteExcedido("cuota", "gemini"),
+            "openrouter": "respondo yo, sin esperas",
+        })
+        assert router.generate("hola") == "respondo yo, sin esperas"
+        assert router.llamados == ["gemini", "openrouter"]
+
+    def test_un_fallo_que_no_es_limite_no_merece_espera(self):
+        """Sin clave o caído, reintentar da exactamente lo mismo."""
+        router = RouterFalso({
+            "gemini": SinCredenciales("sin clave", "gemini"),
+            "openrouter": ErrorProveedor("respuesta rara", "openrouter"),
+            "ollama": "phi3",
+        })
+        assert router.generate("hola") == "phi3"
+        assert router.llamados == ["gemini", "openrouter", "ollama"]
+
+
+class TestCuarentenaTrasUnLimite:
+    """
+    Los dos límites que existen se ven igual desde fuera y piden lo
+    contrario: la congestión pasajera se cura esperando, la cuota diaria
+    agotada no se cura nunca. Averiguar cuál es cuesta un intento; la
+    cuarentena hace que se pague una vez y no en cada pregunta del día.
+    """
+
+    def _router_sin_nube(self):
+        return RouterFalso({
+            "gemini": LimiteExcedido("cuota diaria agotada", "gemini"),
+            "ollama": "phi3",
+        }, disponibles=("gemini", "ollama"))
+
+    def test_el_primer_fallo_se_paga_una_vez(self):
+        router = self._router_sin_nube()
+        router.generate("hola")
+        # gemini, el reintento de gemini, y luego ollama
+        assert router.llamados == ["gemini", "gemini", "ollama"]
+
+    def test_la_segunda_pregunta_ya_no_espera(self):
+        """
+        Sin esto, con la cuota diaria agotada KALIX se quedaría callado
+        unos segundos antes de CADA respuesta durante el resto del día.
+        """
+        router = self._router_sin_nube()
+        router.generate("primera")
+        router.llamados.clear()
+
+        router.generate("segunda")
+        assert router.llamados == ["gemini", "ollama"]  # sin reintento
+
+    def test_un_reintento_que_funciona_levanta_la_cuarentena(self):
+        intentos = {"n": 0}
+
+        class RouterQueSeRecupera(RouterFalso):
+            def _despachar(self, provider, prompt, model):
+                self.llamados.append(provider)
+                if provider != "gemini":
+                    return "phi3"
+                intentos["n"] += 1
+                if intentos["n"] == 1:
+                    raise LimiteExcedido("congestión", "gemini")
+                return "gemini recuperado"
+
+        router = RouterQueSeRecupera({}, disponibles=("gemini", "ollama"))
+        assert router.generate("hola") == "gemini recuperado"
+        assert router._limitados_hasta == {}

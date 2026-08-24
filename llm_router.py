@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 from kalix_memory import MemoryBank  # <--- El Hipocampo
 
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
+import kalix_personalidades
 
 # Cargar las variables secretas del archivo .env
 load_dotenv()
@@ -67,29 +68,18 @@ class ErrorProveedor(ErrorLLM):
     """Cualquier otro fallo: respuesta rara, error interno del servicio."""
 
 
-#: Quién es KALIX cuando contesta.
+#: Quién es KALIX cuando contesta, si nadie ha elegido nada.
 #:
-#: Hasta ahora no existía: a los tres proveedores se les mandaba la
-#: pregunta pelada. Lo único que veía el modelo con algo de contexto era la
-#: inyección de recuerdos, escrita como un diálogo ajeno ("El usuario
-#: preguntó... KALIX respondió..."), así que el modelo copiaba ese formato
-#: y empezaba sus respuestas presentándose. Y como nadie le había dicho que
-#: lo que escribe se va a LEER EN VOZ ALTA, contestaba con markdown, listas
-#: numeradas y emojis, que el motor de voz pronuncia uno por uno.
-PERSONALIDAD = """Eres KALIX, el asistente personal de escritorio del usuario, al que llamas "Arquitecto".
-
-Todo lo que escribes se convierte en voz y se reproduce por los altavoces. Por eso:
-
-- No empieces nunca con tu nombre ni te presentes. No escribas "KALIX:" ni nada
-  parecido delante de la respuesta: se oiría en alto.
-- Nada de emojis, markdown, asteriscos, almohadillas ni viñetas. El motor de voz
-  los lee literalmente. Escribe en prosa, como quien habla.
-- Si tienes que enumerar, hazlo hablando: "primero..., luego..., y por último...".
-- Sé breve. Dos o tres frases salvo que te pidan detalle: una parrafada tarda
-  minutos en escucharse y no se puede releer.
-- Español natural y directo, sin fórmulas de cortesía de relleno.
-- Si no sabes algo, dilo en una frase y ya.
-"""
+#: Antes esto era EL prompt: un texto fijo aquí dentro. Ahora el texto lo
+#: arma kalix_personalidades a partir de la personalidad elegida en el
+#: Panel de Control, y cada router lleva la suya en `self.personalidad`.
+#:
+#: La constante se queda porque hay código y tests que la importan, y
+#: porque sigue siendo la respuesta correcta a "¿qué se manda cuando no
+#: hay configuración?": los tres proveedores necesitan un prompt de
+#: sistema aunque el router se haya creado sin Panel, como hacen
+#: verify_env.py y el detector de modelos de Ollama.
+PERSONALIDAD = kalix_personalidades.construir()
 
 
 class LLMRouter:
@@ -120,6 +110,12 @@ class LLMRouter:
     #: responde por voz: más de unos segundos callado y el usuario se va.
     ESPERA_MAXIMA = 5
 
+    #: Cuánto se deja en paz a un proveedor cuyo reintento tampoco
+    #: funcionó. Ni tan corto que se pague la espera cada dos por tres
+    #: con una cuota diaria agotada, ni tan largo que no se note cuando
+    #: de verdad se recupera. Quince minutos.
+    CUARENTENA_LIMITE = 15 * 60
+
     def __init__(self, config=None):
         # El Panel de Control es opcional a propósito: los tests y las
         # herramientas de línea de comandos crean el router sin él.
@@ -141,8 +137,27 @@ class LLMRouter:
         self.client_gemini = None
         self.chat_session = None
 
+        # Quién es KALIX al contestar. Se resuelve ANTES de _init_gemini()
+        # porque Gemini hornea el prompt de sistema al crear la sesión.
+        self.personalidad_nombre, self.personalidad = self._cargar_personalidad()
+        # Se anuncia al arrancar: es la única forma de saber, sin abrir
+        # el Panel, con qué personalidad se lanzó ESTE proceso. Un JSON
+        # cambiado después de arrancar no dice nada de lo que hay vivo.
+        print(f"[LLM ROUTER] 🎭 Personalidad: {self.personalidad_nombre}")
+
         # 🧠 Memoria a Largo Plazo (compartida por todos los proveedores)
         self.memory = MemoryBank()
+
+        #: Quién contestó de verdad la última vez. NO es lo mismo que el
+        #: proveedor pedido: si Gemini agota la cuota, la cadena de
+        #: respaldo entrega la respuesta a Ollama sin que nadie se entere.
+        #: Sin esto, la interfaz nombra al que se pidió y el usuario juzga
+        #: a un modelo por lo que escribió otro.
+        self.ultimo_proveedor = None
+
+        #: proveedor -> instante a partir del cual vuelve a merecer la
+        #: pena reintentarle tras un límite. Ver _reintentar_limitados().
+        self._limitados_hasta = {}
 
         # Historial corto para proveedores sin sesión propia (OpenRouter).
         # Gemini ya mantiene la suya en chat_session.
@@ -164,6 +179,112 @@ class LLMRouter:
             return "ollama"
         return "gemini"
 
+    # ==========================================================
+    # 🎭 PERSONALIDAD
+    # ==========================================================
+    def _cargar_personalidad(self):
+        """
+        Arma el prompt de sistema con lo que diga el Panel de Control.
+
+        Devuelve (nombre, prompt). El nombre no es adorno: sin él, "¿qué
+        personalidad tiene puesta ahora mismo el proceso que está
+        hablando?" no se puede contestar mirando la pantalla, y esa es
+        justo la pregunta que hay que poder responder cuando alguien dice
+        que no nota el cambio. El texto del prompt no sirve para eso: son
+        mil caracteres y no se lee de un vistazo.
+
+        Sin Panel (tests, verify_env.py, el botón "Detectar" de Ollama) se
+        usa la de casa. Cualquier fallo leyendo la configuración cae a lo
+        mismo: quedarse sin prompt de sistema es peor que quedarse sin la
+        personalidad elegida.
+        """
+        if self.config is None:
+            elegida, texto = None, ""
+        else:
+            try:
+                elegida = self.config.get("IA", "personalidad")
+                texto = self.config.get("IA", "personalidad_texto") or ""
+            except Exception as e:
+                print(f"[LLM ROUTER] ⚠️ No pude leer la personalidad: {e}")
+                elegida, texto = None, ""
+
+        return (kalix_personalidades.obtener(elegida).nombre,
+                kalix_personalidades.construir(elegida, texto))
+
+    def aplicar_personalidad(self, config=None):
+        """
+        Relee la personalidad y la pone en vigor sin reiniciar KALIX.
+
+        El `config` se recibe como argumento, igual que en
+        VoiceEngine.aplicar_config(), y NO es un detalle opcional: el
+        Panel de Control construye su propio ConfigManager, así que el
+        que tiene el router es otro objeto distinto que sigue con los
+        valores de cuando arrancó KALIX. Releyendo el de casa, esto no
+        veía ningún cambio nunca y devolvía False: se guardaba la
+        personalidad nueva en el JSON y KALIX seguía hablando igual hasta
+        el siguiente arranque.
+
+        OpenRouter y Ollama no necesitan nada más: mandan el prompt de
+        sistema en cada petición, así que con cambiar el atributo ya está.
+        Gemini sí, porque el `system_instruction` se hornea al crear la
+        sesión y no se puede tocar después: hay que rehacerla.
+
+        Rehacerla cuesta el historial de la conversación, y eso se nota
+        -KALIX deja de saber de qué se estaba hablando-, así que se
+        intenta trasplantar. Si el SDK no deja, se pierde el hilo pero la
+        personalidad entra: el orden de preferencia es ese, porque el
+        usuario acaba de pedir el cambio y lo va a comprobar hablando.
+
+        Devuelve True si la personalidad cambió de verdad.
+        """
+        if config is not None:
+            self.config = config
+
+        nombre, nueva = self._cargar_personalidad()
+        if nueva == self.personalidad:
+            return False
+
+        self.personalidad_nombre, self.personalidad = nombre, nueva
+        print(f"[LLM ROUTER] 🎭 Personalidad ahora: {nombre}")
+        if self.chat_session is not None:
+            self._rehacer_sesion_gemini()
+        return True
+
+    def _rehacer_sesion_gemini(self):
+        """Recrea la sesión de Gemini con la personalidad actual, salvando el historial."""
+        try:
+            historial = list(self.chat_session.get_history())
+        except Exception:
+            historial = []
+
+        try:
+            from google.genai import types
+
+            self.chat_session = self.client_gemini.chats.create(
+                model=self._modelo_gemini(),
+                config=types.GenerateContentConfig(
+                    system_instruction=self.personalidad),
+                history=historial,
+            )
+        except Exception as e:
+            # Si ni siquiera se pudo recrear, se deja la sesión vieja: habla
+            # con la personalidad anterior, pero habla. Perderla dejaría a
+            # Gemini fuera de juego hasta el próximo arranque.
+            print(f"[LLM ROUTER] ⚠️ No pude aplicar la personalidad en Gemini: {e}")
+
+    def _modelo_gemini(self):
+        """
+        Con qué modelo se habla con Gemini.
+
+        DEFAULT_MODEL puede apuntar a otro proveedor -el usuario eligió
+        Ollama y ahí pone "phi3:latest"-, y aun así la cadena de
+        respaldo puede acabar en Gemini. En ese caso hace falta un
+        modelo de Gemini válido, no el nombre que había escrito.
+        """
+        if self.default_model.startswith("gemini"):
+            return self.default_model
+        return "gemini-2.5-flash"
+
     def _init_gemini(self):
         """Arranca el cliente de Gemini si hay clave válida. Nunca lanza excepción."""
         if not _GENAI_DISPONIBLE:
@@ -174,15 +295,14 @@ class LLMRouter:
             from google.genai import types
 
             self.client_gemini = genai.Client(api_key=self.gemini_key)
-            modelo_chat = self.default_model if self.default_model.startswith("gemini") else "gemini-2.5-flash"
             self.chat_session = self.client_gemini.chats.create(
-                model=modelo_chat,
+                model=self._modelo_gemini(),
                 # La personalidad va como system_instruction y no como primer
                 # mensaje del historial: así no se diluye a medida que la
                 # conversación crece ni se la puede llevar por delante un
                 # recorte de historial.
                 config=types.GenerateContentConfig(
-                    system_instruction=PERSONALIDAD),
+                    system_instruction=self.personalidad),
             )
         except Exception as e:
             print(f"[LLM ROUTER] ⚠️ No pude inicializar Gemini: {e}")
@@ -283,7 +403,7 @@ class LLMRouter:
         try:
             from PIL import Image
             img = Image.open(image_path)
-            modelo_vision = self.default_model if self.default_model.startswith("gemini") else "gemini-2.5-flash"
+            modelo_vision = self._modelo_gemini()
             respuesta = self.client_gemini.models.generate_content(
                 model=modelo_vision,
                 contents=[prompt, img]
@@ -314,7 +434,7 @@ class LLMRouter:
         # La personalidad se antepone en CADA petición y no se guarda en el
         # historial: si viviera dentro, el recorte a 8 turnos acabaría
         # tirándola y KALIX volvería a responder con emojis a media charla.
-        mensajes = [{"role": "system", "content": PERSONALIDAD}]
+        mensajes = [{"role": "system", "content": self.personalidad}]
         mensajes += list(self._historial_openrouter[-8:])
         mensajes.append({"role": "user", "content": prompt_enriquecido})
 
@@ -372,21 +492,75 @@ class LLMRouter:
         except (TypeError, ValueError):
             return None
 
-    def listar_modelos_openrouter(self):
-        """Devuelve los IDs de modelos disponibles en OpenRouter (para el Panel de Control)."""
-        if not self.openrouter_key:
-            return []
+    @staticmethod
+    def _es_gratuito(modelo):
+        """
+        ¿Este modelo de OpenRouter cuesta cero?
+
+        Se mira el PRECIO, no el sufijo ":free" del identificador. El
+        sufijo es una convención de nombres: hoy acierta, pero el día que
+        OpenRouter renombre algo, filtrar por texto deja fuera modelos
+        gratis o -peor- cuela uno de pago en una lista que promete que no
+        lo es. El precio es el dato que de verdad responde la pregunta.
+
+        Los precios llegan como cadenas ("0", "0.0000002"). Si el campo
+        falta o no es un número, se considera de pago: ante la duda, no
+        se promete gratis.
+        """
+        precios = modelo.get("pricing") or {}
+        try:
+            return all(float(precios[concepto]) == 0
+                       for concepto in ("prompt", "completion"))
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _responde_con_texto(modelo):
+        """
+        ¿Sirve como cerebro de KALIX, o produce otra cosa?
+
+        Hace falta porque el precio no basta para distinguirlos: los
+        modelos de música de Google (lyria) declaran prompt y completion a
+        cero -se cobran por segundo de audio, no por token- y se colaban en
+        la lista de gratuitos. Ofrecer un generador de música como cerebro
+        es una trampa: se elige, y falla en la primera pregunta.
+
+        Se exige que la salida sea SOLO texto. Un modelo que además emite
+        audio o imágenes puede funcionar, pero el router no sabe qué hacer
+        con eso y no es lo que se está eligiendo aquí.
+        """
+        arquitectura = modelo.get("architecture") or {}
+        salidas = arquitectura.get("output_modalities")
+        if not salidas:
+            return True  # sin dato: no se descarta a ciegas
+        return list(salidas) == ["text"]
+
+    def listar_modelos_openrouter(self, solo_gratuitos=False):
+        """
+        Devuelve los IDs de modelos de OpenRouter (para el Panel de Control).
+
+        No exige clave a propósito: el catálogo es público, y poder mirar
+        qué modelos gratuitos hay ANTES de darse de alta es justo lo que
+        se necesita para decidir si merece la pena hacerlo.
+        """
+        cabeceras = ({"Authorization": f"Bearer {self.openrouter_key}"}
+                     if self.openrouter_key else {})
         try:
             res = requests.get(
                 "https://openrouter.ai/api/v1/models",
-                headers={"Authorization": f"Bearer {self.openrouter_key}"},
+                headers=cabeceras,
                 timeout=15,
             )
             if res.status_code != 200:
                 return []
-            return sorted(m.get("id", "") for m in res.json().get("data", []) if m.get("id"))
+            modelos = res.json().get("data", [])
         except Exception:
             return []
+
+        if solo_gratuitos:
+            modelos = [m for m in modelos
+                       if self._es_gratuito(m) and self._responde_con_texto(m)]
+        return sorted(m.get("id", "") for m in modelos if m.get("id"))
 
     # ==========================================================
     # 🖥️ PROVEEDOR 3: OLLAMA (local, sin internet)
@@ -401,7 +575,7 @@ class LLMRouter:
             res = requests.post(
                 f"{base_url}/api/generate",
                 json={"model": modelo, "prompt": prompt_enriquecido,
-                      "system": PERSONALIDAD, "stream": False},
+                      "system": self.personalidad, "stream": False},
                 timeout=120,
             )
         except requests.exceptions.RequestException as e:
@@ -449,6 +623,7 @@ class LLMRouter:
 
         ultimo_error = None
         sin_red = False  # un proveedor de nube ya falló por falta de red
+        limitados = []   # proveedores de nube que dieron límite en esta llamada
 
         for candidato in orden:
             if sin_red and candidato not in self.PROVEEDORES_LOCALES:
@@ -458,11 +633,27 @@ class LLMRouter:
             if not self.proveedor_disponible(candidato):
                 continue
 
+            # A punto de bajar de la nube a lo local con algún proveedor de
+            # nube limitado. Ese salto es el más caro de toda la cadena: se
+            # pasa de un modelo de decenas de miles de millones de
+            # parámetros a uno de tres, que obedece la personalidad a medias
+            # y se nota en cada frase. Y muchos límites duran segundos: los
+            # modelos gratuitos de OpenRouter comparten pozo entre todos sus
+            # usuarios y devuelven "temporarily rate-limited, retry shortly".
+            # Vale más callar unos segundos que responder peor.
+            if candidato in self.PROVEEDORES_LOCALES and limitados:
+                rescate = self._reintentar_limitados(limitados, prompt, model)
+                limitados = []  # ya se intentó; no repetirlo con otro local
+                if rescate is not None:
+                    return rescate
+
             try:
                 # El modelo pedido pertenece al proveedor original; a los
                 # alternativos se les deja elegir el suyo.
-                return self._despachar(
+                respuesta = self._despachar(
                     candidato, prompt, model if candidato == elegido else None)
+                self.ultimo_proveedor = candidato
+                return respuesta
 
             except SinCredenciales as e:
                 # Sin clave no hay nada que reintentar: al siguiente, y sin
@@ -481,6 +672,8 @@ class LLMRouter:
 
             except LimiteExcedido as e:
                 ultimo_error = e
+                if candidato not in self.PROVEEDORES_LOCALES:
+                    limitados.append(e)
                 print(f"[LLM ROUTER] ⏳ '{candidato}' con la cuota agotada. Siguiente...")
 
             except ErrorProveedor as e:
@@ -491,7 +684,7 @@ class LLMRouter:
         # recurrir, esperar y reintentar una vez sí tiene sentido. Es el
         # único caso: en los demás, insistir da el mismo resultado.
         if isinstance(ultimo_error, LimiteExcedido):
-            reintento = self._reintentar_tras_limite(ultimo_error, prompt, model)
+            reintento = self._reintentar_limitados([ultimo_error], prompt, model)
             if reintento is not None:
                 return reintento
 
@@ -505,16 +698,42 @@ class LLMRouter:
             f"Ninguno de estos proveedores está configurado: {', '.join(orden)}. "
             f"Añade una clave en el Panel de Control o levanta Ollama.")
 
-    def _reintentar_tras_limite(self, error, prompt, model):
-        """Un único reintento, con la espera que pidió el servidor (o 3 s)."""
-        espera = min(error.espera or 3, self.ESPERA_MAXIMA)
-        print(f"[LLM ROUTER] ⏳ Reintentando '{error.proveedor}' en {espera}s...")
-        time.sleep(espera)
-        try:
-            return self._despachar(error.proveedor, prompt, model)
-        except ErrorLLM as e:
-            print(f"[LLM ROUTER] ⏳ El reintento tampoco funcionó: {e}")
-            return None
+    def _reintentar_limitados(self, errores, prompt, model):
+        """
+        Reintenta una vez a los que dieron límite. Devuelve texto o None.
+
+        Los dos límites que existen piden lo contrario y desde fuera se ven
+        igual, así que no se pueden distinguir mirando el error: la
+        congestión pasajera del pozo compartido se arregla esperando unos
+        segundos, y una cuota diaria agotada no se arregla esperando nunca.
+        Ni la cabecera Retry-After ni el cuerpo del 429 llegan de forma
+        fiable, así que averiguarlo cuesta un intento.
+
+        De ahí la cuarentena: se paga ese intento UNA vez y, si tampoco
+        entonces, se deja de molestar a ese proveedor un rato. Sin ella,
+        con la cuota diaria agotada KALIX se quedaría callado unos segundos
+        antes de CADA respuesta durante el resto del día, a cambio de nada.
+        """
+        for error in errores:
+            proveedor = error.proveedor
+            if time.monotonic() < self._limitados_hasta.get(proveedor, 0):
+                # Ya se comprobó hace poco que su límite no era pasajero.
+                continue
+
+            espera = min(error.espera or 3, self.ESPERA_MAXIMA)
+            print(f"[LLM ROUTER] ⏳ Reintentando '{proveedor}' en {espera}s...")
+            time.sleep(espera)
+            try:
+                respuesta = self._despachar(proveedor, prompt, model)
+                self.ultimo_proveedor = proveedor
+                self._limitados_hasta.pop(proveedor, None)
+                return respuesta
+            except ErrorLLM as e:
+                self._limitados_hasta[proveedor] = (
+                    time.monotonic() + self.CUARENTENA_LIMITE)
+                print(f"[LLM ROUTER] ⏳ El reintento de '{proveedor}' tampoco "
+                      f"funcionó: {e}")
+        return None
 
     #: "KALIX:", "KALIX,", "Kalix -" al principio de una respuesta.
     #: La personalidad ya se lo pide, pero un modelo pequeño (Ollama con

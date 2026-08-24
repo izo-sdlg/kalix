@@ -109,6 +109,16 @@ class ConfigManager:
                 "auto_fallback": True,  # si el proveedor principal falla, probar los otros
                 "save_history": True,   # guardar conversaciones en la memoria vectorial
                 "memory_top_k": 2,      # cuántos recuerdos inyectar por consulta
+
+                # FASE 8.6 - Cómo suena KALIX al contestar.
+                # Los ids salen de kalix_personalidades.PERSONALIDADES:
+                # kalix | seca | mentor | tecnica | cercana | personalizada.
+                # "kalix" es el de siempre, así que una instalación que
+                # nunca toque esto no nota que esta función existe.
+                "personalidad": "kalix",
+                # Solo se usa con personalidad="personalizada". Vacío
+                # equivale a no haber elegido nada: se cae a "kalix".
+                "personalidad_texto": "",
             },
             "Automation": {
                 "confirm_destructive": True,  # pedir confirmación en apagar/borrar/etc

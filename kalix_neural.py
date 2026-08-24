@@ -196,6 +196,10 @@ class NeuralThread(QThread):
 
         self.voice = VoiceEngine(config=self.config)  # FASE 3: voz configurable
         self.brain = LLMRouter(config=self.config)  # lee IA/memory_top_k
+        #: Qué cerebro de respaldo está contestando en lugar del que se
+        #: pidió, o None si responde el titular. Es lo que evita repetir
+        #: el aviso de voz en cada respuesta. Ver _aviso_de_cerebro().
+        self._cerebro_degradado = None
         self.manos = SystemController()
 
         self.dev_agent = DevAgent(
@@ -3158,6 +3162,59 @@ class NeuralThread(QThread):
         return any(normalizado == frase or normalizado.startswith(frase + " ")
                    for frase in cls.FRASES_DE_APAGADO)
 
+    #: Cómo se nombra a cada cerebro en voz alta. "ollama" dicho tal cual
+    #: no le dice nada a nadie; lo que importa no es la marca sino que es
+    #: el de casa y rinde menos.
+    CEREBROS_EN_VOZ = {
+        "gemini": "Gemini",
+        "openrouter": "OpenRouter",
+        "ollama": "el cerebro local",
+    }
+
+    def _aviso_de_cerebro(self, pedido, respondio):
+        """
+        Qué decir cuando NO contesta el cerebro que se pidió.
+
+        Devuelve "" cuando no hay nada que anunciar, que es casi siempre.
+
+        La regla es avisar en los CAMBIOS, no en cada respuesta. Una cuota
+        agotada dura hasta el día siguiente: con decenas de preguntas por
+        medio, repetir el aviso en todas convierte algo útil en un castigo,
+        y el usuario aprende a ignorarlo justo antes de la vez que
+        importaba. Se avisa al caer y se avisa al volver.
+
+        El aviso de vuelta no es cortesía: sin él, quien oyó "te responde
+        el cerebro local" no tiene forma de saber cuándo dejó de ser
+        verdad, y sigue desconfiando de respuestas que ya son buenas.
+        """
+        if not respondio:
+            return ""
+
+        if respondio == pedido:
+            if self._cerebro_degradado is None:
+                return ""
+            self._cerebro_degradado = None
+            return (f"{self.CEREBROS_EN_VOZ.get(pedido, pedido)} vuelve a "
+                    f"responder con normalidad.")
+
+        if self._cerebro_degradado == respondio:
+            return ""  # ya se avisó de este mismo salto
+        self._cerebro_degradado = respondio
+
+        nombre_pedido = self.CEREBROS_EN_VOZ.get(pedido, pedido)
+        nombre_real = self.CEREBROS_EN_VOZ.get(respondio, respondio)
+
+        locales = getattr(self.brain, "PROVEEDORES_LOCALES", frozenset())
+        if respondio in locales:
+            # El salto de nube a local es el que de verdad se nota, y es
+            # el que explica por qué de repente responde peor.
+            return (f"Aviso: {nombre_pedido} no ha podido responder, así que "
+                    f"a partir de ahora te contesta {nombre_real}. Es más "
+                    f"limitado, y la personalidad que elegiste se va a notar "
+                    f"menos. Suele ser la cuota diaria agotada.")
+        return (f"Aviso: {nombre_pedido} no ha podido responder, "
+                f"te contesta {nombre_real}.")
+
     def _chat_con_ia(self, texto):
         """
         Conversación libre: lo que ninguna intención reclama.
@@ -3166,8 +3223,14 @@ class NeuralThread(QThread):
         Panel de Control, con respaldo automático a los demás si falla.
         """
         proveedor = self.config.get("IA", "provider") or "gemini"
+        # La personalidad se nombra aquí, en cada respuesta, y no solo
+        # al arrancar: es lo que permite comprobar de un vistazo si el
+        # cambio hecho en el Panel llegó de verdad al proceso que está
+        # hablando, en vez de deducirlo del tono -que es justo lo que
+        # no se puede juzgar a ojo.
+        personalidad = getattr(self.brain, "personalidad_nombre", "?")
         self.terminal_signal.emit(
-            f">>> [SISTEMA] Procesando con IA ({proveedor})...")
+            f">>> [SISTEMA] Procesando con IA ({proveedor} | {personalidad})...")
         try:
             with self._pensando_con_ia() as turno:
                 respuesta = self.brain.generate(
@@ -3190,11 +3253,23 @@ class NeuralThread(QThread):
                       f"(llegó tarde).")
                 return
 
+            # Quién contestó DE VERDAD. Si Gemini agota su cuota diaria,
+            # la cadena de respaldo entrega la pregunta a Ollama y la
+            # respuesta llega igual: sin error y, hasta ahora, sin aviso.
+            # Se acababa juzgando a un modelo por lo que escribió otro
+            # mucho más pequeño, que además obedece la personalidad a
+            # medias.
+            respondio = getattr(self.brain, "ultimo_proveedor", None)
+            aviso = self._aviso_de_cerebro(proveedor, respondio)
+            if aviso:
+                self.terminal_signal.emit(f">>> [SISTEMA] ⚠️ {aviso}")
+
             # Ya no se limpia el markdown aquí: de eso se encarga el motor
             # de voz, que es quien sabe qué se lee mal. Lo que se escribe en
             # la consola conserva el formato tal cual llegó.
             limpio = respuesta
-            self._responder(f"[KALIX]: {respuesta}")
+            self._responder(f"[KALIX]: {respuesta}",
+                            texto_voz=f"{aviso} {respuesta}" if aviso else None)
 
             # FASE 5.1: el turno se archiva en la memoria vectorial para que
             # KALIX recuerde de qué se habló en sesiones anteriores. En un
