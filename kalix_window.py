@@ -11,7 +11,8 @@ from PyQt6.QtWidgets import (
     QSystemTrayIcon, QMenu # <--- NUEVO: Para el Modo Fantasma
 )
 from PyQt6.QtGui import (
-    QAction, QPixmap, QPainter, QColor, QRadialGradient
+    QAction, QPixmap, QPainter, QColor, QRadialGradient,
+    QShortcut, QKeySequence
 )
 from PyQt6.QtCore import (
     Qt, QTimer, QRect, QPropertyAnimation, QEasingCurve, pyqtSignal
@@ -27,7 +28,7 @@ from kalix_iconos import BotonIcono
 import kalix_paletas
 from config_manager import ConfigManager
 from kalix_heart import SystemMonitor
-from kalix_neural import NeuralThread
+from kalix_neural import NeuralThread, Estado
 from kalix_scan_ip import NetworkScanner
 from kalix_settings import SettingsWindow
 from kalix_scheduler import KalixScheduler
@@ -179,6 +180,7 @@ class KalixWindow(QMainWindow):
         self.motor_macros = MacroEngine()
         self._start_scheduler()
         self._arrancar_atajo_de_emergencia()
+        self._montar_atajos_de_ventana()
 
         # =======================================================
         # <--- NUEVO: PRUEBA DE WIDGET AL INICIAR EL SISTEMA --->
@@ -189,6 +191,48 @@ class KalixWindow(QMainWindow):
             icon="🛡️",
             duration_ms=6000 # Desaparecerá en 6 segundos
         )
+
+    # ==============================================================
+    # ⌨️ ATAJOS DE LA VENTANA (F1 · F2 · F3)
+    # ==============================================================
+    #: (tecla, acción del HUD, nombre corto para la tarjeta «Atajos»).
+    #
+    # Estas tres teclas llevaban tiempo PINTADAS en dos sitios -la tarjeta
+    # «Atajos» de la ventana y las filas del HUD- y no existían: no había un
+    # solo QShortcut en el proyecto. Peor todavía, las dos listas no decían
+    # lo mismo (la ventana prometía F1=HUD y F2=Apariencia; el HUD,
+    # F1=Estudiante y F2=Captura), así que el usuario no podía ni saber cuál
+    # de las dos versiones era la buena.
+    #
+    # Gana la del HUD: allí cada tecla está escrita al lado de la acción que
+    # dispara, y son las tres cosas que se piden "ahora mismo". La tarjeta de
+    # la ventana se corrige para decir lo mismo.
+    ATAJOS_VENTANA = (
+        ("F1", "modo_estudiante", "Modo estudiante"),
+        ("F2", "captura",         "Captura"),
+        ("F3", "toggle_microfono", "Silenciar"),
+    )
+
+    def _montar_atajos_de_ventana(self):
+        """
+        Registra F1, F2 y F3 como atajos de la APLICACIÓN, no del sistema.
+
+        No son globales a propósito. El freno de emergencia sí lo es porque
+        tiene que funcionar cuando una macro te ha robado el teclado; estos
+        tres, no: secuestrar F1 en todo Windows le quitaría la ayuda a
+        cualquier programa que estés usando. Con ApplicationShortcut basta
+        con que KALIX -la ventana o el HUD- tenga el foco.
+
+        Pasan por _manejar_accion_overlay, el mismo camino que los clics del
+        HUD, para que tecla y clic no puedan divergir nunca.
+        """
+        self.atajos_ventana = []
+        for tecla, accion, _ in self.ATAJOS_VENTANA:
+            atajo = QShortcut(QKeySequence(tecla), self)
+            atajo.setContext(Qt.ShortcutContext.ApplicationShortcut)
+            atajo.activated.connect(
+                lambda a=accion: self._manejar_accion_overlay(a))
+            self.atajos_ventana.append(atajo)
 
     def toggle_hud(self):
         if self.overlay.isVisible():
@@ -261,7 +305,13 @@ class KalixWindow(QMainWindow):
         self.chip_estado = QLabel("● REPOSO")
         self.chip_modelo = QLabel("—")
         self.chip_voz = QLabel("—")
-        for widget in (self.lbl_marca, self.chip_estado, self.chip_modelo, self.chip_voz):
+        # Solo aparece cuando hay algo esperando turno. El núcleo emitía el
+        # estado de cada comando desde que existe la cola y no lo escuchaba
+        # nadie: se podían apilar cinco órdenes sin ninguna señal de ello.
+        self.chip_cola = QLabel("")
+        self.chip_cola.setVisible(False)
+        for widget in (self.lbl_marca, self.chip_estado, self.chip_modelo,
+                       self.chip_voz, self.chip_cola):
             barra.addWidget(widget)
         barra.addStretch()
         self.main_layout.addWidget(self.barra_titulo)
@@ -355,7 +405,10 @@ class KalixWindow(QMainWindow):
         self.btn_micro = BotonIcono("microfono", "Silenciar / reactivar el micrófono",
                                     self.paleta["senal"], 30)
         self.btn_micro.setObjectName("BotonMicro")
-        self.btn_micro.clicked.connect(self._alternar_microfono)
+        # Con lambda y no directo: clicked() emite un booleano (el estado
+        # "checked" del botón) y Qt se lo pasaría al primer parámetro, así
+        # que la bitácora acabaría diciendo "silenciado desde False".
+        self.btn_micro.clicked.connect(lambda: self._alternar_microfono())
         self.command_input = QLineEdit()
         self.command_input.setPlaceholderText("Dile algo a KALIX...")
         self.command_input.returnPressed.connect(self._enviar_comando_texto)
@@ -384,12 +437,18 @@ class KalixWindow(QMainWindow):
         self.mini_red, self.val_red = self._crear_mini(
             "Red", [("wifi", "Wi-Fi"), ("ip", "Mi IP"), ("equipos", "Equipos")]
         )
+        # La tarjeta se construye desde ATAJOS_VENTANA, que es también de
+        # donde salen los QShortcut de verdad: así no puede volver a
+        # prometer una tecla que no existe ni contradecir al HUD.
         self.mini_atajos, self.val_atajos = self._crear_mini(
-            "Atajos", [("hud", "HUD macros"), ("tema", "Apariencia"), ("silencio", "Silenciar")]
+            "Atajos", [(accion, nombre) for _, accion, nombre in self.ATAJOS_VENTANA]
         )
-        self.val_atajos["hud"].setText("F1")
-        self.val_atajos["tema"].setText("F2")
-        self.val_atajos["silencio"].setText("F3")
+        for tecla, accion, _ in self.ATAJOS_VENTANA:
+            self.val_atajos[accion].setText(tecla)
+        self.mini_atajos.setToolTip(
+            "Funcionan con KALIX en primer plano (la ventana o el HUD).\n"
+            "El freno de emergencia sí es global: mira la bitácora al arrancar."
+        )
 
         for tarjeta in (self.mini_maquina, self.mini_red, self.mini_atajos):
             costado_v.addWidget(tarjeta)
@@ -546,6 +605,18 @@ class KalixWindow(QMainWindow):
         """
         self.chip_modelo.setStyleSheet(estilo_chip)
         self.chip_voz.setStyleSheet(estilo_chip)
+        self.chip_cola.setStyleSheet(f"""
+            QLabel {{
+                color: {senal};
+                font-family: {mono};
+                font-size: 9px;
+                letter-spacing: 1px;
+                border: 1px solid {kalix_paletas.rgba(senal, 0.40)};
+                border-radius: 9px;
+                padding: 3px 9px;
+                background: {kalix_paletas.rgba(senal, 0.10)};
+            }}
+        """)
 
         # ---------- paneles de cristal ----------
         for nombre, marco in (("Riel", self.riel), ("Escena", self.escena)):
@@ -666,15 +737,13 @@ class KalixWindow(QMainWindow):
                     )
 
         # ---------- barra de comando ----------
-        self.btn_micro.setStyleSheet(f"""
-            QPushButton#BotonMicro {{
-                background: {kalix_paletas.rgba(senal, 0.12)};
-                border: 1px solid {kalix_paletas.rgba(senal, 0.45)};
-                border-radius: 15px;
-            }}
-            QPushButton#BotonMicro:hover {{ background: {kalix_paletas.rgba(senal, 0.26)}; }}
-        """)
-        self.btn_micro.set_color(senal)
+        # El botón del micrófono lo viste _reflejar_microfono(), que además
+        # sabe si está silenciado. Aquí solo se invalida el color cacheado
+        # para que la paleta nueva entre: si se pintara a mano con 'senal',
+        # un micrófono silenciado volvería a verse activo al cambiar de tema.
+        silenciado = bool(getattr(self, "_micro_pintado", False))
+        self._micro_pintado = None
+        self._reflejar_microfono(silenciado)
         self.btn_send_command.setStyleSheet(f"""
             QPushButton#BotonEnviar {{
                 background: {senal};
@@ -795,13 +864,72 @@ class KalixWindow(QMainWindow):
         else:
             self.central_widget.set_tinte(None)
 
-    def _alternar_microfono(self):
-        """El botón del micrófono es el interruptor de 'te escucho'."""
+    def _alternar_microfono(self, desde="la ventana"):
+        """
+        El interruptor de 'te escucho'.
+
+        El estado vive en un único sitio -neural.modo_silencio- y todo lo
+        demás (este botón, la fila del HUD, el chip de la barra) lo refleja.
+        Antes el HUD llevaba su propia copia y las dos se separaban.
+        """
         if not hasattr(self, "neural"):
+            self.terminal_text.append("> ⚠️ El núcleo neural todavía no está listo.")
             return
         self.neural.modo_silencio = not getattr(self.neural, "modo_silencio", False)
         estado = "silenciado" if self.neural.modo_silencio else "reactivado"
-        self.terminal_text.append(f"> 🎤 Micrófono {estado} desde la ventana.")
+        self.terminal_text.append(f"> 🎤 Micrófono {estado} desde {desde}.")
+        # Sin esperar al vigía: pulsar un botón tiene que verse ya.
+        self._reflejar_microfono(self.neural.modo_silencio)
+
+    def _reflejar_microfono(self, silenciado):
+        """
+        Pinta el estado del micrófono en la ventana y en el HUD.
+
+        Se llama desde el botón y también desde el vigía de la voz, que late
+        30 veces por segundo: así las órdenes habladas ("modo silencio",
+        "kalix despierta") también mueven el dibujo, aunque no pasen por
+        ningún botón.
+        """
+        silenciado = bool(silenciado)
+        if getattr(self, "_micro_pintado", None) == silenciado:
+            return
+        self._micro_pintado = silenciado
+
+        p = self.paleta
+        color = "#ff5c7a" if silenciado else p["senal"]
+        self.btn_micro.nombre = "silencio" if silenciado else "microfono"
+        self.btn_micro.setToolTip(
+            "Reactivar el micrófono" if silenciado else "Silenciar el micrófono")
+        self.btn_micro.setStyleSheet(f"""
+            QPushButton#BotonMicro {{
+                background: {kalix_paletas.rgba(color, 0.12)};
+                border: 1px solid {kalix_paletas.rgba(color, 0.45)};
+                border-radius: 15px;
+            }}
+            QPushButton#BotonMicro:hover {{ background: {kalix_paletas.rgba(color, 0.26)}; }}
+        """)
+        self.btn_micro.set_color(color)
+
+        overlay = getattr(self, "overlay", None)
+        if overlay is not None and hasattr(overlay, "reflejar_microfono"):
+            overlay.reflejar_microfono(silenciado)
+
+    def _reflejar_modo_estudiante(self, activo):
+        """
+        Enciende la fila del HUD cuando el modo estudiante está en marcha.
+
+        Antes solo se refrescaba tras pulsar esa fila, con un temporizador de
+        medio segundo. Activarlo por voz lo dejaba encendido por dentro y
+        apagado en pantalla.
+        """
+        activo = bool(activo)
+        if getattr(self, "_estudiante_pintado", None) == activo:
+            return
+        self._estudiante_pintado = activo
+
+        overlay = getattr(self, "overlay", None)
+        if overlay is not None and hasattr(overlay, "marcar_modo_estudiante"):
+            overlay.marcar_modo_estudiante(activo)
 
     # =======================================================
     # 🗄️ CAJÓN DE LA BITÁCORA
@@ -838,6 +966,28 @@ class KalixWindow(QMainWindow):
         super().resizeEvent(evento)
         if hasattr(self, "cajon"):
             self.cajon.setGeometry(self._geometria_cajon(self._cajon_abierto))
+
+    def _guardar_tamano_ventana(self):
+        """
+        Recuerda cómo dejaste la ventana.
+
+        `window_width` y `window_height` se leían al arrancar desde siempre,
+        pero no los escribía nadie: la ventana volvía a 1000x600 en cada
+        arranque por más que la estiraras.
+
+        Se guarda al cerrar y no en resizeEvent porque redimensionar dispara
+        decenas de eventos por segundo -el mismo motivo por el que el HUD
+        guarda su posición al soltar el ratón y no al moverlo-.
+        """
+        if self.isMinimized() or self.isMaximized():
+            return  # el tamaño de una ventana minimizada o maximizada no dice nada
+        ancho, alto = self.width(), self.height()
+        if ancho < 400 or alto < 300:
+            return
+        try:
+            self.config.set_many({"GUI": {"window_width": ancho, "window_height": alto}})
+        except Exception as e:
+            print(f"[KALIX GUI] ⚠️ No pude guardar el tamaño de la ventana: {e}")
 
     # =======================================================
     # ⚙️ APLICAR CAMBIOS DEL PANEL DE CONTROL EN CALIENTE
@@ -885,6 +1035,8 @@ class KalixWindow(QMainWindow):
         estado = self._estado_visual
         self._estado_visual = None
         self._set_estado_visual(estado)
+
+        self._refrescar_chips()
 
         self.cajon.setGeometry(self._geometria_cajon(self._cajon_abierto))
         self.central_widget.update()
@@ -1004,7 +1156,32 @@ class KalixWindow(QMainWindow):
         self.freno_signal.connect(self._freno_de_emergencia)
         self.apagado_signal.connect(self.close_application)
 
-        combinacion = self.config.get("Hotkeys", "kill_switch") or "ctrl+shift+q"
+        self.atajo_emergencia = None
+        self.remontar_atajo_de_emergencia(
+            self.config.get("Hotkeys", "kill_switch") or "ctrl+shift+q"
+        )
+
+    def remontar_atajo_de_emergencia(self, combinacion=None):
+        """
+        Monta (o vuelve a montar) el freno con la combinación indicada.
+
+        Existe como método público porque el Panel de Control lo llama al
+        guardar. Antes el atajo se montaba una sola vez, en el arranque: la
+        combinación nueva se guardaba en el JSON y no la vigilaba nadie
+        hasta el siguiente arranque -y el panel, además, anunciaba que no
+        hacía falta reiniciar-.
+
+        Devuelve True si la combinación cambió y quedó montada.
+        """
+        combinacion = (combinacion or self.config.get("Hotkeys", "kill_switch")
+                       or "ctrl+shift+q").strip()
+
+        anterior = getattr(self, "atajo_emergencia", None)
+        if anterior is not None:
+            if anterior.combinacion == combinacion and anterior.activo:
+                return False          # ya está vigilando eso mismo
+            anterior.detener()        # suelta el espía global antes de otro
+
         self.atajo_emergencia = AtajoDeEmergencia(
             combinacion,
             al_frenar=self.freno_signal.emit,
@@ -1016,11 +1193,27 @@ class KalixWindow(QMainWindow):
                 f"> 🛑 Freno de emergencia en <b>{combinacion}</b>. "
                 f"Púlsalo dos veces seguidas para apagar KALIX."
             )
-        else:
-            self.terminal_text.append(
-                f"> ⚠️ No pude activar el freno de emergencia "
-                f"({self.atajo_emergencia.motivo})."
+            return True
+
+        # Un freno que no existe y que el usuario cree tener es peor que no
+        # tenerlo: si la combinación nueva no se pudo montar, se dice y se
+        # vuelve a la que funcionaba.
+        motivo = self.atajo_emergencia.motivo
+        self.terminal_text.append(
+            f"> ⚠️ No pude activar el freno de emergencia en «{combinacion}» ({motivo})."
+        )
+        respaldo = self.config.defaults("Hotkeys", "kill_switch")
+        if combinacion != respaldo:
+            self.atajo_emergencia = AtajoDeEmergencia(
+                respaldo,
+                al_frenar=self.freno_signal.emit,
+                al_apagar=self.apagado_signal.emit,
             )
+            if self.atajo_emergencia.arrancar():
+                self.terminal_text.append(
+                    f"> 🛑 Sigo con el anterior: <b>{respaldo}</b>."
+                )
+        return False
 
     def _freno_de_emergencia(self):
         """Primera pulsación: parar todo, sin apagar."""
@@ -1134,24 +1327,18 @@ class KalixWindow(QMainWindow):
             self.terminal_text.append("> ⚠️ El núcleo neural todavía no está listo.")
             return
 
-        if accion == "mute_microfono":
-            self.neural.modo_silencio = True
-            self.terminal_text.append("> 🔇 Micrófono silenciado desde el HUD.")
-
-        elif accion == "unmute_microfono":
-            self.neural.modo_silencio = False
-            self.terminal_text.append("> 🎤 Micrófono reactivado desde el HUD.")
+        if accion == "toggle_microfono":
+            self._alternar_microfono(desde="el HUD")
 
         elif accion == "leer_pantalla":
             self.terminal_text.append("> 📖 Leyendo la pantalla...")
             self.neural.procesar_comando_manual("lee mi pantalla")
 
         elif accion == "modo_estudiante":
+            # El estado real lo decide el módulo, y lo recoge el vigía de la
+            # voz en la vuelta siguiente: así la fila también se entera
+            # cuando el modo se activa por voz y no desde este botón.
             self.neural.procesar_comando_manual("modo estudiante")
-            # El estado real lo decide el módulo; refrescamos el icono en diferido
-            QTimer.singleShot(500, lambda: self.overlay.marcar_modo_estudiante(
-                getattr(self.neural.estudiante, "activo", False)
-            ))
 
         elif accion == "modo_trabajo":
             self.neural.procesar_comando_manual("modo trabajo")
@@ -1180,6 +1367,7 @@ class KalixWindow(QMainWindow):
         self.neural.start()
         self.neural.widget_signal.connect(self.show_dynamic_widget)
         self.neural.progress_signal.connect(self._update_widget_progress)
+        self.neural.comando_signal.connect(self._on_estado_de_comando)
 
         # Late 30 veces por segundo: decide el estado (reposo/escuchando/hablando)
         # y va encendiendo las palabras al ritmo exacto de la voz.
@@ -1194,10 +1382,54 @@ class KalixWindow(QMainWindow):
         self.lector_nivel = None
         QTimer.singleShot(4000, self._arrancar_lector_nivel)
 
+        self._refrescar_chips()
+
+    def _refrescar_chips(self):
+        """
+        Pone al día los rótulos de cerebro y voz de la barra de título.
+
+        Se llama al arrancar y cada vez que se guardan ajustes. Antes solo
+        ocurría lo primero: la voz sí cambiaba en caliente, pero el chip que
+        la anuncia seguía diciendo la anterior hasta el siguiente arranque.
+        """
         proveedor = (self.config.get("IA", "provider") or "gemini").upper()
         self.chip_modelo.setText(proveedor)
         voz = (self.config.get("Voice", "tts_voice") or "").split("-")[-1].replace("Neural", "")
         self.chip_voz.setText(f"VOZ · {voz.upper()}" if voz else "VOZ")
+
+    # =======================================================
+    # 📥 COLA DE COMANDOS
+    # =======================================================
+    def _on_estado_de_comando(self, identificador, texto, estado):
+        """
+        Enseña lo que le pasa a cada orden desde que entra hasta que sale.
+
+        El núcleo emitía esto desde que existe la cola y no lo escuchaba
+        nadie: se podían apilar varias órdenes -o ver una cancelada- sin
+        ninguna señal en pantalla. Aquí se traduce a dos cosas visibles:
+        un contador en la barra de título mientras haya gente esperando, y
+        una línea en la bitácora cuando algo termina mal.
+        """
+        esperando = getattr(self, "_comandos_esperando", None)
+        if esperando is None:
+            esperando = self._comandos_esperando = {}
+
+        if estado == Estado.ENCOLADO:
+            esperando[identificador] = texto
+        else:
+            esperando.pop(identificador, None)
+
+        # Solo lo que espera turno: lo que se está ejecutando ya se ve por
+        # el chip de estado y por la propia respuesta.
+        cuantos = len(esperando)
+        self.chip_cola.setText(
+            f"COLA · {cuantos}" if cuantos else "")
+        self.chip_cola.setVisible(bool(cuantos))
+
+        if estado == Estado.CANCELADO:
+            self.terminal_text.append(f"> 🗑️ Descartado de la cola: «{texto}»")
+        elif estado == Estado.FALLIDO:
+            self.terminal_text.append(f"> ❌ Falló: «{texto}»")
 
     def _update_widget_progress(self, title, porcentaje):
         """FASE 6.7: actualiza la barrita de progreso de un widget ya visible (ej. descargas)."""
@@ -1559,12 +1791,22 @@ class KalixWindow(QMainWindow):
             return
 
         # --- estado visual ---
+        silenciado = bool(getattr(neural, "modo_silencio", False))
         if getattr(voz, "is_speaking", False):
             self._set_estado_visual("hablando")
-        elif getattr(neural, "modo_silencio", False):
+        elif silenciado:
             self._set_estado_visual("reposo")
         else:
             self._set_estado_visual("escuchando")
+
+        # --- interruptores que también se pueden mover por voz ---
+        # Los dos cambian sin pasar por ningún botón ("modo silencio",
+        # "modo estudiante"), así que se leen aquí en vez de confiar en que
+        # quien los cambió se acuerde de avisar al dibujo. Ambas funciones
+        # salen enseguida si nada cambió.
+        self._reflejar_microfono(silenciado)
+        self._reflejar_modo_estudiante(
+            getattr(getattr(neural, "estudiante", None), "activo", False))
 
         # --- el orbe, con el micrófono de verdad mientras escucha ---
         self._alimentar_orbe_con_microfono(self._estado_visual == "escuchando")
@@ -1699,8 +1941,9 @@ class KalixWindow(QMainWindow):
 
     def closeEvent(self, event):
         """Modificamos el cierre para que pase a Modo Fantasma en lugar de apagarse."""
-        event.ignore() 
-        self.hide()    
+        self._guardar_tamano_ventana()
+        event.ignore()
+        self.hide()
         
         if hasattr(self, 'tray_icon'):
             self.tray_icon.showMessage(
@@ -1726,6 +1969,13 @@ class KalixWindow(QMainWindow):
         el reinicio: si el micrófono o la cámara quedan tomados, el KALIX que
         arranca después no puede escuchar ni ver.
         """
+        # El tamaño se guarda antes de esconder nada: después, width() y
+        # height() ya no dicen la verdad.
+        try:
+            self._guardar_tamano_ventana()
+        except Exception:
+            pass
+
         # Primero detenemos lo que usa hardware (cámara, micrófono, altavoces)
         # para que Windows no deje esos dispositivos bloqueados tras el cierre.
         self._detener_lector_nivel()

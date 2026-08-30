@@ -151,5 +151,8 @@
   "abre la página de github": "navega_a",
   "busca en youtube tutoriales de python": "youtube",
   "elimina la nota de la compra": "chat_ia",
-  "resume el archivo de apuntes": "chat_ia"
+  "resume el archivo de apuntes": "chat_ia",
+  "cómo cierra un negocio sus cuentas": "chat_ia",
+  "no me encierra la lógica de ese argumento": "chat_ia",
+  "a qué hora cierra la biblioteca": "chat_ia"
 }

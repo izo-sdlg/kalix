@@ -1127,6 +1127,19 @@ class NeuralThread(QThread):
                 id="cerrar_programa",
                 prioridad=3380,
                 handler=self._h_cerrar_programa,
+                # "empieza" y no "contiene", como su gemela abrir_programa.
+                #
+                # Con "contiene", CUALQUIER frase con "cierra", "cerrar" o
+                # "mata" dentro caía aquí -incluso dentro de otra palabra:
+                # "en-cierra"-. Preguntarle "¿cómo cierra un negocio sus
+                # cuentas?" no era una conversación, era un intento de matar
+                # un proceso llamado "un negocio sus cuentas". Y como es la
+                # penúltima intención de la tabla, se llevaba todo lo que
+                # nadie hubiera reclamado antes.
+                #
+                # Ninguna frase del corpus cambia de destino: las cinco que
+                # hay con "cierra" empiezan por ella.
+                modo="empieza",
                 frases=["cerrar", "cierra", "mata"],
                 descripcion="Cierra un programa por su nombre.",
             ),

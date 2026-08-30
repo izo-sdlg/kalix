@@ -333,11 +333,18 @@ class SettingsWindow(QDialog):
         self._default_download_folder = os.path.join(home, "Downloads", "KALIX")
         self.current_download_folder = self.config.get("Paths", "download_folder") or self._default_download_folder
         self.current_screenshot_folder = self.config.get("Paths", "screenshot_folder") or os.path.join(home, "Pictures", "KALIX")
+        self.current_scripts_folder = self.config.get("Paths", "scripts_folder") or "kalix_scripts"
 
         # Foto del "antes" de todo lo que el cerebro de KALIX solo lee al
         # arrancar (claves de API, proveedor, modelos). Al guardar se compara
         # contra el "después" para saber si de verdad hace falta reiniciar.
         self._estado_inicial_reinicio = self._snapshot_reinicio()
+
+        # Foto de lo que se previsualiza en vivo, para poder deshacerlo si el
+        # usuario cierra con «Cancelar». Se toma ANTES de construir la
+        # interfaz: los deslizadores disparan su señal al recibir su valor
+        # inicial y ya empezarían a pintar sobre la ventana.
+        self._previa_inicial = self._previa_en_vivo()
 
         self._build_ui()
         self.ruido_medido.connect(self._mostrar_ruido)
@@ -794,6 +801,25 @@ class SettingsWindow(QDialog):
             "Cinta usa los tiempos reales de la voz: cada palabra se enciende cuando suena.",
             self.combo_texto,
         )
+
+        # Existía en el JSON y lo usaba _animar_entrada(), pero no había
+        # forma de tocarlo sin editar el archivo a mano.
+        self.combo_movimiento = QComboBox()
+        for clave, etiqueta in [
+            ("entrada_pulso", "Entrada y pulso — llega y late"),
+            ("entrada", "Entrada — solo llega desde abajo"),
+            ("pulso", "Pulso — solo late al responder"),
+            ("quieto", "Quieto — sin movimiento"),
+        ]:
+            self.combo_movimiento.addItem(etiqueta, clave)
+        indice = self.combo_movimiento.findData(self.config.get("GUI", "movimiento") or "entrada_pulso")
+        if indice >= 0:
+            self.combo_movimiento.setCurrentIndex(indice)
+        tarjeta_kalix.agregar_fila(
+            "Movimiento de las tarjetas",
+            "El pulso es lo que hace contar la cifra y soltar anillos al orbe. Quieto lo apaga todo.",
+            self.combo_movimiento,
+        )
         layout.addWidget(tarjeta_kalix)
 
         # ---------- tarjeta: VENTANA ----------
@@ -857,6 +883,39 @@ class SettingsWindow(QDialog):
             fondo_widget,
         )
 
+        # Cuánta luz se le deja a esa imagen. Lo leía _apply_custom_styles()
+        # desde el principio; el control faltaba.
+        self.combo_fondo_modo = QComboBox()
+        for clave, etiqueta in [
+            ("foto", "Foto — a plena luz"),
+            ("tenue", "Tenue — atenuada al 55 %"),
+            ("solido", "Sólido — sin foto, solo el color de la paleta"),
+        ]:
+            self.combo_fondo_modo.addItem(etiqueta, clave)
+        indice = self.combo_fondo_modo.findData(self.config.get("GUI", "fondo_modo") or "tenue")
+        if indice >= 0:
+            self.combo_fondo_modo.setCurrentIndex(indice)
+        tarjeta_ventana.agregar_fila(
+            "Intensidad del fondo",
+            "Con Sólido la imagen deja de pintarse, pero se conserva por si la quieres de vuelta.",
+            self.combo_fondo_modo,
+        )
+
+        self.combo_densidad = QComboBox()
+        for clave, etiqueta in [
+            ("compacta", "Compacta — cabe más en pantalla"),
+            ("comoda", "Cómoda — más aire entre paneles"),
+        ]:
+            self.combo_densidad.addItem(etiqueta, clave)
+        indice = self.combo_densidad.findData(self.config.get("GUI", "densidad") or "compacta")
+        if indice >= 0:
+            self.combo_densidad.setCurrentIndex(indice)
+        tarjeta_ventana.agregar_fila(
+            "Densidad",
+            "Cambia los márgenes y el tamaño del texto de toda la ventana.",
+            self.combo_densidad,
+        )
+
         self.combo_tema = QComboBox()
         self.combo_tema.addItems(["dark", "light", "auto"])
         self.combo_tema.setCurrentText(self.config.get("GUI", "theme") or "dark")
@@ -865,6 +924,14 @@ class SettingsWindow(QDialog):
             "Afecta a los diálogos del sistema, no a la ventana principal.",
             self.combo_tema,
         )
+
+        self.check_tinte = QCheckBox("Teñir el fondo según el estado (escuchando / hablando)")
+        self.check_tinte.setChecked(bool(self.config.get("GUI", "tinte_estado")))
+        self.check_tinte.setToolTip(
+            "Un velo suave del color de señal mientras te escucha, y del color de\n"
+            "la voz mientras habla. Apágalo si prefieres el fondo siempre igual."
+        )
+        tarjeta_ventana.agregar_bloque(self.check_tinte)
         layout.addWidget(tarjeta_ventana)
 
         # ---------- tarjeta: HUD ----------
@@ -891,6 +958,16 @@ class SettingsWindow(QDialog):
         self.check_hud_inicio = QCheckBox("Mostrar el HUD flotante al arrancar KALIX")
         self.check_hud_inicio.setChecked(bool(self.config.get("Overlay", "show_on_startup")))
         tarjeta_hud.agregar_bloque(self.check_hud_inicio)
+
+        # La clave estaba en los valores de fábrica desde el principio y no
+        # la leía nadie: el HUD montaba WindowStaysOnTopHint sin preguntar.
+        self.check_hud_encima = QCheckBox("Mantener el HUD por encima de las demás ventanas")
+        self.check_hud_encima.setChecked(bool(self.config.get("Overlay", "always_on_top")))
+        self.check_hud_encima.setToolTip(
+            "Apagado, el HUD se comporta como una ventana normal y se puede tapar.\n"
+            "Cambiarlo obliga a rehacer la ventana del HUD, así que parpadea una vez."
+        )
+        tarjeta_hud.agregar_bloque(self.check_hud_encima)
         layout.addWidget(tarjeta_hud)
 
         # ---------- tarjeta: colores heredados ----------
@@ -1731,6 +1808,18 @@ class SettingsWindow(QDialog):
             self._campo_con_boton(self.input_carpeta_capturas, "Elegir", self._choose_screenshot_folder),
         )
 
+        # La lee el DevAgent al construirse, pero no se podía cambiar: era
+        # el reverso del fallo que ya se arregló una vez (se podía elegir y
+        # no la leía nadie). Ahora las dos mitades existen.
+        self.input_carpeta_scripts = QLineEdit()
+        self.input_carpeta_scripts.setReadOnly(True)
+        self._poner_ruta(self.input_carpeta_scripts, self.current_scripts_folder)
+        tarjeta_rutas.agregar_fila(
+            "Scripts",
+            "Donde KALIX escribe y ejecuta el código que genera. Se aplica al reiniciar.",
+            self._campo_con_boton(self.input_carpeta_scripts, "Elegir", self._choose_scripts_folder),
+        )
+
         self.input_ciudad = QLineEdit()
         self.input_ciudad.setText(os.getenv("DEFAULT_CITY", ""))
         self.input_ciudad.setPlaceholderText("Vacío = detectar por IP")
@@ -1810,6 +1899,54 @@ class SettingsWindow(QDialog):
         )
         return etiqueta
 
+    # =======================================================
+    # PREVISUALIZACIÓN EN VIVO Y SU VUELTA ATRÁS
+    # =======================================================
+    def _previa_en_vivo(self):
+        """
+        Los tres ajustes que se ven mientras se arrastran.
+
+        Tienen que previsualizarse -si no, elegir la opacidad a ciegas no
+        tiene sentido-, pero eso significa que tocan la ventana ANTES de
+        guardar. Sin esta foto, «Cancelar» dejaba la ventana con los valores
+        que se estaban probando: el botón decía una cosa y hacía otra.
+        """
+        return {
+            "opacidad_ventana": float(self.config.get("GUI", "opacity") or 0.95),
+            "tam_espectro": int(self.config.get("GUI", "espectro_tam") or 150),
+            "opacidad_hud": float(self.config.get("Overlay", "opacity") or 0.95),
+        }
+
+    def _restaurar_previa_en_vivo(self):
+        """Devuelve la ventana y el HUD a lo que había antes de abrir el panel."""
+        antes = getattr(self, "_previa_inicial", None)
+        if not antes:
+            return
+
+        try:
+            self.main_window.setWindowOpacity(antes["opacidad_ventana"])
+        except Exception:
+            pass
+
+        espectro = getattr(self.main_window, "espectro", None)
+        if espectro is not None:
+            try:
+                espectro.set_tamano(antes["tam_espectro"])
+            except Exception:
+                pass
+
+        overlay = getattr(self.main_window, "overlay", None)
+        if overlay is not None:
+            try:
+                overlay.setWindowOpacity(antes["opacidad_hud"])
+            except Exception:
+                pass
+
+    def reject(self):
+        """«Cancelar» deshace también lo que se estaba previsualizando."""
+        self._restaurar_previa_en_vivo()
+        super().reject()
+
     def _on_opacity_changed(self, value):
         self.op_value_label.setText(f"{value}%")
         self.main_window.setWindowOpacity(value / 100.0)
@@ -1858,6 +1995,12 @@ class SettingsWindow(QDialog):
         if carpeta:
             self.current_screenshot_folder = carpeta
             self._poner_ruta(self.input_carpeta_capturas, carpeta)
+
+    def _choose_scripts_folder(self):
+        carpeta = QFileDialog.getExistingDirectory(self, "Elegir Carpeta de Scripts", self.current_scripts_folder)
+        if carpeta:
+            self.current_scripts_folder = carpeta
+            self._poner_ruta(self.input_carpeta_scripts, carpeta)
 
     def _parse_rgb_string(self, rgb_str):
         """Convierte 'R, G, B' (formato guardado en config) a QColor."""
@@ -1960,6 +2103,8 @@ class SettingsWindow(QDialog):
         self.alpha_slider.setValue(int(gui["panel_alpha"] * 100))
         self.overlay_slider.setValue(int(overlay["opacity"] * 100))
         self.check_hud_inicio.setChecked(overlay["show_on_startup"])
+        self.check_hud_encima.setChecked(overlay["always_on_top"])
+        self.check_tinte.setChecked(gui["tinte_estado"])
 
         indice = self.combo_paleta.findData(gui["paleta"])
         if indice >= 0:
@@ -1970,6 +2115,15 @@ class SettingsWindow(QDialog):
         indice = self.combo_texto.findData(gui["texto_anim"])
         if indice >= 0:
             self.combo_texto.setCurrentIndex(indice)
+        indice = self.combo_movimiento.findData(gui["movimiento"])
+        if indice >= 0:
+            self.combo_movimiento.setCurrentIndex(indice)
+        indice = self.combo_densidad.findData(gui["densidad"])
+        if indice >= 0:
+            self.combo_densidad.setCurrentIndex(indice)
+        indice = self.combo_fondo_modo.findData(gui["fondo_modo"])
+        if indice >= 0:
+            self.combo_fondo_modo.setCurrentIndex(indice)
         self.tam_slider.setValue(int(gui["espectro_tam"]))
 
         self.current_panel_rgb = gui["panel_rgb"]
@@ -2061,6 +2215,9 @@ class SettingsWindow(QDialog):
         self.current_screenshot_folder = rutas["screenshot_folder"]
         self._poner_ruta(self.input_carpeta_capturas, rutas["screenshot_folder"])
 
+        self.current_scripts_folder = rutas["scripts_folder"]
+        self._poner_ruta(self.input_carpeta_scripts, rutas["scripts_folder"])
+
         self.input_ciudad.clear()
         # La clave de IFTTT y las credenciales de Google se dejan intactas.
 
@@ -2087,10 +2244,15 @@ class SettingsWindow(QDialog):
                 "espectro_forma": self.combo_espectro.currentData(),
                 "espectro_tam": self.tam_slider.value(),
                 "texto_anim": self.combo_texto.currentData(),
+                "movimiento": self.combo_movimiento.currentData(),
+                "densidad": self.combo_densidad.currentData(),
+                "tinte_estado": self.check_tinte.isChecked(),
+                "fondo_modo": self.combo_fondo_modo.currentData(),
             },
             "Overlay": {
                 "opacity": self.overlay_slider.value() / 100.0,
                 "show_on_startup": self.check_hud_inicio.isChecked(),
+                "always_on_top": self.check_hud_encima.isChecked(),
             },
             "System": {
                 "voice_enabled": self.check_voz.isChecked(),
@@ -2140,6 +2302,7 @@ class SettingsWindow(QDialog):
             "Paths": {
                 "download_folder": carpeta_descargas,
                 "screenshot_folder": self.current_screenshot_folder,
+                "scripts_folder": self.current_scripts_folder,
             },
         })
 
@@ -2279,7 +2442,7 @@ class SettingsWindow(QDialog):
             except Exception as e:
                 print(f"[SETTINGS] ⚠️ Carpeta de descargas no aplicada: {e}")
 
-        # Opacidad del HUD
+        # Opacidad del HUD y su bandera de "siempre encima"
         overlay = getattr(self.main_window, "overlay", None)
         if overlay is not None:
             try:
@@ -2287,6 +2450,23 @@ class SettingsWindow(QDialog):
                 aplicados.append("opacidad del HUD")
             except Exception:
                 pass
+            try:
+                if hasattr(overlay, "aplicar_siempre_encima"):
+                    overlay.aplicar_siempre_encima(self.check_hud_encima.isChecked())
+            except Exception as e:
+                print(f"[SETTINGS] ⚠️ No pude cambiar 'siempre encima' del HUD: {e}")
+
+        # Freno de emergencia. Se remonta aquí y no en el reinicio porque el
+        # atajo se monta una sola vez al arrancar la ventana: sin esto, la
+        # combinación nueva se guardaba y no la vigilaba nadie, mientras el
+        # panel anunciaba que no hacía falta reiniciar.
+        remontar = getattr(self.main_window, "remontar_atajo_de_emergencia", None)
+        if remontar is not None:
+            try:
+                if remontar(self.input_kill.text().strip()):
+                    aplicados.append("freno de emergencia")
+            except Exception as e:
+                print(f"[SETTINGS] ⚠️ Freno de emergencia no remontado: {e}")
 
         if not aplicados:
             return "Se aplicarán al reiniciar KALIX."

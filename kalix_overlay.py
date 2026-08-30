@@ -96,11 +96,36 @@ class KalixOverlay(QWidget):
     # ==========================================================
     # 🪟 VENTANA
     # ==========================================================
+    def _banderas(self, encima):
+        """
+        Las banderas de la ventana del HUD.
+
+        `always_on_top` estaba en la configuración desde el principio y no lo
+        leía nadie: el HUD se montaba siempre por encima. Ahora la casilla del
+        Panel de Control manda de verdad.
+        """
+        banderas = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+        if encima:
+            banderas |= Qt.WindowType.WindowStaysOnTopHint
+        return banderas
+
+    def aplicar_siempre_encima(self, encima):
+        """
+        Cambia la bandera en caliente. Qt obliga a rehacer la ventana para
+        que una bandera nueva entre en vigor, así que si estaba visible hay
+        que volver a mostrarla -de ahí el parpadeo que avisa la casilla-.
+        """
+        encima = bool(encima)
+        if encima == bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint):
+            return
+        visible = self.isVisible()
+        self.setWindowFlags(self._banderas(encima))
+        if visible:
+            self.show()
+
     def _setup_window(self):
         self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
+            self._banderas(self.config.get("Overlay", "always_on_top"))
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFixedWidth(self.ANCHO)
@@ -398,9 +423,25 @@ class KalixOverlay(QWidget):
         self._marcar_fila(self.fila_rec, False)
 
     def toggle_microfono(self):
-        """Silencia o reactiva la escucha, y refleja el estado en la fila."""
-        self.micro_silenciado = not self.micro_silenciado
-        if self.micro_silenciado:
+        """
+        Pide el cambio; NO decide.
+
+        Antes el HUD llevaba su propio booleano y lo invertía al pulsar. Como
+        el botón de la ventana y las órdenes de voz cambian el mismo estado
+        sin pasar por aquí, las dos copias se separaban: silenciabas desde la
+        ventana y el HUD seguía diciendo "Silenciar micrófono", así que
+        pulsarlo volvía a silenciar en vez de reactivar.
+
+        Ahora el estado vive en un solo sitio (neural.modo_silencio) y el HUD
+        solo lo refleja, por reflejar_microfono().
+        """
+        self.accion_signal.emit("toggle_microfono")
+
+    def reflejar_microfono(self, silenciado):
+        """Pinta la fila del micrófono según el estado REAL del núcleo."""
+        silenciado = bool(silenciado)
+        self.micro_silenciado = silenciado
+        if silenciado:
             self.fila_mic.set_texto("Micrófono silenciado")
             self.fila_mic.icono.nombre = "silencio"
             self._marcar_fila(self.fila_mic, True, "#ff5c7a")
@@ -409,7 +450,6 @@ class KalixOverlay(QWidget):
             self.fila_mic.icono.nombre = "microfono"
             self._marcar_fila(self.fila_mic, False)
         self.fila_mic.icono.update()
-        self.accion_signal.emit("mute_microfono" if self.micro_silenciado else "unmute_microfono")
 
     def marcar_modo_estudiante(self, activo):
         """kalix_window llama a esto para que la fila refleje el estado real."""

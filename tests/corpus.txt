@@ -264,3 +264,13 @@ abre la página de github
 busca en youtube tutoriales de python
 elimina la nota de la compra
 resume el archivo de apuntes
+
+# ---------------------------------------------------------------------
+# Conversación normal que contiene un verbo de orden por dentro.
+# Con `cerrar_programa` en modo "contiene", las tres caían en él y KALIX
+# intentaba matar un proceso con el resto de la frase por nombre. Tienen
+# que ir a la IA: el verbo va en medio, no es una orden.
+# ---------------------------------------------------------------------
+cómo cierra un negocio sus cuentas
+no me encierra la lógica de ese argumento
+a qué hora cierra la biblioteca
