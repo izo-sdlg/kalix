@@ -59,6 +59,24 @@ class GoogleAgent:
         except Exception:
             return True
 
+    def _leer_token(self):
+        """
+        Lee token.json conservando los permisos que hay DENTRO del archivo.
+
+        Ojo con la firma de la librería: `from_authorized_user_file(ruta,
+        scopes)` no comprueba nada contra el archivo, sino que SOBRESCRIBE
+        `creds.scopes` con la lista que se le pasa. Llamándola con SCOPES,
+        `_necesita_reautorizar()` acababa comparando la lista consigo misma
+        y devolvía siempre False: la detección que existe justo para avisar
+        de un token corto de permisos no detectaba nada.
+
+        Se notaba así: un token de antes de la Fase 3.4 -con Calendar y
+        Drive, sin Gmail- se daba por bueno, se intentaba renovar y el
+        arranque escupía un `invalid_grant` sin explicar que lo que faltaba
+        eran permisos.
+        """
+        return Credentials.from_authorized_user_file(self.token_file)
+
     def authenticate(self):
         """
         Autenticación SILENCIOSA: usa el token guardado y lo renueva si venció.
@@ -76,7 +94,7 @@ class GoogleAgent:
         try:
             if os.path.exists(self.token_file):
                 try:
-                    self.creds = Credentials.from_authorized_user_file(self.token_file, SCOPES)
+                    self.creds = self._leer_token()
                 except Exception as e:
                     print(f"[KALIX GOOGLE] ⚠️ token.json ilegible ({e}). Hará falta autorizar de nuevo.")
                     self.creds = None
