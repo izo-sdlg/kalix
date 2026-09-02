@@ -14,10 +14,226 @@ import kalix_console  # noqa: F401
 # Suprimimos alertas molestas de PyTorch en la consola
 warnings.filterwarnings("ignore", category=UserWarning)
 
+
+def _avisar(mensaje):
+    """
+    Imprime sin poder matar a quien llama.
+
+    kalix_console deja stdout en UTF-8 con errors="replace" al importarse,
+    así que dentro de KALIX estos mensajes con emoji salen bien. Pero el
+    hilo que los imprime es el DUEÑO ÚNICO de la webcam, y ahí la cuenta
+    cambia: si un print revienta -stdout redirigido a una tubería en
+    cp1252, capturado por pytest, cerrado en un empaquetado con
+    pythonw.exe-, el hilo muere, la cámara se queda tomada y el centinela
+    deja de ver sin que nadie se entere.
+
+    Pasó de verdad al escribir los tests de esta clase, y de forma
+    intermitente, que es la peor variante. Un diagnóstico no puede costar
+    la vigilancia.
+    """
+    try:
+        print(mensaje)
+    except Exception:
+        pass
+
+
+class CamaraCompartida:
+    """
+    El dueño único de la webcam (PLAN_GESTOS.md, Fase 1).
+
+    El problema que resuelve
+    ------------------------
+    Hasta ahora, quien quería la cámara la abría: VisionEngine hacía su
+    `cv2.VideoCapture(0)` y el Modo Centinela la retenía mientras vigilaba.
+    Eso funcionó porque el centinela era el único interesado.
+
+    En Windows con DirectShow, dos consumidores NO pueden abrir la misma
+    webcam. En cuanto un segundo módulo -el de gestos- pida fotogramas, uno
+    de los dos se queda ciego, y cuál depende de quién arranque primero. Es
+    el peor tipo de fallo: intermitente, silencioso y distinto en cada
+    arranque.
+
+    Aquí la cámara se abre una sola vez, en un hilo propio que va guardando
+    el último fotograma. Los interesados se suscriben y leen. Se abre con el
+    primero que llega y se cierra con el último que se va.
+
+    Sobre la cadencia
+    -----------------
+    Cada suscriptor declara a cuántos fotogramas por segundo necesita mirar,
+    y el hilo va al máximo pedido. El centinela mira cada tres segundos y le
+    sobra con 5 fps; los gestos pedirán 15. Capturar siempre a 30 costaría
+    un tercio de núcleo para que el centinela tire 89 de cada 90 fotogramas,
+    y ese núcleo lo quieren Whisper y EasyOCR.
+
+    De propina, esto borra un apaño: `check_presence()` hacía cinco `grab()`
+    seguidos para vaciar el búfer de la cámara, porque entre lectura y
+    lectura pasaban tres segundos y lo que salía era un fotograma viejo. Con
+    un hilo drenando de continuo, el último fotograma siempre es reciente.
+
+    Sobre `abrir`
+    -------------
+    El constructor acepta una función que devuelve el capturador. En
+    producción no se toca; en los tests se le pasa una cámara de mentira,
+    porque una suite que necesita una webcam conectada no se ejecuta en
+    ningún sitio.
+    """
+
+    def __init__(self, indice=0, fps_minimo=5, calentamiento=1.5, abrir=None):
+        self.indice = indice
+        self.fps_minimo = fps_minimo
+        self.calentamiento = calentamiento
+        self._abrir = abrir or self._abrir_webcam
+
+        self._consumidores = {}          # nombre -> fps que pide
+        self._lock = threading.Lock()
+        self._marco = None
+        self._sello = 0.0                # cuándo se capturó el último
+        self._hilo = None
+        self._parar = threading.Event()
+        self._primero = threading.Event()  # se arma con el primer fotograma
+        self.error = None
+
+    # -- lo que ve quien lo usa ------------------------------------
+
+    def suscribir(self, nombre, fps=None):
+        """
+        Apunta a un consumidor. Arranca la cámara si es el primero.
+
+        Es idempotente a propósito: suscribirse dos veces con el mismo
+        nombre actualiza los fps y no abre una segunda cámara. El centinela
+        se puede activar y desactivar varias veces por sesión.
+        """
+        with self._lock:
+            self._consumidores[nombre] = fps or self.fps_minimo
+            arrancar = self._hilo is None or not self._hilo.is_alive()
+            if arrancar:
+                self._parar.clear()
+                self._primero.clear()
+                self.error = None
+                self._hilo = threading.Thread(
+                    target=self._bucle, name="camara-compartida", daemon=True)
+                self._hilo.start()
+
+    def cancelar(self, nombre):
+        """Da de baja a un consumidor. Suelta la cámara si era el último."""
+        with self._lock:
+            self._consumidores.pop(nombre, None)
+            quedan = bool(self._consumidores)
+            hilo = self._hilo
+        if quedan:
+            return
+        self._parar.set()
+        if hilo is not None and hilo.is_alive():
+            # El hilo puede estar dentro de un read() bloqueante; se le da
+            # margen para salir y soltar el dispositivo. Si no sale, es
+            # demonio y no impide cerrar KALIX.
+            hilo.join(timeout=3.0)
+        with self._lock:
+            self._hilo = None
+            self._marco = None
+
+    def ultimo_fotograma(self, espera=3.0, antiguedad_maxima=None):
+        """
+        Devuelve una copia del último fotograma, o None.
+
+        La copia no es paranoia: el hilo sobrescribe su fotograma mientras
+        el consumidor todavía lo está mirando, y dos consumidores mirando el
+        mismo array se pisarían si uno lo dibujara encima.
+
+        `espera` cubre el arranque -abrir la webcam y esperar a que ajuste
+        la exposición tarda un segundo y medio-, y `antiguedad_maxima`
+        permite decir "si el último que tienes es de hace más de N segundos,
+        prefiero None": un fotograma rancio es peor que ninguno para decidir
+        si hay alguien delante.
+        """
+        if not self._primero.wait(timeout=espera):
+            return None
+        with self._lock:
+            if self._marco is None:
+                return None
+            if antiguedad_maxima is not None:
+                if time.time() - self._sello > antiguedad_maxima:
+                    return None
+            return self._marco.copy()
+
+    @property
+    def activa(self):
+        return self._hilo is not None and self._hilo.is_alive()
+
+    @property
+    def suscriptores(self):
+        with self._lock:
+            return sorted(self._consumidores)
+
+    @property
+    def fps_objetivo(self):
+        with self._lock:
+            if not self._consumidores:
+                return self.fps_minimo
+            return max(self._consumidores.values())
+
+    # -- las tripas ------------------------------------------------
+
+    def _abrir_webcam(self):
+        cap = cv2.VideoCapture(self.indice, cv2.CAP_DSHOW)
+        # La cámara necesita ajustar la exposición antes de dar un
+        # fotograma utilizable. Estaba en el start_camera original y se
+        # conserva por el mismo motivo.
+        if self.calentamiento:
+            time.sleep(self.calentamiento)
+        return cap
+
+    def _bucle(self):
+        cap = None
+        try:
+            cap = self._abrir()
+            if cap is None or not cap.isOpened():
+                self.error = f"No pude abrir la cámara {self.indice}."
+                _avisar(f"[CÁMARA COMPARTIDA] ❌ {self.error}")
+                return
+            _avisar(f"[CÁMARA COMPARTIDA] 📷 Abierta para {', '.join(self.suscriptores)}.")
+            fallos = 0
+            while not self._parar.is_set():
+                leido, marco = cap.read()
+                if not leido or marco is None:
+                    # Un fotograma perdido pasa; una cámara desconectada no.
+                    # Sin este contador, el bucle giraría para siempre
+                    # sirviendo el mismo fotograma viejo y nadie se enteraría.
+                    fallos += 1
+                    if fallos >= 30:
+                        self.error = "La cámara dejó de dar fotogramas."
+                        _avisar(f"[CÁMARA COMPARTIDA] ❌ {self.error}")
+                        break
+                    time.sleep(0.05)
+                    continue
+                fallos = 0
+                with self._lock:
+                    self._marco = marco
+                    self._sello = time.time()
+                self._primero.set()
+                self._parar.wait(timeout=1.0 / max(self.fps_objetivo, 1))
+        except Exception as e:
+            self.error = str(e)
+            _avisar(f"[CÁMARA COMPARTIDA] ❌ Error en el bucle: {e}")
+        finally:
+            # Pase lo que pase, el dispositivo se suelta: si esto no ocurre,
+            # la webcam se queda tomada hasta que se cierre KALIX entero.
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+            self._primero.set()  # que nadie se quede esperando un fotograma
+            _avisar("[CÁMARA COMPARTIDA] 📷 Liberada.")
+
+
 class VisionEngine:
-    def __init__(self, precargar_ocr=True):
+    def __init__(self, precargar_ocr=True, camara=None):
         self.temp_image_path = "kalix_vision_temp.png"
-        self.cap = None
+        # La webcam ya no se abre desde aquí: la posee el bus, que la
+        # reparte entre el centinela y -a partir de la Fase 2- los gestos.
+        # Construirlo no abre nada; el dispositivo se toca al suscribirse.
+        self.camara = camara or CamaraCompartida()
         self.cascade_path = "haarcascade_frontalface_default.xml"
         if not os.path.exists(self.cascade_path):
             print("[KALIX VISIÓN] Descargando modelo neuronal de rostros...")
@@ -203,40 +419,56 @@ class VisionEngine:
     # ==========================================
     # MODO CENTINELA (CAMERA BUS)
     # ==========================================
+    # start_camera() y stop_camera() conservan su nombre y su firma a
+    # propósito: kalix_neural las llama en tres sitios y el Modo Centinela
+    # tiene que seguir comportándose exactamente igual que antes de la
+    # Fase 1. Lo que cambia por debajo es quién es el dueño del
+    # dispositivo, no lo que ve quien vigila.
+    #: Nombre con el que el centinela figura en la cámara compartida.
+    CONSUMIDOR_CENTINELA = "centinela"
+
     def start_camera(self):
-        if self.cap is None or not self.cap.isOpened():
-            self.cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
-            # <--- NUEVO: Damos 1.5 segundos para que la cámara ajuste la exposición a la luz
-            time.sleep(1.5)
+        """Apunta al centinela como consumidor. La cámara la abre el bus."""
+        self.camara.suscribir(self.CONSUMIDOR_CENTINELA, fps=5)
+
     def stop_camera(self):
-        if self.cap is not None and self.cap.isOpened():
-            self.cap.release()
-            self.cap = None
+        """Da de baja al centinela. Si era el último, se suelta la webcam."""
+        self.camara.cancelar(self.CONSUMIDOR_CENTINELA)
 
     def check_presence(self):
+        """
+        ¿Hay alguien delante de la cámara?
+
+        La detección es la misma de siempre -escala de grises, ecualizado
+        de histograma y el cascade de rostros con los mismos parámetros-.
+        Lo único que cambió es de dónde sale el fotograma: antes se leía
+        del dispositivo aquí mismo, ahora lo sirve la cámara compartida.
+
+        Ya no hacen falta los cinco grab() de vaciado: existían porque
+        entre dos comprobaciones pasaban tres segundos y el búfer devolvía
+        una imagen vieja. El hilo del bus drena de continuo.
+        """
         try:
-            if self.cap is None or not self.cap.isOpened():
+            if not self.camara.activa:
                 self.start_camera()
 
-            # Vaciamos el buffer
-            for _ in range(5):
-                self.cap.grab()
-
-            ret, frame = self.cap.read()
-            if not ret: return False
+            # Cinco segundos de antigüedad máxima: si el bus lleva más que
+            # eso sin fotograma nuevo, la cámara tiene un problema y es
+            # mejor decir "no sé" que decidir sobre una imagen rancia.
+            frame = self.camara.ultimo_fotograma(antiguedad_maxima=5.0)
+            if frame is None:
+                return False
 
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            
-            # <--- NUEVO: ECUALIZACIÓN DIGITAL --->
+
             # Balancea las luces y sombras forzando un contraste perfecto
             gray = cv2.equalizeHist(gray)
-            
-            # Buscamos con parámetros optimizados
+
             rostros = self.face_cascade.detectMultiScale(
-                gray, 
-                scaleFactor=1.1, 
-                minNeighbors=4, 
-                minSize=(60, 60) # Aumentamos el tamaño para evitar falsos positivos
+                gray,
+                scaleFactor=1.1,
+                minNeighbors=4,
+                minSize=(60, 60)  # evita falsos positivos con manchas pequeñas
             )
             return len(rostros) > 0
 

@@ -24,7 +24,7 @@ La regla que manda en todas las fases, heredada de [PLAN_CUERPO.md](PLAN_CUERPO.
 | | |
 |---|---|
 | Fase 0 · medir antes de escribir | ✅ hecha |
-| Fase 1 · un solo dueño de la cámara | ⬜ pendiente |
+| Fase 1 · un solo dueño de la cámara | ✅ hecha · 2 comprobaciones en vivo pendientes |
 | Fase 2 · gestos discretos, armados a mano | ⬜ pendiente |
 | Fase 3 · el candado | ⬜ pendiente |
 | Fase 4 · puntero continuo | 🗄️ condicionada a la Fase 2 |
@@ -123,7 +123,7 @@ salgan los demás números.
 | G3 | El freno de emergencia sigue parándolo todo, y ahora también los gestos | `AtajoDeEmergencia`, [kalix_hotkeys.py:92](kalix_hotkeys.py#L92) |
 | G4 | El fusible anti-eco sigue armado con MediaPipe cargado en el proceso | `_fusible_deja_pasar()`, [voice_engine.py:732](voice_engine.py#L732) |
 | G5 | Ninguna acción destructiva se dispara por un gesto sin confirmación | el mismo camino que la voz |
-| G6 | Al desarmar los gestos, la cámara queda libre para el resto del sistema | Fase 1 |
+| G6 | Al desarmar los gestos, la cámara queda libre para el resto del sistema | `cancelar()`, [vision_engine.py:117](vision_engine.py#L117) |
 
 G4 no es paranoia decorativa: `mediapipe` arrastra `sounddevice`, que carga
 su propio PortAudio en el proceso. Se comprobó que PyAudio sigue viendo sus
@@ -146,23 +146,63 @@ pellizco.
 latencia hubiera pasado de 200 ms, el problema era el hardware y no se
 arreglaba programando. No fue el caso.
 
-## Fase 1 · Un solo dueño de la cámara
+## Fase 1 · Un solo dueño de la cámara ✅
 
-Hoy `VisionEngine` abre la webcam con `cv2.VideoCapture(0, CAP_DSHOW)`
-([vision_engine.py:208](vision_engine.py#L208)) y el Modo Centinela la
-retiene mientras vigila. **En Windows, dos consumidores no pueden abrir la
-misma cámara**: si el módulo de gestos la abre por su cuenta, o falla él o
-se queda ciego el centinela.
+Antes, `VisionEngine` abría la webcam con `cv2.VideoCapture(0, CAP_DSHOW)`
+y el Modo Centinela la retenía mientras vigilaba. **En Windows, dos
+consumidores no pueden abrir la misma cámara**: si el módulo de gestos la
+abría por su cuenta, o fallaba él o se quedaba ciego el centinela.
 
-Un hilo captura y guarda el último fotograma; centinela y gestos son
-consumidores. El centinela deja de ser el propietario y pasa a pedir.
+Ahora la posee `CamaraCompartida`
+([vision_engine.py:40](vision_engine.py#L40)): un hilo captura y guarda el
+último fotograma, y los interesados se suscriben
+([vision_engine.py:98](vision_engine.py#L98)). Se abre con el primero y se
+suelta con el último. `start_camera()`, `stop_camera()` y
+`check_presence()` conservan nombre y firma, así que `kalix_neural` no
+cambió en ninguna de sus tres llamadas: lo que cambia es quién es el dueño
+del dispositivo, no lo que ve quien vigila.
 
-Es trabajo invisible -no añade ninguna función- y sin él las fases 2 y 3 no
-se pueden hacer.
+Cada suscriptor declara su cadencia y el hilo va al máximo pedido. El
+centinela pide 5 fps -mira cada tres segundos-, los gestos pedirán 15.
+Capturar siempre a 30 costaría un tercio de núcleo para que el centinela
+tire 89 de cada 90 fotogramas.
 
-**Qué se mide:** que el centinela detecta presencia igual que antes, con y
-sin gestos activos. Y G4: KALIX en marcha, con MediaPipe cargado, contra
-`herramientas/medir_eco.py`.
+**Comprobado con la webcam real:** un solo dispositivo, dos consumidores,
+ambos con fotograma de 640x480; la cadencia sube a 15 al entrar los gestos
+y vuelve a 5 al salir; el dispositivo se libera solo cuando se va el
+último.
+
+**Comprobado en la suite:** 16 tests nuevos en
+[tests/test_camara_compartida.py](tests/test_camara_compartida.py), con una
+cámara de mentira -una suite que necesita una webcam conectada acaba
+desactivada-. La suite completa pasa de 658 a 674.
+
+**G4, al nivel que se puede automatizar:** los 99 tests del fusible
+anti-eco, la interrupción, la voz limpia y el umbral de escucha pasan con
+`mediapipe` y su PortAudio cargados en el mismo proceso.
+
+### Lo que encontró la fase
+
+Un `print` con emoji dentro del hilo de captura **mataba el hilo**, de
+forma intermitente, según si el stdout de turno admitía `reconfigure`. Es
+exactamente el fallo que [kalix_console.py](kalix_console.py) se escribió
+para prevenir, pero aquí el subsistema que se caía era el dueño único de la
+webcam: la cámara se quedaba tomada y el centinela dejaba de ver sin decir
+nada. Los diagnósticos del hilo pasan por `_avisar()`
+([vision_engine.py:18](vision_engine.py#L18)), que no puede propagar una
+excepción.
+
+### Lo que queda por comprobar en vivo
+
+Dos cosas que no se pueden automatizar sin una persona delante:
+
+1. **Que el centinela sigue viendo una cara de verdad.** Los tests
+   verifican la tubería con un cascade de mentira, porque la única captura
+   de referencia del repositorio no tiene ninguna cara detectable. Que
+   `check_presence()` diga `True` con alguien sentado delante hay que
+   mirarlo.
+2. **G4 completo:** `herramientas/medir_eco.py` con KALIX en marcha y el
+   módulo de gestos cargado, contra la línea base de PLAN_ANTIECO.
 
 **Criterio de parada:** si el centinela empeora, se para. Un gesto nuevo no
 compensa una vigilancia rota.
