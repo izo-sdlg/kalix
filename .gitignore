@@ -50,6 +50,12 @@ _backup_pre_upgrade/
 kalix_debug_camara.jpg
 
 # ---------------------------------------------------------------------
+# Modelos de MediaPipe (~15 MB). Los baja herramientas/probar_gestos.py:
+#     venv\Scripts\python.exe herramientas/probar_gestos.py --descargar
+# ---------------------------------------------------------------------
+modelos/
+
+# ---------------------------------------------------------------------
 # Sistema operativo
 # ---------------------------------------------------------------------
 Thumbs.db

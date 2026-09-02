@@ -108,6 +108,22 @@ opencv-contrib-python>=4.10.0
 pillow>=12.3.0
 
 # ---------------------------------------------------------------------
+# FASE 9 - Control por gestos con la cámara (ver PLAN_GESTOS.md)
+# ---------------------------------------------------------------------
+# Da los 21 puntos de la mano y un clasificador de 7 gestos ya entrenado.
+#
+# Se comprobó con --dry-run ANTES de instalarlo: no toca numpy, torch,
+# easyocr ni opencv. Es justo el riesgo que tiene TensorFlow y que está
+# avisado más arriba, así que aquí se midió en vez de suponerlo. Arrastra
+# absl-py, sounddevice y matplotlib como dependencias suyas.
+#
+# OJO: mediapipe 1.0 ELIMINÓ `mediapipe.solutions` -el `mp.solutions.hands`
+# de todos los tutoriales de internet-. Solo existe la API de Tasks, que
+# necesita ficheros de modelo .task en disco. No vienen en el paquete:
+#     venv\Scripts\python.exe herramientas/probar_gestos.py --descargar
+mediapipe>=1.0.1
+
+# ---------------------------------------------------------------------
 # FASE 5 - Memoria Vectorial a Largo Plazo
 # ---------------------------------------------------------------------
 chromadb>=1.5.9

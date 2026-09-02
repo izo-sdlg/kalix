@@ -1,0 +1,528 @@
+"""
+Mide si el seguimiento de manos sirve con TU cámara, TU luz y TU escritorio.
+
+    # Descargar los modelos (una vez, ~15 MB en total)
+    venv\\Scripts\\python.exe herramientas/probar_gestos.py --descargar
+
+    # Ver la mano dibujada en vivo. ESC para salir.
+    venv\\Scripts\\python.exe herramientas/probar_gestos.py --ventana
+
+    # Medida a ciegas: 20 segundos y una tabla de números
+    venv\\Scripts\\python.exe herramientas/probar_gestos.py --medir 20
+
+    # Lo mismo, pero clasificando gestos en vez de solo puntos
+    venv\\Scripts\\python.exe herramientas/probar_gestos.py --ventana --gestos
+
+    # Guion guiado: te pide cada gesto y puntua uno por uno. El mas fiable.
+    venv\\Scripts\\python.exe herramientas/probar_gestos.py --guiado
+
+Por qué existe
+--------------
+Los vídeos de control por gestos se graban con buena luz, una webcam cara y
+la mano a 40 cm del objetivo. La pregunta que decide si esto entra en KALIX
+no es "¿funciona MediaPipe?" -claro que funciona-, sino "¿funciona a la
+distancia a la que yo me siento, con la luz que tengo, sin que se me caiga
+la detección cada dos segundos?". Eso solo se sabe midiéndolo aquí.
+
+Los tres números que importan
+-----------------------------
+    cobertura   % de fotogramas en los que encuentra la mano. Por debajo
+                del 90% con la mano quieta y visible, los gestos van a
+                sentirse rotos: no es que falle el gesto, es que la mano
+                desaparece a mitad.
+
+    latencia    ms desde que el fotograma existe hasta que hay resultado.
+                Por debajo de ~100 ms de mano-a-acción se siente inmediato;
+                por encima de ~200 ms se siente que el PC va detrás de ti.
+
+    CPU         cuánto núcleo se come el bucle. KALIX ya comparte máquina
+                con Whisper y EasyOCR; si esto pide un núcleo entero, hay
+                que bajar los fps antes de plantearse nada más.
+
+Sobre la API
+------------
+MediaPipe 1.0 ELIMINÓ `mediapipe.solutions` (el `mp.solutions.hands` de
+todos los tutoriales). Solo existe la API de Tasks, que necesita un fichero
+de modelo `.task` en disco. Por eso hace falta `--descargar` y por eso
+aquí se dibujan los huesos a mano: ya no viene `drawing_utils`.
+
+Este fichero NO toca nada de KALIX. Es una sonda: se ejecuta, escupe
+números y se va.
+"""
+import argparse
+import statistics
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+RAIZ = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(RAIZ))
+
+import kalix_console  # noqa: F401,E402
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+
+CARPETA_MODELOS = RAIZ / "modelos"
+
+#: Los dos modelos oficiales de MediaPipe. El primero da los 21 puntos de
+#: la mano; el segundo da además una etiqueta de gesto ya entrenada.
+MODELOS = {
+    "manos": (
+        "hand_landmarker.task",
+        "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+        "hand_landmarker/float16/1/hand_landmarker.task",
+    ),
+    "gestos": (
+        "gesture_recognizer.task",
+        "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/"
+        "gesture_recognizer/float16/1/gesture_recognizer.task",
+    ),
+}
+
+#: Topología de la mano: qué punto se une con cuál para dibujar el esqueleto.
+#: Venía en mp.solutions.hands.HAND_CONNECTIONS, que ya no existe.
+HUESOS = [
+    (0, 1), (1, 2), (2, 3), (3, 4),            # pulgar
+    (0, 5), (5, 6), (6, 7), (7, 8),            # índice
+    (5, 9), (9, 10), (10, 11), (11, 12),       # corazón
+    (9, 13), (13, 14), (14, 15), (15, 16),     # anular
+    (13, 17), (17, 18), (18, 19), (19, 20),    # meñique
+    (0, 17),                                   # base de la palma
+]
+
+#: Punta del pulgar y punta del índice: la distancia entre estos dos es el
+#: pellizco, que es el candidato natural a "clic".
+PULGAR, INDICE = 4, 8
+
+#: Marca los pasos del guion que no se puntúan contra el clasificador, sino
+#: midiendo la distancia del pellizco.
+MIDE_PELLIZCO = "<pellizco>"
+
+#: El guion del modo guiado.
+#:
+#: Existe porque la primera medida de 20 segundos no sirvió para decidir
+#: nada: el usuario alternaba cuatro gestos a ojo y el informe solo decía
+#: "Open_Palm x404, None x149". Sin saber QUÉ se estaba haciendo en cada
+#: fotograma, un fallo del clasificador y una pose mal hecha son
+#: indistinguibles.
+#:
+#: Los siete primeros son las etiquetas exactas que trae labels.txt dentro
+#: del modelo. Los dos últimos no son gestos del clasificador: miden la
+#: separación pulgar-índice en sus dos extremos, que es de donde sale el
+#: umbral del clic.
+#:
+#: El texto va sin tildes a propósito: cv2.putText solo dibuja ASCII y
+#: convierte cualquier otra cosa en interrogantes.
+GUION = [
+    ("Open_Palm", "PALMA ABIERTA", "mano abierta, dedos separados, palma a la camara"),
+    ("Closed_Fist", "PUNO CERRADO", "puno cerrado, nudillos hacia la camara"),
+    ("Pointing_Up", "SENALAR ARRIBA", "solo el indice estirado hacia arriba"),
+    ("Thumb_Up", "PULGAR ARRIBA", "puno de lado, pulgar hacia arriba"),
+    ("Thumb_Down", "PULGAR ABAJO", "lo mismo, pulgar hacia abajo"),
+    ("Victory", "VICTORIA", "indice y corazon en V, los demas cerrados"),
+    ("ILoveYou", "TE QUIERO", "pulgar, indice y menique fuera; corazon y anular doblados"),
+    (MIDE_PELLIZCO, "PELLIZCO CERRADO", "yema del pulgar TOCANDO la del indice"),
+    (MIDE_PELLIZCO, "PELLIZCO ABIERTO", "pulgar e indice bien separados"),
+]
+
+
+def descargar_modelos():
+    """Trae los .task de la nube de MediaPipe. Solo hace falta una vez."""
+    CARPETA_MODELOS.mkdir(exist_ok=True)
+    for nombre, url in MODELOS.values():
+        destino = CARPETA_MODELOS / nombre
+        if destino.exists():
+            print(f"  ya estaba  {nombre} ({destino.stat().st_size / 1e6:.1f} MB)")
+            continue
+        print(f"  bajando    {nombre} ...", end="", flush=True)
+        urllib.request.urlretrieve(url, destino)
+        print(f" {destino.stat().st_size / 1e6:.1f} MB")
+    print(f"\nModelos en {CARPETA_MODELOS}")
+
+
+def _exigir_modelo(nombre):
+    ruta = CARPETA_MODELOS / nombre
+    if not ruta.exists():
+        print(f"[FALTA] No encuentro {ruta}")
+        print("        Ejecuta primero:  --descargar")
+        raise SystemExit(1)
+    return str(ruta)
+
+
+def crear_detector(usar_gestos, num_manos=1):
+    """
+    Construye el detector en modo VIDEO.
+
+    VIDEO y no IMAGE a propósito: en modo VIDEO, MediaPipe reutiliza la
+    posición del fotograma anterior para no volver a buscar la mano desde
+    cero cada vez. Es más rápido y mucho más estable, y es el modo que se
+    usaría de verdad en un bucle de webcam. Medir en IMAGE daría números
+    peores que la realidad.
+
+    Devuelve (detector, procesar, es_gestos). `procesar` viene ya resuelto
+    porque los dos detectores NO comparten el nombre del método: el de
+    manos es `detect_for_video` y el de gestos `recognize_for_video`.
+    Suponer que era el mismo costó un AttributeError en la primera prueba.
+    """
+    from mediapipe.tasks.python import BaseOptions
+    from mediapipe.tasks.python import vision
+
+    if usar_gestos:
+        ruta = _exigir_modelo(MODELOS["gestos"][0])
+        opciones = vision.GestureRecognizerOptions(
+            base_options=BaseOptions(model_asset_path=ruta),
+            running_mode=vision.RunningMode.VIDEO,
+            num_hands=num_manos,
+        )
+        detector = vision.GestureRecognizer.create_from_options(opciones)
+        return detector, detector.recognize_for_video, True
+
+    ruta = _exigir_modelo(MODELOS["manos"][0])
+    opciones = vision.HandLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=ruta),
+        running_mode=vision.RunningMode.VIDEO,
+        num_hands=num_manos,
+    )
+    detector = vision.HandLandmarker.create_from_options(opciones)
+    return detector, detector.detect_for_video, False
+
+
+def abrir_camara(indice=0):
+    cap = cv2.VideoCapture(indice, cv2.CAP_DSHOW)
+    time.sleep(1.5)  # ajuste de exposición, igual que en vision_engine
+    if not cap.isOpened():
+        print(f"[FALLO] No pude abrir la cámara {indice}.")
+        print("        Si KALIX está abierto con el Modo Centinela activo, la tiene ocupada:")
+        print("        en Windows dos procesos no pueden abrir la misma webcam.")
+        raise SystemExit(1)
+    return cap
+
+
+def _a_imagen_mp(marco_bgr):
+    import mediapipe as mp
+    rgb = cv2.cvtColor(marco_bgr, cv2.COLOR_BGR2RGB)
+    return mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+
+
+def _puntos_en_pixeles(mano, ancho, alto):
+    return [(int(p.x * ancho), int(p.y * alto)) for p in mano]
+
+
+def _pellizco(pts):
+    """
+    Distancia pulgar-índice dividida por el ancho de la palma.
+
+    Se normaliza a propósito: en píxeles crudos, acercar la mano a la
+    cámara agranda la separación y el umbral del clic dejaría de valer.
+    Dividido por la palma, el número significa lo mismo a 30 cm que a 1 m.
+    """
+    separacion = np.hypot(pts[PULGAR][0] - pts[INDICE][0], pts[PULGAR][1] - pts[INDICE][1])
+    palma = max(np.hypot(pts[0][0] - pts[5][0], pts[0][1] - pts[5][1]), 1)
+    return separacion / palma
+
+
+def dibujar(marco, pts, etiqueta, valor_pellizco):
+    alto = marco.shape[0]
+    for a, b in HUESOS:
+        cv2.line(marco, pts[a], pts[b], (0, 220, 255), 2)
+    for i, (x, y) in enumerate(pts):
+        color = (0, 0, 255) if i in (PULGAR, INDICE) else (255, 255, 255)
+        cv2.circle(marco, (x, y), 4, color, -1)
+
+    cv2.line(marco, pts[PULGAR], pts[INDICE], (0, 0, 255), 1)
+    cv2.putText(marco, f"pellizco {valor_pellizco:.2f}", (10, alto - 15),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+    if etiqueta:
+        cv2.putText(marco, etiqueta, (10, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+
+
+def _resultado_manos(res, es_gestos):
+    """Normaliza la respuesta de los dos detectores a (puntos, etiqueta)."""
+    manos = res.hand_landmarks if res.hand_landmarks else []
+    if not manos:
+        return None, None
+    etiqueta = None
+    if es_gestos and getattr(res, "gestures", None):
+        top = res.gestures[0][0]
+        etiqueta = f"{top.category_name} {top.score:.2f}"
+    return manos[0], etiqueta
+
+
+def ejecutar(segundos, ventana, usar_gestos, camara):
+    import psutil
+
+    detector, procesar, es_gestos = crear_detector(usar_gestos)
+    cap = abrir_camara(camara)
+    proc = psutil.Process()
+    proc.cpu_percent(None)  # primera llamada: arranca el contador
+
+    latencias, pellizcos = [], []
+    total = con_mano = 0
+    gestos_vistos = {}
+    t0 = time.perf_counter()
+    print(f"\nMidiendo {'con clasificador de gestos' if usar_gestos else 'solo puntos de la mano'}"
+          f"{' - ESC para salir' if ventana else ''}...\n")
+
+    try:
+        while True:
+            transcurrido = time.perf_counter() - t0
+            if segundos and transcurrido >= segundos:
+                break
+            ok, marco = cap.read()
+            if not ok:
+                break
+            marco = cv2.flip(marco, 1)  # espejo: mover la mano a la derecha va a la derecha
+            total += 1
+
+            t_ini = time.perf_counter()
+            res = procesar(_a_imagen_mp(marco), int(transcurrido * 1000))
+            latencias.append((time.perf_counter() - t_ini) * 1000)
+
+            mano, etiqueta = _resultado_manos(res, es_gestos)
+            if mano is not None:
+                con_mano += 1
+                if etiqueta:
+                    nombre = etiqueta.split()[0]
+                    gestos_vistos[nombre] = gestos_vistos.get(nombre, 0) + 1
+                alto, ancho = marco.shape[:2]
+                pts = _puntos_en_pixeles(mano, ancho, alto)
+                valor = _pellizco(pts)
+                pellizcos.append(valor)
+                if ventana:
+                    dibujar(marco, pts, etiqueta, valor)
+
+            if ventana:
+                cv2.putText(marco, f"{total / max(transcurrido, 0.001):5.1f} fps",
+                            (marco.shape[1] - 130, 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 2)
+                cv2.imshow("KALIX - sonda de gestos (ESC para salir)", marco)
+                if cv2.waitKey(1) & 0xFF == 27:
+                    break
+    except KeyboardInterrupt:
+        print("\n(interrumpido)")
+    finally:
+        cpu = proc.cpu_percent(None)
+        cap.release()
+        cv2.destroyAllWindows()
+        detector.close()
+
+    informe(total, con_mano, time.perf_counter() - t0,
+            latencias, pellizcos, cpu, gestos_vistos)
+
+
+def informe(total, con_mano, duracion, latencias, pellizcos, cpu, gestos_vistos):
+    if not total:
+        print("No se leyó ni un fotograma. ¿La cámara está ocupada?")
+        return
+    cobertura = con_mano / total * 100
+    print("=" * 58)
+    print(f"  fotogramas          {total} en {duracion:.1f} s  ->  {total / duracion:.1f} fps")
+    print(f"  cobertura de mano   {cobertura:.1f} %  ({con_mano}/{total})")
+    if latencias:
+        peor = sorted(latencias)[min(int(len(latencias) * 0.95), len(latencias) - 1)]
+        print(f"  latencia inferencia {statistics.mean(latencias):.1f} ms de media"
+              f"   |  peor 5%: {peor:.1f} ms")
+        print(f"  mano -> accion      ~{32 + statistics.mean(latencias):.0f} ms"
+              f"   (32 ms de captura + inferencia)")
+    print(f"  CPU del proceso     {cpu:.0f} % de un nucleo")
+    if pellizcos:
+        print(f"  pellizco            min {min(pellizcos):.2f}  max {max(pellizcos):.2f}"
+              f"   (separacion entre cerrado y abierto)")
+    if gestos_vistos:
+        print("  gestos detectados   " + ", ".join(
+            f"{g} x{n}" for g, n in sorted(gestos_vistos.items(), key=lambda kv: -kv[1])))
+    print("=" * 58)
+
+    print("\nVeredicto:")
+    if cobertura >= 90:
+        print("  [OK]      Te ve de forma fiable. Los gestos discretos van a funcionar.")
+    elif cobertura >= 70:
+        print("  [REGULAR] Te pierde a ratos. Prueba con mas luz de frente o la mano mas cerca.")
+    else:
+        print("  [MALO]    Apenas te encuentra. Revisa luz y encuadre antes de seguir.")
+    if latencias and statistics.mean(latencias) > 60:
+        print("  [AVISO]   La inferencia va lenta; habria que bajar a 15 fps.")
+    if cpu > 60:
+        print("  [AVISO]   Se come demasiado nucleo para convivir con Whisper y EasyOCR.")
+
+
+def _cartel(marco, titulo, ayuda, pie, color):
+    """Rótulo grande sobre el fotograma: qué hacer y cuánto queda."""
+    alto, ancho = marco.shape[:2]
+    cv2.rectangle(marco, (0, 0), (ancho, 78), (0, 0, 0), -1)
+    cv2.putText(marco, titulo, (12, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.95, color, 2)
+    cv2.putText(marco, ayuda, (12, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (200, 200, 200), 1)
+    cv2.putText(marco, pie, (12, alto - 42), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+
+
+def ejecutar_guiado(camara, prepara=3.0, mide=4.0):
+    """
+    Recorre el guion gesto a gesto y puntúa cada uno por separado.
+
+    La ventana está siempre abierta a propósito: en la prueba a ciegas no
+    se podía saber si un gesto fallaba o si la mano estaba fuera del
+    encuadre, y esas dos cosas piden arreglos opuestos.
+    """
+    detector, procesar, _ = crear_detector(usar_gestos=True)
+    cap = abrir_camara(camara)
+    resultados = []
+    t_global = time.perf_counter()
+
+    print(f"\nGuion de {len(GUION)} pasos, {prepara:.0f} s para colocarte y "
+          f"{mide:.0f} s de medida cada uno. ESC para abortar.\n")
+
+    abortado = False
+    try:
+        for indice, (esperado, titulo, ayuda) in enumerate(GUION, 1):
+            muestras = []
+            t_paso = time.perf_counter()
+            while True:
+                fase_t = time.perf_counter() - t_paso
+                if fase_t >= prepara + mide:
+                    break
+                ok, marco = cap.read()
+                if not ok:
+                    break
+                marco = cv2.flip(marco, 1)
+
+                res = procesar(_a_imagen_mp(marco),
+                               int((time.perf_counter() - t_global) * 1000))
+                mano, etiqueta = _resultado_manos(res, True)
+
+                midiendo = fase_t >= prepara
+                valor = None
+                if mano is not None:
+                    alto, ancho = marco.shape[:2]
+                    pts = _puntos_en_pixeles(mano, ancho, alto)
+                    valor = _pellizco(pts)
+                    dibujar(marco, pts, etiqueta, valor)
+                    if midiendo:
+                        nombre = etiqueta.split()[0] if etiqueta else "None"
+                        score = float(etiqueta.split()[1]) if etiqueta else 0.0
+                        muestras.append((nombre, score, valor))
+                elif midiendo:
+                    muestras.append((None, 0.0, None))
+
+                if midiendo:
+                    pie = f"MIDIENDO  {prepara + mide - fase_t:.1f}s"
+                    color = (0, 255, 0)
+                else:
+                    pie = f"preparate... {prepara - fase_t:.1f}s"
+                    color = (0, 200, 255)
+                _cartel(marco, f"[{indice}/{len(GUION)}] {titulo}", ayuda, pie, color)
+                cv2.imshow("KALIX - guion de gestos (ESC para abortar)", marco)
+                if cv2.waitKey(1) & 0xFF == 27:
+                    abortado = True
+                    break
+            if abortado:
+                break
+            resultados.append((esperado, titulo, muestras))
+            print(f"  [{indice}/{len(GUION)}] {titulo:22s} {len(muestras)} muestras")
+    except KeyboardInterrupt:
+        print("\n(interrumpido)")
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+        detector.close()
+
+    if abortado:
+        print("\nAbortado: no hay informe con el guion a medias.")
+        return
+    informe_guiado(resultados)
+
+
+def informe_guiado(resultados):
+    """Tabla por gesto: acierto, con qué se confunde y qué pellizco da."""
+    if not resultados:
+        return
+    print("\n" + "=" * 74)
+    print(f"  {'gesto':<22}{'acierto':>9}{'confianza':>11}{'sin mano':>10}  confundido con")
+    print("  " + "-" * 70)
+
+    usables, fallidos = [], []
+    pellizcos_paso = {}
+
+    for esperado, titulo, muestras in resultados:
+        if not muestras:
+            print(f"  {titulo:<22}{'sin datos':>9}")
+            continue
+        con_mano = [m for m in muestras if m[0] is not None]
+        sin_mano = len(muestras) - len(con_mano)
+        valores = [m[2] for m in con_mano if m[2] is not None]
+
+        if esperado == MIDE_PELLIZCO:
+            pellizcos_paso[titulo] = valores
+            resumen = (f"media {statistics.mean(valores):.2f}" if valores else "sin datos")
+            print(f"  {titulo:<22}{'-':>9}{'-':>11}{sin_mano:>10}  {resumen}")
+            continue
+
+        aciertos = [m for m in con_mano if m[0] == esperado]
+        pct = len(aciertos) / len(muestras) * 100 if muestras else 0
+        conf = statistics.mean([m[1] for m in aciertos]) if aciertos else 0.0
+
+        otros = {}
+        for nombre, _, _ in con_mano:
+            if nombre != esperado:
+                otros[nombre] = otros.get(nombre, 0) + 1
+        if otros:
+            peor, veces = max(otros.items(), key=lambda kv: kv[1])
+            confusion = f"{peor} ({veces / len(muestras) * 100:.0f}%)"
+        else:
+            confusion = "-"
+
+        print(f"  {titulo:<22}{pct:>8.0f}%{conf:>11.2f}{sin_mano:>10}  {confusion}")
+        (usables if pct >= 80 else fallidos).append((titulo, pct))
+
+    print("=" * 74)
+
+    print("\nVeredicto:")
+    if usables:
+        print("  Fiables (>=80%):  " + ", ".join(f"{t} {p:.0f}%" for t, p in usables))
+    if fallidos:
+        print("  NO fiables:       " + ", ".join(f"{t} {p:.0f}%" for t, p in fallidos))
+        print("                    -> derivar estos de la geometria de los 21 puntos.")
+
+    cerrado = pellizcos_paso.get("PELLIZCO CERRADO") or []
+    abierto = pellizcos_paso.get("PELLIZCO ABIERTO") or []
+    if cerrado and abierto:
+        alto_c, bajo_a = max(cerrado), min(abierto)
+        print(f"\n  Pellizco: cerrado llega hasta {alto_c:.2f}, abierto baja hasta {bajo_a:.2f}")
+        if bajo_a > alto_c:
+            print(f"    Separacion limpia. Umbrales con histeresis: "
+                  f"cierra por debajo de {alto_c + (bajo_a - alto_c) * 0.33:.2f}, "
+                  f"abre por encima de {alto_c + (bajo_a - alto_c) * 0.66:.2f}")
+        else:
+            print("    Los dos rangos se solapan: el umbral fijo daria clics fantasma.")
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--descargar", action="store_true", help="baja los modelos .task y sale")
+    p.add_argument("--ventana", action="store_true", help="muestra la camara con la mano dibujada")
+    p.add_argument("--medir", type=int, nargs="?", const=20, metavar="SEG",
+                   help="mide N segundos sin ventana (por defecto 20)")
+    p.add_argument("--gestos", action="store_true",
+                   help="usa el clasificador de gestos ya entrenado")
+    p.add_argument("--guiado", action="store_true",
+                   help="te va pidiendo cada gesto y puntua uno por uno (lo mas fiable)")
+    p.add_argument("--camara", type=int, default=0, help="indice de la webcam (por defecto 0)")
+    args = p.parse_args()
+
+    if args.descargar:
+        descargar_modelos()
+        return
+    if args.guiado:
+        ejecutar_guiado(args.camara)
+        return
+    if not args.ventana and args.medir is None:
+        p.print_help()
+        return
+    ejecutar(segundos=args.medir, ventana=args.ventana,
+             usar_gestos=args.gestos, camara=args.camara)
+
+
+if __name__ == "__main__":
+    main()
