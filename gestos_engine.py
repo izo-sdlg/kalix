@@ -185,7 +185,14 @@ class InterpreteDeGestos:
         nadie ha medido.
         """
         manos = list(manos or [])
-        llave = self._buscar_llave(manos)
+        # La llave solo existe si el candado está exigido. Buscarla siempre
+        # tenía una consecuencia que no se ve leyendo el código: al deslizar,
+        # la mano va ABIERTA y el clasificador la da como Open_Palm, así que
+        # se marcaba como llave, no quedaba mano actora y la traza del
+        # movimiento se borraba en cada fotograma. Con el candado apagado el
+        # deslizamiento no podía dispararse jamás -y los otros gestos sí,
+        # porque puño, victoria y pellizco no son Open_Palm-.
+        llave = self._buscar_llave(manos) if self.exigir_candado else None
         self._actualizar_candado(llave is not None)
 
         actor = next((m for m in manos if m is not llave), None)

@@ -189,6 +189,35 @@ class TestDeslizamiento:
         lento = [[mano(x=0.10 + 0.02 * n)] for n in range(40)]
         assert alimentar(i, lento, paso=0.5) == []
 
+    def test_se_desliza_con_la_mano_ABIERTA(self):
+        """
+        Como se hace de verdad. Los demás tests de esta clase deslizan con
+        gesto "None" y por eso no vieron el fallo: al deslizar la mano va
+        abierta, el clasificador la da como Open_Palm, y buscar la llave
+        del candado incluso con el candado apagado la sacaba de ser la mano
+        actora. La traza se borraba en cada fotograma y el deslizamiento no
+        se disparaba nunca. Los otros tres gestos no lo sufrían porque
+        ninguno es Open_Palm.
+        """
+        i = InterpreteDeGestos(exigir_candado=False, desplazamiento_minimo=0.25)
+        abierta = [[mano(LLAVE, x=0.20 + 0.10 * n)] for n in range(5)]
+        assert alimentar(i, abierta) == ["gesto_pestana_siguiente"]
+
+    def test_con_candado_la_mano_de_la_llave_no_desliza(self):
+        """
+        Y el reverso: con el candado exigido, la mano que sostiene la palma
+        es la llave y no puede además dar órdenes moviéndose.
+        """
+        i = InterpreteDeGestos(exigir_candado=True, desplazamiento_minimo=0.25)
+        sola = [[mano(LLAVE, x=0.20 + 0.10 * n)] for n in range(5)]
+        assert alimentar(i, sola) == []
+
+    def test_con_candado_desliza_la_otra_mano(self):
+        i = InterpreteDeGestos(exigir_candado=True, desplazamiento_minimo=0.25)
+        pareja = [[mano(LLAVE, x=0.10), mano("None", x=0.20 + 0.10 * n)]
+                  for n in range(5)]
+        assert alimentar(i, pareja) == ["gesto_pestana_siguiente"]
+
     def test_el_reposo_impide_el_rebote(self):
         """
         Un brazo no se para en seco: sin reposo, la cola del propio
