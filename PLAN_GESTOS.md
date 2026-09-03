@@ -25,7 +25,7 @@ La regla que manda en todas las fases, heredada de [PLAN_CUERPO.md](PLAN_CUERPO.
 |---|---|
 | Fase 0 · medir antes de escribir | ✅ hecha |
 | Fase 1 · un solo dueño de la cámara | ✅ hecha · 2 comprobaciones en vivo pendientes |
-| Fase 2 · gestos discretos, armados a mano | ✅ escrita · falta usarla y medirla |
+| Fase 2 · gestos discretos, armados a mano | ✅ escrita · 3 de 5 gestos probados en vivo |
 | Fase 3 · el candado | ⬜ pendiente · mecanismo ya medido |
 | Fase 4 · puntero continuo | 🗄️ condicionada a la Fase 2 |
 | Fase 4 · cada mano su objetivo | 🗄️ necesita seguimiento posicional |
@@ -478,21 +478,68 @@ descubrir:
 
 ## Por dónde seguir
 
-Lo hecho hasta aquí está en las ramas de commits de `PLAN_GESTOS`, y el
-estado real es el de la tabla de arriba. Lo siguiente, en orden:
+### Qué se ha probado en vivo, y qué no
 
-**1. Usarlo.** La Fase 2 está escrita y probada, pero nadie la ha usado
-todavía con las manos delante de la cámara. Se enciende diciendo «modo
-gestos». Lo que hay que mirar:
+Primera sesión con las manos delante de la cámara. Encendiendo con «modo
+gestos»:
 
-- que el pellizco haga clic cuando se quiere y solo cuando se quiere;
-- que un deslizamiento cambie **una** pestaña y no dos;
-- que el puño apague, y que el freno de emergencia también.
+| Gesto | Estado |
+|---|---|
+| Pellizco → clic | ✅ funciona |
+| `Victory` → ventana a la otra pantalla | ✅ funciona |
+| `Closed_Fist` → apagar | ✅ funciona |
+| Deslizar derecha → siguiente pestaña | ⚠️ **no probado tras el arreglo** |
+| Deslizar izquierda → anterior | ⚠️ **no probado tras el arreglo** |
 
-**2. Medir los falsos positivos**, que es el criterio de parada de la fase:
-cuántos gestos se disparan solos por hora de uso normal con el modo
-encendido. Si dispara mientras se gesticula al hablar, se para y se va a la
-Fase 3 sin añadir un gesto más.
+Los dos deslizamientos **no hacían nada** en esa sesión. La causa está
+arreglada y explicada abajo, pero **el arreglo no se ha vuelto a probar
+todavía**: no darlo por bueno hasta verlo funcionando.
+
+### El fallo del deslizamiento, y por qué no lo vio ningún test
+
+`observar()` buscaba la llave del candado siempre, también con el candado
+apagado. Al deslizar, la mano va **abierta**, el clasificador la da como
+`Open_Palm` -que es la llave-, así que esa mano quedaba marcada como llave y
+no como actora. Sin mano actora se borraba la traza del movimiento en cada
+fotograma y el desplazamiento no podía acumularse nunca.
+
+Los otros tres gestos no lo sufrían porque ninguno es `Open_Palm`. Por eso el
+síntoma parecía «los deslizamientos no van» y no «la mano abierta no puede
+dar órdenes», que es lo que pasaba.
+
+Los cuatro tests de deslizamiento fabricaban la mano con gesto `"None"`, que
+no es como se desliza de verdad. Es un hueco de los que no se ven hasta que
+alguien usa la cosa, y la lección se parece mucho a la del protocolo de
+medida: **una prueba que no reproduce la postura real no prueba el gesto
+real.**
+
+### La prueba pendiente
+
+**1. Que los deslizamientos funcionen.** Encender «modo gestos» -si ya
+estaban encendidos, apagar y volver a encender, porque el intérprete se
+construye al arrancar el bucle-, poner el foco en un navegador con varias
+pestañas y deslizar la mano **abierta** un cuarto del ancho del encuadre en
+menos de medio segundo.
+
+- Si no pasa nada, el problema es el umbral: `desplazamiento_minimo=0,25` en
+  `ventana_deslizamiento=0,6` s. Bajarlo a 0,15 o, mejor, medir cuánto se
+  desplaza la mano de verdad y fijarlo con un número propio, como se hizo con
+  el pellizco.
+- Si cambia **dos** pestañas de un gesto, lo corto es
+  `reposo_deslizamiento=0,8` s.
+
+**2. La prueba del silencio**, que es el criterio de parada de la fase: con
+los gestos encendidos, hablar y gesticular normal un par de minutos sin
+mirar a la cámara. No debería dispararse nada. Cada gesto imprime su línea en
+la consola (`>>> [GESTOS] 🤏 clic`), así que ahí se ve lo que saltó aunque no
+se note el efecto.
+
+Si dispara solo mientras se gesticula al hablar, se para y se va a la Fase 3
+sin añadir un gesto más.
+
+**Antes de probar:** el pellizco hace clic **donde esté el ratón** -la mano
+no mueve el cursor hasta la Fase 4-, así que conviene dejar el puntero sobre
+algo inofensivo. El freno sigue siendo `Ctrl`+`Shift`+`Q`.
 
 **3. La Fase 3.** El mecanismo ya está medido y la lógica ya está escrita y
 probada: basta con encender `exigir_candado=True` en el `InterpreteDeGestos`
@@ -507,7 +554,8 @@ modo **desarmado**, que tienen que ser exactamente cero.
   `herramientas/medir_eco.py` con el bucle de gestos **capturando** mientras
   KALIX habla. Ahora ya se puede hacer: enciende «modo gestos» y mide.
 - **El umbral del deslizamiento no está medido.** 0,25 de ancho de cuadro en
-  0,6 s es un valor razonado, no medido como lo están los del pellizco. Si
-  se queda corto o largo, es lo primero que hay que ajustar.
+  0,6 s es un valor razonado, no medido como lo están los del pellizco. Es el
+  único número del sistema que no salió de una medición, y por tanto el
+  primer sospechoso si el gesto se siente duro o se dispara de más.
 - **`Thumb_Up` y `Thumb_Down` están sin usar.** Acertaron el 100 %, pero no
   se les encontró acción natural. Están libres.
