@@ -662,39 +662,40 @@ def _leer_candado(manos):
     return idx_palma is not None, accion, idx_accion
 
 
-def ejecutar_candado(camara, mide=4.0):
+def ejecutar_candado(camara, mide=4.0, prepara=10.0):
     """
     Mide el interruptor de hombre muerto: una mano arma, la otra actúa.
 
-    Arranca solo, cuando ve la postura quieta durante un segundo. Ni cuenta
-    atrás ni teclas, y por el mismo motivo las dos veces:
+    Diez segundos para colocarse y cuatro de medida. Los diez segundos no
+    son generosidad: la primera versión daba tres y el mismo paso salió con
+    un 46% y un 84% en dos pasadas seguidas, porque se estaba midiendo a la
+    vez si el candado funciona y si dio tiempo a ponerse.
 
-      - La cuenta atrás fija de tres segundos medía dos cosas mezcladas
-        -si el candado funciona y si dio tiempo a colocarse-, y dio un 46%
-        y un 84% en el mismo paso de dos pasadas seguidas.
-      - Pedir la barra espaciadora obliga a quitar una mano del encuadre
-        para alcanzar el teclado, y la mano tarda en volver: el paso
-        CANDADO + PUNO salió con 1,8 manos de media y un 72% de armado, y
-        buena parte de ese 28% era la mano volviendo, no el candado
-        fallando.
+    Tampoco se pide ninguna tecla. Pulsar algo obliga a sacar una mano del
+    encuadre para alcanzar el teclado, y la mano tarda en volver: el paso
+    CANDADO + PUNO salió con 1,8 manos de media y un 72% de armado, y buena
+    parte de ese 28% era la mano regresando, no el candado fallando. Durante
+    la cuenta atrás el pie de la ventana dice cuántas manos ve y se pone
+    verde cuando la postura ya es la correcta, así que la confirmación
+    existe sin tocar nada.
 
-    Lo que se abre paso es SOLO el arranque: una vez empieza a medir, cuenta
-    todos los fotogramas, incluidos aquellos en los que el seguimiento
-    pierde una mano. Esa pérdida es un fallo real -en producción el candado
-    se abriría a mitad de la orden- y tiene que salir en el informe, no
-    filtrarse. Por eso el informe separa las dos causas: cuántos fotogramas
-    llegaron con las manos esperadas, y de esos, cuántos armaron.
+    Una vez empieza a medir se cuentan TODOS los fotogramas, incluidos
+    aquellos en los que el seguimiento pierde una mano. Filtrarlos sería
+    hacer trampa: si MediaPipe pierde la mano del candado 200 ms a mitad de
+    una orden, en producción el candado se abre de verdad. Por eso el
+    informe separa las dos causas -cuántos fotogramas llegaron con las manos
+    esperadas, y de esos cuántos armaron- en vez de esconder una.
     """
     detector, procesar, _ = crear_detector(usar_gestos=True, num_manos=2)
     cap = abrir_camara(camara)
     resultados = []
     t_global = time.perf_counter()
     print(f"\nGuion del candado, {len(GUION_CANDADO)} pasos.")
-    print("  Cada paso arranca solo al ver la postura quieta 1 s.")
+    print(f"  {prepara:.0f} s para colocarte y {mide:.0f} s de medida en cada uno.")
+    print("  El pie se pone VERDE cuando ya ve la postura correcta.")
     print("  No toques el teclado: quitar una mano del encuadre falsea la medida.")
     print("  ESC para abortar.\n")
 
-    ESTABLE = 1.0  # segundos con la postura correcta antes de empezar a medir
     abortado = False
     try:
         for indice, paso in enumerate(GUION_CANDADO, 1):
@@ -703,11 +704,7 @@ def ejecutar_candado(camara, mide=4.0):
             muestras = []
             midiendo = False
             t_medida = 0.0
-            estable_desde = None
-            # Sin teclado, un paso cuya postura no se alcanza nunca -mala luz,
-            # mano fuera de foco- se quedaría girando en silencio. Con tope se
-            # rinde y lo dice.
-            limite = time.perf_counter() + 60.0
+            t_paso = time.perf_counter()
             while True:
                 ok, marco = cap.read()
                 if not ok:
@@ -730,7 +727,11 @@ def ejecutar_candado(camara, mide=4.0):
 
                 estado = "ARMADO" if armado else "cerrado"
                 ahora = time.perf_counter()
-                if midiendo:
+                fase = ahora - t_paso
+                if fase >= prepara:
+                    if not midiendo:
+                        midiendo = True
+                        t_medida = ahora
                     queda = mide - (ahora - t_medida)
                     if queda <= 0:
                         break
@@ -738,26 +739,14 @@ def ejecutar_candado(camara, mide=4.0):
                     pie = f"MIDIENDO  {queda:.1f}s   ({estado})"
                     color = (0, 255, 0)
                 else:
-                    # El arranque sí exige la postura correcta; la medida no.
-                    if len(manos) == manos_esperadas:
-                        if estable_desde is None:
-                            estable_desde = ahora
-                        if ahora - estable_desde >= ESTABLE:
-                            midiendo = True
-                            t_medida = ahora
-                    else:
-                        estable_desde = None
-                    if estable_desde is not None:
-                        pie = f"quieto... {ESTABLE - (ahora - estable_desde):.1f}s"
-                        color = (0, 255, 0)
-                    else:
-                        pie = (f"pon {manos_esperadas} mano(s) en cuadro"
-                               f"  |  ahora veo {len(manos)}  |  candado: {estado}")
-                        color = (0, 200, 255)
-                        if ahora > limite:
-                            print(f"      [{titulo}] no llegue a ver "
-                                  f"{manos_esperadas} mano(s) en 60 s; lo salto.")
-                            break
+                    # Verde en cuanto la postura es la correcta: es la
+                    # confirmación de que se puede dejar de ajustar, y no
+                    # cuesta sacar una mano del encuadre para darla.
+                    listo = len(manos) == manos_esperadas
+                    pie = (f"preparate... {prepara - fase:4.1f}s   |   "
+                           f"veo {len(manos)} de {manos_esperadas} mano(s)"
+                           f"   |   candado: {estado}")
+                    color = (0, 255, 0) if listo else (0, 200, 255)
 
                 _cartel(marco, f"[{indice}/{len(GUION_CANDADO)}] {titulo}",
                         [ayuda_izq, ayuda_der], pie, color)
@@ -867,6 +856,8 @@ def main():
                    help="mide el interruptor de hombre muerto: una mano arma, la otra actua")
     p.add_argument("--manos", type=int, default=1, metavar="N",
                    help="cuantas manos seguir a la vez (por defecto 1)")
+    p.add_argument("--preparacion", type=float, default=None, metavar="SEG",
+                   help="segundos para colocarte en cada paso (10 en --candado, 3 en --guiado)")
     p.add_argument("--camara", type=int, default=0, help="indice de la webcam (por defecto 0)")
     args = p.parse_args()
 
@@ -874,10 +865,12 @@ def main():
         descargar_modelos()
         return
     if args.guiado:
-        ejecutar_guiado(args.camara)
+        ejecutar_guiado(args.camara,
+                        **({"prepara": args.preparacion} if args.preparacion else {}))
         return
     if args.candado:
-        ejecutar_candado(args.camara)
+        ejecutar_candado(args.camara,
+                         **({"prepara": args.preparacion} if args.preparacion else {}))
         return
     if not args.ventana and args.medir is None:
         p.print_help()
