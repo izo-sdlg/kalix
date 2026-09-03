@@ -184,8 +184,16 @@ class TestCicloDeVida:
     def test_parar_sin_haber_arrancado_no_revienta(self, bucle_de_prueba):
         bucle_de_prueba().parar()
 
-    def test_si_el_detector_no_se_puede_crear_lo_dice_y_suelta(self):
-        """Falta el modelo: hay que enterarse, no quedarse mudo."""
+    def test_si_el_detector_no_se_puede_crear_arrancar_lo_levanta(self):
+        """
+        Falta el modelo: hay que enterarse EN arrancar(), no después.
+
+        El trabajo de verdad -cargar 8 MB de modelo, abrir la cámara- pasa
+        en el hilo, así que arrancar() volvía siempre sin error y KALIX
+        anunciaba "gestos activados" antes de que nada hubiera arrancado.
+        El usuario veía unos gestos que no responden en vez de un fichero
+        que falta, que son dos problemas muy distintos de diagnosticar.
+        """
         camara = CamaraFalsa()
 
         def explota():
@@ -193,10 +201,18 @@ class TestCicloDeVida:
 
         b = BucleDeGestos(camara=camara, al_emitir=lambda i: None,
                           crear_detector=explota)
-        b.arrancar()
-        assert esperar_hasta(lambda: b.error is not None)
-        assert "no está el .task" in b.error
+        with pytest.raises(RuntimeError, match="no está el .task"):
+            b.arrancar()
         assert esperar_hasta(lambda: "gestos" in camara.bajas)
+
+    def test_arrancar_no_vuelve_antes_de_que_haya_camara(self, bucle_de_prueba):
+        """Si vuelve diciendo que sí, la suscripción ya tiene que existir."""
+        b = bucle_de_prueba()
+        b.arrancar()
+        try:
+            assert b.camara.suscritos == [("gestos", 60)]
+        finally:
+            b.parar()
 
 
 class TestEmision:

@@ -27,6 +27,7 @@ misma regla que ya documenta kalix_hotkeys.py.
 """
 import threading
 import time
+from pathlib import Path
 
 import kalix_console  # noqa: F401
 from gestos_engine import InterpreteDeGestos, Mano
@@ -36,7 +37,12 @@ CONSUMIDOR = "gestos"
 
 #: Dónde vive el modelo del clasificador. Lo baja la sonda:
 #:     venv\\Scripts\\python.exe herramientas/probar_gestos.py --descargar
-RUTA_MODELO = "modelos/gesture_recognizer.task"
+#:
+#: Absoluta y no relativa a proposito: KALIX no siempre arranca desde la
+#: carpeta del proyecto -un acceso directo, el ejecutable empaquetado-, y
+#: una ruta relativa fallaria ahi con un "no encuentro el modelo" que
+#: parece que falta el fichero cuando lo que falla es el directorio.
+RUTA_MODELO = str(Path(__file__).resolve().parent / "modelos" / "gesture_recognizer.task")
 
 
 def manos_desde_resultado(resultado):
@@ -90,20 +96,44 @@ class BucleDeGestos:
         self._crear_detector = crear_detector or self._detector_mediapipe
         self._hilo = None
         self._parar = threading.Event()
+        #: Se arma cuando el detector ya está creado y suscrito, o cuando el
+        #: intento ha fallado. Sirve para que arrancar() pueda decir la
+        #: verdad en vez de volver siempre con un "sí" optimista.
+        self._resuelto = threading.Event()
         self.error = None
 
     @property
     def activo(self):
         return self._hilo is not None and self._hilo.is_alive()
 
-    def arrancar(self):
+    def arrancar(self, espera=8.0):
+        """
+        Enciende el bucle y ESPERA a saber si de verdad arrancó.
+
+        Sin esta espera, arrancar() volvía siempre sin error porque el
+        trabajo de verdad -cargar un modelo de 8 MB, abrir la cámara- pasa
+        en el hilo. Si el modelo faltaba, KALIX anunciaba "gestos activados"
+        y luego no hacía nada: el peor fallo posible, porque parece que los
+        gestos no funcionan en vez de parecer que falta un fichero.
+
+        Levanta la excepción de verdad si no pudo arrancar.
+        """
         if self.activo:
             return
         self._parar.clear()
+        self._resuelto.clear()
         self.error = None
         self.interprete.reiniciar()
         self._hilo = threading.Thread(target=self._bucle, name="gestos", daemon=True)
         self._hilo.start()
+
+        if not self._resuelto.wait(timeout=espera):
+            # Ni listo ni roto: la carga se está eternizando. Se deja
+            # correr -puede acabar bien- pero se avisa de que no consta.
+            _avisar_consola("[GESTOS] tardando en arrancar; sigo esperando en segundo plano.")
+            return
+        if self.error:
+            raise RuntimeError(self.error)
 
     def parar(self):
         self._parar.set()
@@ -147,6 +177,7 @@ class BucleDeGestos:
         try:
             detector = self._crear_detector()
             self.camara.suscribir(CONSUMIDOR, fps=self.fps)
+            self._resuelto.set()   # ya hay detector y cámara: arrancó de verdad
             periodo = 1.0 / max(self.fps, 1)
             t0 = time.perf_counter()
             while not self._parar.is_set():
@@ -165,6 +196,8 @@ class BucleDeGestos:
             self.error = str(e)
             _avisar_consola(f"[GESTOS] ❌ {e}")
         finally:
+            # Pase lo que pase, quien espere en arrancar() deja de esperar.
+            self._resuelto.set()
             if detector is not None:
                 try:
                     detector.close()
