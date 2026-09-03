@@ -25,7 +25,7 @@ La regla que manda en todas las fases, heredada de [PLAN_CUERPO.md](PLAN_CUERPO.
 |---|---|
 | Fase 0 · medir antes de escribir | ✅ hecha |
 | Fase 1 · un solo dueño de la cámara | ✅ hecha · 2 comprobaciones en vivo pendientes |
-| Fase 2 · gestos discretos, armados a mano | ⬜ pendiente · diseño cerrado |
+| Fase 2 · gestos discretos, armados a mano | ✅ escrita · falta usarla y medirla |
 | Fase 3 · el candado | ⬜ pendiente · mecanismo ya medido |
 | Fase 4 · puntero continuo | 🗄️ condicionada a la Fase 2 |
 | Fase 4 · cada mano su objetivo | 🗄️ necesita seguimiento posicional |
@@ -304,6 +304,31 @@ notan la diferencia.
 **Criterio de parada:** si dispara solo mientras se gesticula al hablar, se
 para y se va a la Fase 3 antes de añadir un gesto más.
 
+### Lo que quedó escrito
+
+| Pieza | Dónde | Qué hace |
+|---|---|---|
+| El intérprete | [gestos_engine.py](gestos_engine.py) | manos → nombres de intención. Sin MediaPipe dentro |
+| El puente | [gestos_camara.py](gestos_camara.py) | cámara compartida + MediaPipe → intérprete, a 15 fps |
+| La puerta | `Registro.por_id()`, [kalix_intenciones.py](kalix_intenciones.py) | resolver por id, que es lo que trae un gesto |
+| Las intenciones | `_h_gesto_*`, [kalix_neural.py](kalix_neural.py) | las cinco, con `solo_gesto=True` |
+| El interruptor | `_h_activa_los_gestos` | "modo gestos". Apagado por defecto |
+
+**Se enciende diciendo «modo gestos»** y se apaga con lo mismo, con el puño
+cerrado, o con el freno de emergencia. Nada se construye hasta encenderlo:
+si nunca se usa, MediaPipe ni se importa.
+
+`solo_gesto=True` hace que `casa()` devuelva False antes de mirar nada. Es lo
+que impide que decir «para» o «haz clic ahí» en mitad de una frase dispare el
+gesto. Las cinco están en `SIN_COBERTURA_CONOCIDA` de
+[tests/test_intenciones.py](tests/test_intenciones.py) con ese motivo: que no
+tengan frase no es un hueco del corpus, tenerla sería el fallo.
+
+Cobertura: 41 tests nuevos entre
+[tests/test_gestos.py](tests/test_gestos.py) y
+[tests/test_gestos_camara.py](tests/test_gestos_camara.py). La suite pasa de
+674 a 718.
+
 ## Fase 3 · El candado
 
 Es la fase que separa un juguete de demo de algo que se puede dejar
@@ -443,3 +468,46 @@ descubrir:
   une con cuál- está en `HUESOS`, en la sonda.
 - Los `W0000 inference_feedback_manager` y `Custom gesture classifier is
   not defined` al arrancar son ruido normal, no fallos.
+- **El inventario guarda números de línea de `kalix_neural.py`.** Insertar
+  código lo desplaza y `tests/test_intenciones.py` falla con frases que
+  «cambian de rama» sin que nadie haya tocado ninguna. Se regenera con
+  `tests/inventario.py` y luego `tests/generar_golden.py`, comprobando que
+  solo cambian las líneas y que ninguna frase cambia de destino.
+
+---
+
+## Por dónde seguir
+
+Lo hecho hasta aquí está en las ramas de commits de `PLAN_GESTOS`, y el
+estado real es el de la tabla de arriba. Lo siguiente, en orden:
+
+**1. Usarlo.** La Fase 2 está escrita y probada, pero nadie la ha usado
+todavía con las manos delante de la cámara. Se enciende diciendo «modo
+gestos». Lo que hay que mirar:
+
+- que el pellizco haga clic cuando se quiere y solo cuando se quiere;
+- que un deslizamiento cambie **una** pestaña y no dos;
+- que el puño apague, y que el freno de emergencia también.
+
+**2. Medir los falsos positivos**, que es el criterio de parada de la fase:
+cuántos gestos se disparan solos por hora de uso normal con el modo
+encendido. Si dispara mientras se gesticula al hablar, se para y se va a la
+Fase 3 sin añadir un gesto más.
+
+**3. La Fase 3.** El mecanismo ya está medido y la lógica ya está escrita y
+probada: basta con encender `exigir_candado=True` en el `InterpreteDeGestos`
+que construye `_arrancar_gestos()`. Queda el indicador visible en el HUD
+([kalix_overlay.py](kalix_overlay.py)) y medir los falsos positivos con el
+modo **desarmado**, que tienen que ser exactamente cero.
+
+### Deudas anotadas, ninguna urgente
+
+- **G4 en vivo.** Los 99 tests del fusible anti-eco pasan con MediaPipe
+  cargado, pero la medición que de verdad importa es
+  `herramientas/medir_eco.py` con el bucle de gestos **capturando** mientras
+  KALIX habla. Ahora ya se puede hacer: enciende «modo gestos» y mide.
+- **El umbral del deslizamiento no está medido.** 0,25 de ancho de cuadro en
+  0,6 s es un valor razonado, no medido como lo están los del pellizco. Si
+  se queda corto o largo, es lo primero que hay que ajustar.
+- **`Thumb_Up` y `Thumb_Down` están sin usar.** Acertaron el 100 %, pero no
+  se les encontró acción natural. Están libres.
