@@ -444,13 +444,25 @@ def informe(total, con_mano, duracion, latencias, pellizcos, cpu, gestos_vistos,
             print("  [OK]      Lateralidad estable: se puede atar cada mano a su objetivo.")
 
 
-def _cartel(marco, titulo, ayuda, pie, color):
-    """Rótulo grande sobre el fotograma: qué hacer y cuánto queda."""
+def _cartel(marco, titulo, ayudas, pie, color):
+    """
+    Rótulo sobre el fotograma: qué hacer y en qué punto va la medida.
+
+    `ayudas` admite varias líneas porque una instrucción por mano cabe mal
+    en una sola: "una mano palma abierta, la otra puño" no dice cuál es
+    cuál, y esa ambigüedad invalidó la primera medición del candado.
+    """
+    if isinstance(ayudas, str):
+        ayudas = [ayudas]
     alto, ancho = marco.shape[:2]
-    cv2.rectangle(marco, (0, 0), (ancho, 78), (0, 0, 0), -1)
-    cv2.putText(marco, titulo, (12, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.95, color, 2)
-    cv2.putText(marco, ayuda, (12, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (200, 200, 200), 1)
-    cv2.putText(marco, pie, (12, alto - 42), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+    fondo = 38 + 20 * len(ayudas)
+    cv2.rectangle(marco, (0, 0), (ancho, fondo), (0, 0, 0), -1)
+    cv2.putText(marco, titulo, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
+    for i, linea in enumerate(ayudas):
+        cv2.putText(marco, linea, (12, 50 + 20 * i),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (215, 215, 215), 1)
+    cv2.rectangle(marco, (0, alto - 34), (ancho, alto), (0, 0, 0), -1)
+    cv2.putText(marco, pie, (12, alto - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
 
 def ejecutar_guiado(camara, prepara=3.0, mide=4.0):
@@ -596,13 +608,32 @@ def informe_guiado(resultados):
 #: El guion del candado: (¿hay que sostener la palma?, gesto de la otra mano,
 #: título, ayuda). Los dos últimos pasos son las pruebas NEGATIVAS, y son las
 #: que de verdad deciden: un candado que se arma solo no sirve de nada.
+#:
+#: Cada paso dice qué hace CADA mano, por separado y nombrándolas. La primera
+#: versión decía "una sola mano, la otra fuera de cuadro" sin aclarar cuál
+#: quitar, y los pasos negativos salieron con un 71-98% de armado falso: no
+#: se pudo saber si el candado se armaba solo o si el usuario había bajado la
+#: mano equivocada. Una instrucción ambigua no produce una medida mala,
+#: produce una medida que no significa nada.
 GUION_CANDADO = [
-    (True, "Closed_Fist", "CANDADO + PUNO", "una mano palma abierta, la otra puno"),
-    (True, "Pointing_Up", "CANDADO + SENALAR", "una mano palma abierta, la otra indice"),
-    (True, "Victory", "CANDADO + VICTORIA", "una mano palma abierta, la otra en V"),
-    (True, MIDE_PELLIZCO, "CANDADO + PELLIZCO", "una mano palma abierta, la otra pellizcando"),
-    (False, "Closed_Fist", "SIN CANDADO: SOLO PUNO", "UNA sola mano, la otra fuera de cuadro"),
-    (False, "Victory", "SIN CANDADO: SOLO VICTORIA", "UNA sola mano, la otra fuera de cuadro"),
+    (True, "Closed_Fist", "CANDADO + PUNO",
+     "IZQUIERDA: palma abierta hacia la camara, quieta",
+     "DERECHA: puno cerrado, nudillos hacia la camara"),
+    (True, "Pointing_Up", "CANDADO + SENALAR",
+     "IZQUIERDA: palma abierta hacia la camara, quieta",
+     "DERECHA: solo el indice estirado hacia arriba"),
+    (True, "Victory", "CANDADO + VICTORIA",
+     "IZQUIERDA: palma abierta hacia la camara, quieta",
+     "DERECHA: indice y corazon en V, los demas cerrados"),
+    (True, MIDE_PELLIZCO, "CANDADO + PELLIZCO",
+     "IZQUIERDA: palma abierta hacia la camara, NO la muevas",
+     "DERECHA: yema del pulgar TOCANDO la del indice"),
+    (False, "Closed_Fist", "SIN CANDADO: SOLO PUNO",
+     "IZQUIERDA: BAJALA. Fuera del encuadre por completo.",
+     "DERECHA: puno cerrado. Debe ser la UNICA mano en cuadro."),
+    (False, "Victory", "SIN CANDADO: SOLO VICTORIA",
+     "IZQUIERDA: BAJALA. Fuera del encuadre por completo.",
+     "DERECHA: en V. Debe ser la UNICA mano en cuadro."),
 ]
 
 
@@ -631,23 +662,32 @@ def _leer_candado(manos):
     return idx_palma is not None, accion, idx_accion
 
 
-def ejecutar_candado(camara, prepara=3.0, mide=4.0):
-    """Mide el interruptor de hombre muerto: una mano arma, la otra actúa."""
+def ejecutar_candado(camara, mide=4.0):
+    """
+    Mide el interruptor de hombre muerto: una mano arma, la otra actúa.
+
+    Cada paso espera a que TÚ digas que estás en posición, con la barra
+    espaciadora, en vez de contar tres segundos y empezar. La cuenta atrás
+    fija medía dos cosas mezcladas -si el candado funciona y si te dio
+    tiempo a colocarte-, y dio un 46% y un 84% en el mismo paso de dos
+    pasadas seguidas. Mientras esperas, el pie de la ventana te dice
+    cuántas manos ve y si está armado: no hay que adivinar nada.
+    """
     detector, procesar, _ = crear_detector(usar_gestos=True, num_manos=2)
     cap = abrir_camara(camara)
     resultados = []
     t_global = time.perf_counter()
-    print(f"\nGuion del candado, {len(GUION_CANDADO)} pasos. ESC para abortar.\n")
+    print(f"\nGuion del candado, {len(GUION_CANDADO)} pasos.")
+    print("  ESPACIO cuando estes en posicion  |  ESC para abortar\n")
 
     abortado = False
     try:
-        for indice, (con_candado, esperado, titulo, ayuda) in enumerate(GUION_CANDADO, 1):
+        for indice, paso in enumerate(GUION_CANDADO, 1):
+            con_candado, esperado, titulo, ayuda_izq, ayuda_der = paso
             muestras = []
-            t_paso = time.perf_counter()
+            midiendo = False
+            t_medida = 0.0
             while True:
-                fase_t = time.perf_counter() - t_paso
-                if fase_t >= prepara + mide:
-                    break
                 ok, marco = cap.read()
                 if not ok:
                     break
@@ -667,21 +707,29 @@ def ejecutar_candado(camara, prepara=3.0, mide=4.0):
                     rotulo = " ".join(x for x in (lado, etiqueta) if x)
                     dibujar(marco, pts, rotulo, valor, lado)
 
-                if fase_t >= prepara:
+                estado = "ARMADO" if armado else "cerrado"
+                if midiendo:
+                    queda = mide - (time.perf_counter() - t_medida)
+                    if queda <= 0:
+                        break
                     muestras.append((armado, accion, pellizco_accion, len(manos)))
-                    pie = f"MIDIENDO  {prepara + mide - fase_t:.1f}s"
+                    pie = f"MIDIENDO  {queda:.1f}s   ({estado})"
                     color = (0, 255, 0)
                 else:
-                    pie = f"preparate... {prepara - fase_t:.1f}s"
+                    pie = (f"ESPACIO para medir  |  manos en cuadro: {len(manos)}"
+                           f"  |  candado: {estado}")
                     color = (0, 200, 255)
 
-                estado = "ARMADO" if armado else "cerrado"
                 _cartel(marco, f"[{indice}/{len(GUION_CANDADO)}] {titulo}",
-                        f"{ayuda}   ({estado})", pie, color)
-                cv2.imshow("KALIX - candado de dos manos (ESC para abortar)", marco)
-                if cv2.waitKey(1) & 0xFF == 27:
+                        [ayuda_izq, ayuda_der], pie, color)
+                cv2.imshow("KALIX - candado de dos manos (ESPACIO / ESC)", marco)
+                tecla = cv2.waitKey(1) & 0xFF
+                if tecla == 27:
                     abortado = True
                     break
+                if tecla == 32 and not midiendo:
+                    midiendo = True
+                    t_medida = time.perf_counter()
             if abortado:
                 break
             resultados.append((con_candado, esperado, titulo, muestras))
