@@ -225,20 +225,41 @@ def _pellizco(pts):
     return separacion / palma
 
 
-def dibujar(marco, pts, etiqueta, valor_pellizco):
-    alto = marco.shape[0]
-    for a, b in HUESOS:
-        cv2.line(marco, pts[a], pts[b], (0, 220, 255), 2)
-    for i, (x, y) in enumerate(pts):
-        color = (0, 0, 255) if i in (PULGAR, INDICE) else (255, 255, 255)
-        cv2.circle(marco, (x, y), 4, color, -1)
+#: Un color por lado, para ver de un vistazo si la lateralidad salta.
+COLOR_LADO = {"Left": (255, 190, 0), "Right": (0, 190, 255)}
+COLOR_SIN_LADO = (0, 220, 255)
 
+
+def dibujar(marco, pts, etiqueta, valor_pellizco, lado=None):
+    """
+    Pinta una mano con su lectura al lado.
+
+    El rótulo va anclado a la propia mano y no a la esquina del marco: con
+    dos manos en cuadro, dos textos en la misma esquina se apilan uno sobre
+    otro y no se sabe cuál es de quién. Fue justo lo que pasó en la primera
+    prueba a dos manos.
+    """
+    alto, ancho = marco.shape[:2]
+    color = COLOR_LADO.get(lado, COLOR_SIN_LADO)
+
+    for a, b in HUESOS:
+        cv2.line(marco, pts[a], pts[b], color, 2)
+    for i, (x, y) in enumerate(pts):
+        punta = (0, 0, 255) if i in (PULGAR, INDICE) else (255, 255, 255)
+        cv2.circle(marco, (x, y), 4, punta, -1)
     cv2.line(marco, pts[PULGAR], pts[INDICE], (0, 0, 255), 1)
-    cv2.putText(marco, f"pellizco {valor_pellizco:.2f}", (10, alto - 15),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+
+    # Esquina superior izquierda de la mano, empujada dentro del marco.
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    tx = max(4, min(min(xs), ancho - 200))
+    ty = max(20, min(ys) - 26)
+
     if etiqueta:
-        cv2.putText(marco, etiqueta, (10, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+        cv2.putText(marco, etiqueta, (tx, ty),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+    cv2.putText(marco, f"pellizco {valor_pellizco:.2f}", (tx, min(ty + 20, alto - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
 
 
 def _manos_detectadas(res, es_gestos):
@@ -337,7 +358,7 @@ def ejecutar(segundos, ventana, usar_gestos, camara, num_manos=1):
                 pellizcos.append(_pellizco(pts))
                 if ventana:
                     rotulo = " ".join(x for x in (lado, etiqueta) if x)
-                    dibujar(marco, pts, rotulo, _pellizco(pts))
+                    dibujar(marco, pts, rotulo, _pellizco(pts), lado)
 
             # Dos manos con la misma etiqueta es físicamente imposible: es
             # el clasificador equivocándose, y el fallo que haría que la
@@ -572,6 +593,159 @@ def informe_guiado(resultados):
             print("    Los dos rangos se solapan: el umbral fijo daria clics fantasma.")
 
 
+#: El guion del candado: (¿hay que sostener la palma?, gesto de la otra mano,
+#: título, ayuda). Los dos últimos pasos son las pruebas NEGATIVAS, y son las
+#: que de verdad deciden: un candado que se arma solo no sirve de nada.
+GUION_CANDADO = [
+    (True, "Closed_Fist", "CANDADO + PUNO", "una mano palma abierta, la otra puno"),
+    (True, "Pointing_Up", "CANDADO + SENALAR", "una mano palma abierta, la otra indice"),
+    (True, "Victory", "CANDADO + VICTORIA", "una mano palma abierta, la otra en V"),
+    (True, MIDE_PELLIZCO, "CANDADO + PELLIZCO", "una mano palma abierta, la otra pellizcando"),
+    (False, "Closed_Fist", "SIN CANDADO: SOLO PUNO", "UNA sola mano, la otra fuera de cuadro"),
+    (False, "Victory", "SIN CANDADO: SOLO VICTORIA", "UNA sola mano, la otra fuera de cuadro"),
+]
+
+
+def _leer_candado(manos):
+    """
+    Decide si el candado está echado y qué hace la otra mano.
+
+    A propósito NO mira la lateralidad. La medición a dos manos dio 3 saltos
+    izquierda<->derecha y 5 fotogramas con las dos manos etiquetadas igual,
+    con una confianza que en el peor caso bajó a 0,55 -una moneda al aire-.
+    Atar el candado a "la mano izquierda" heredaría esa inestabilidad.
+
+    La regla es posicional-libre: **cualquier** mano en palma abierta arma;
+    cualquier otra mano que esté haciendo un gesto es la que actúa. Da igual
+    cuál sea cuál, así que un salto de etiqueta no puede desarmarlo.
+    """
+    nombres = [(m[1].split()[0] if m[1] else "None") for m in manos]
+    idx_palma = next((i for i, n in enumerate(nombres) if n == "Open_Palm"), None)
+    accion, idx_accion = None, None
+    for i, n in enumerate(nombres):
+        if i != idx_palma and n != "None":
+            accion, idx_accion = n, i
+            break
+    if idx_accion is None:
+        idx_accion = next((i for i in range(len(manos)) if i != idx_palma), None)
+    return idx_palma is not None, accion, idx_accion
+
+
+def ejecutar_candado(camara, prepara=3.0, mide=4.0):
+    """Mide el interruptor de hombre muerto: una mano arma, la otra actúa."""
+    detector, procesar, _ = crear_detector(usar_gestos=True, num_manos=2)
+    cap = abrir_camara(camara)
+    resultados = []
+    t_global = time.perf_counter()
+    print(f"\nGuion del candado, {len(GUION_CANDADO)} pasos. ESC para abortar.\n")
+
+    abortado = False
+    try:
+        for indice, (con_candado, esperado, titulo, ayuda) in enumerate(GUION_CANDADO, 1):
+            muestras = []
+            t_paso = time.perf_counter()
+            while True:
+                fase_t = time.perf_counter() - t_paso
+                if fase_t >= prepara + mide:
+                    break
+                ok, marco = cap.read()
+                if not ok:
+                    break
+                marco = cv2.flip(marco, 1)
+                res = procesar(_a_imagen_mp(marco),
+                               int((time.perf_counter() - t_global) * 1000))
+                manos = _manos_detectadas(res, True)
+                armado, accion, idx_accion = _leer_candado(manos)
+
+                alto, ancho = marco.shape[:2]
+                pellizco_accion = None
+                for i, (puntos, etiqueta, lado, _) in enumerate(manos):
+                    pts = _puntos_en_pixeles(puntos, ancho, alto)
+                    valor = _pellizco(pts)
+                    if i == idx_accion:
+                        pellizco_accion = valor
+                    rotulo = " ".join(x for x in (lado, etiqueta) if x)
+                    dibujar(marco, pts, rotulo, valor, lado)
+
+                if fase_t >= prepara:
+                    muestras.append((armado, accion, pellizco_accion, len(manos)))
+                    pie = f"MIDIENDO  {prepara + mide - fase_t:.1f}s"
+                    color = (0, 255, 0)
+                else:
+                    pie = f"preparate... {prepara - fase_t:.1f}s"
+                    color = (0, 200, 255)
+
+                estado = "ARMADO" if armado else "cerrado"
+                _cartel(marco, f"[{indice}/{len(GUION_CANDADO)}] {titulo}",
+                        f"{ayuda}   ({estado})", pie, color)
+                cv2.imshow("KALIX - candado de dos manos (ESC para abortar)", marco)
+                if cv2.waitKey(1) & 0xFF == 27:
+                    abortado = True
+                    break
+            if abortado:
+                break
+            resultados.append((con_candado, esperado, titulo, muestras))
+            print(f"  [{indice}/{len(GUION_CANDADO)}] {titulo:28s} {len(muestras)} muestras")
+    except KeyboardInterrupt:
+        print("\n(interrumpido)")
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+        detector.close()
+
+    if abortado:
+        print("\nAbortado: no hay informe con el guion a medias.")
+        return
+    informe_candado(resultados)
+
+
+def informe_candado(resultados):
+    if not resultados:
+        return
+    print("\n" + "=" * 72)
+    print(f"  {'paso':<30}{'armado':>9}{'accion ok':>12}{'manos':>8}")
+    print("  " + "-" * 68)
+
+    armados_falsos = []
+    for con_candado, esperado, titulo, muestras in resultados:
+        if not muestras:
+            print(f"  {titulo:<30}{'sin datos':>9}")
+            continue
+        armado_pct = sum(1 for m in muestras if m[0]) / len(muestras) * 100
+        manos_media = statistics.mean([m[3] for m in muestras])
+
+        if esperado == MIDE_PELLIZCO:
+            valores = [m[2] for m in muestras if m[2] is not None]
+            accion_txt = f"pel {statistics.mean(valores):.2f}" if valores else "-"
+        elif con_candado:
+            aciertos = sum(1 for m in muestras if m[1] == esperado)
+            accion_txt = f"{aciertos / len(muestras) * 100:.0f}%"
+        else:
+            accion_txt = "-"
+
+        print(f"  {titulo:<30}{armado_pct:>8.0f}%{accion_txt:>12}{manos_media:>8.1f}")
+        if not con_candado:
+            armados_falsos.append((titulo, armado_pct))
+    print("=" * 72)
+
+    print("\nVeredicto:")
+    peor = max((p for _, p in armados_falsos), default=0.0)
+    if armados_falsos:
+        if peor <= 2:
+            print(f"  [OK]      El candado no se arma solo (peor caso {peor:.0f}%).")
+            print("            Sirve como interruptor de hombre muerto.")
+        else:
+            print(f"  [AVISO]   Se armo solo en el {peor:.0f}% de los fotogramas sin candado.")
+            print("            Hace falta exigir N fotogramas seguidos antes de armar.")
+    armado_ok = [
+        sum(1 for m in mu if m[0]) / len(mu) * 100
+        for con, _, _, mu in resultados if con and mu
+    ]
+    if armado_ok:
+        print(f"  Con candado sostenido, armado el {statistics.mean(armado_ok):.0f}% "
+              f"de los fotogramas (peor paso: {min(armado_ok):.0f}%).")
+
+
 def main():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -583,6 +757,8 @@ def main():
                    help="usa el clasificador de gestos ya entrenado")
     p.add_argument("--guiado", action="store_true",
                    help="te va pidiendo cada gesto y puntua uno por uno (lo mas fiable)")
+    p.add_argument("--candado", action="store_true",
+                   help="mide el interruptor de hombre muerto: una mano arma, la otra actua")
     p.add_argument("--manos", type=int, default=1, metavar="N",
                    help="cuantas manos seguir a la vez (por defecto 1)")
     p.add_argument("--camara", type=int, default=0, help="indice de la webcam (por defecto 0)")
@@ -593,6 +769,9 @@ def main():
         return
     if args.guiado:
         ejecutar_guiado(args.camara)
+        return
+    if args.candado:
+        ejecutar_candado(args.camara)
         return
     if not args.ventana and args.medir is None:
         p.print_help()
