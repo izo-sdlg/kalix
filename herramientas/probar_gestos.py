@@ -16,6 +16,9 @@ Mide si el seguimiento de manos sirve con TU cámara, TU luz y TU escritorio.
     # Guion guiado: te pide cada gesto y puntua uno por uno. El mas fiable.
     venv\\Scripts\\python.exe herramientas/probar_gestos.py --guiado
 
+    # Dos manos: coste, y si la lateralidad aguanta para "cada mano un objetivo"
+    venv\\Scripts\\python.exe herramientas/probar_gestos.py --ventana --gestos --manos 2
+
 Por qué existe
 --------------
 Los vídeos de control por gestos se graban con buena luz, una webcam cara y
@@ -238,22 +241,49 @@ def dibujar(marco, pts, etiqueta, valor_pellizco):
                     cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
 
 
-def _resultado_manos(res, es_gestos):
-    """Normaliza la respuesta de los dos detectores a (puntos, etiqueta)."""
+def _manos_detectadas(res, es_gestos):
+    """
+    Normaliza la respuesta de los dos detectores a una lista de manos.
+
+    Cada elemento es (puntos, etiqueta_de_gesto, lado, confianza_del_lado).
+    Devuelve lista y no una sola mano porque el control "cada mano un
+    objetivo" -Spotify con la izquierda, Opera con la derecha- necesita
+    saber cuál es cuál, no solo que hay una.
+
+    El `lado` sale de `res.handedness`, que MediaPipe clasifica en CADA
+    fotograma por separado: no es un identificador que persiga a la mano.
+    Si esa clasificación baila, la mano de Spotify se pone a mover Opera,
+    y por eso la sonda la mide.
+    """
     manos = res.hand_landmarks if res.hand_landmarks else []
+    salida = []
+    for i, puntos in enumerate(manos):
+        etiqueta = None
+        if es_gestos and getattr(res, "gestures", None) and i < len(res.gestures):
+            top = res.gestures[i][0]
+            etiqueta = f"{top.category_name} {top.score:.2f}"
+        lado, conf = None, 0.0
+        lateralidad = getattr(res, "handedness", None)
+        if lateralidad and i < len(lateralidad) and lateralidad[i]:
+            lado = lateralidad[i][0].category_name
+            conf = lateralidad[i][0].score
+        salida.append((puntos, etiqueta, lado, conf))
+    return salida
+
+
+def _resultado_manos(res, es_gestos):
+    """La primera mano, para los modos que solo miran una."""
+    manos = _manos_detectadas(res, es_gestos)
     if not manos:
         return None, None
-    etiqueta = None
-    if es_gestos and getattr(res, "gestures", None):
-        top = res.gestures[0][0]
-        etiqueta = f"{top.category_name} {top.score:.2f}"
-    return manos[0], etiqueta
+    puntos, etiqueta, _, _ = manos[0]
+    return puntos, etiqueta
 
 
-def ejecutar(segundos, ventana, usar_gestos, camara):
+def ejecutar(segundos, ventana, usar_gestos, camara, num_manos=1):
     import psutil
 
-    detector, procesar, es_gestos = crear_detector(usar_gestos)
+    detector, procesar, es_gestos = crear_detector(usar_gestos, num_manos)
     cap = abrir_camara(camara)
     proc = psutil.Process()
     proc.cpu_percent(None)  # primera llamada: arranca el contador
@@ -261,8 +291,17 @@ def ejecutar(segundos, ventana, usar_gestos, camara):
     latencias, pellizcos = [], []
     total = con_mano = 0
     gestos_vistos = {}
+    # Estadística de lateralidad: cuántos fotogramas con cada número de
+    # manos, con qué confianza se etiquetan, y los dos modos de fallo que
+    # romperían "cada mano un objetivo".
+    reparto = {0: 0, 1: 0, 2: 0}
+    lados_conf = []
+    saltos = 0            # la única mano cambió de lado entre fotogramas
+    ambas_igual = 0       # las dos manos etiquetadas con el mismo lado
+    lado_previo = None
     t0 = time.perf_counter()
     print(f"\nMidiendo {'con clasificador de gestos' if usar_gestos else 'solo puntos de la mano'}"
+          f", hasta {num_manos} mano(s)"
           f"{' - ESC para salir' if ventana else ''}...\n")
 
     try:
@@ -280,18 +319,37 @@ def ejecutar(segundos, ventana, usar_gestos, camara):
             res = procesar(_a_imagen_mp(marco), int(transcurrido * 1000))
             latencias.append((time.perf_counter() - t_ini) * 1000)
 
-            mano, etiqueta = _resultado_manos(res, es_gestos)
-            if mano is not None:
+            manos = _manos_detectadas(res, es_gestos)
+            reparto[min(len(manos), 2)] = reparto.get(min(len(manos), 2), 0) + 1
+            if manos:
                 con_mano += 1
+
+            lados_este = []
+            alto, ancho = marco.shape[:2]
+            for puntos, etiqueta, lado, conf in manos:
                 if etiqueta:
                     nombre = etiqueta.split()[0]
                     gestos_vistos[nombre] = gestos_vistos.get(nombre, 0) + 1
-                alto, ancho = marco.shape[:2]
-                pts = _puntos_en_pixeles(mano, ancho, alto)
-                valor = _pellizco(pts)
-                pellizcos.append(valor)
+                if lado:
+                    lados_este.append(lado)
+                    lados_conf.append(conf)
+                pts = _puntos_en_pixeles(puntos, ancho, alto)
+                pellizcos.append(_pellizco(pts))
                 if ventana:
-                    dibujar(marco, pts, etiqueta, valor)
+                    rotulo = " ".join(x for x in (lado, etiqueta) if x)
+                    dibujar(marco, pts, rotulo, _pellizco(pts))
+
+            # Dos manos con la misma etiqueta es físicamente imposible: es
+            # el clasificador equivocándose, y el fallo que haría que la
+            # mano de Spotify se pusiera a mover Opera.
+            if len(lados_este) == 2 and lados_este[0] == lados_este[1]:
+                ambas_igual += 1
+            if len(lados_este) == 1:
+                if lado_previo is not None and lados_este[0] != lado_previo:
+                    saltos += 1
+                lado_previo = lados_este[0]
+            elif not lados_este:
+                lado_previo = None
 
             if ventana:
                 cv2.putText(marco, f"{total / max(transcurrido, 0.001):5.1f} fps",
@@ -309,10 +367,13 @@ def ejecutar(segundos, ventana, usar_gestos, camara):
         detector.close()
 
     informe(total, con_mano, time.perf_counter() - t0,
-            latencias, pellizcos, cpu, gestos_vistos)
+            latencias, pellizcos, cpu, gestos_vistos,
+            reparto if num_manos > 1 else None,
+            lados_conf, saltos, ambas_igual)
 
 
-def informe(total, con_mano, duracion, latencias, pellizcos, cpu, gestos_vistos):
+def informe(total, con_mano, duracion, latencias, pellizcos, cpu, gestos_vistos,
+            reparto=None, lados_conf=None, saltos=0, ambas_igual=0):
     if not total:
         print("No se leyó ni un fotograma. ¿La cámara está ocupada?")
         return
@@ -333,6 +394,14 @@ def informe(total, con_mano, duracion, latencias, pellizcos, cpu, gestos_vistos)
     if gestos_vistos:
         print("  gestos detectados   " + ", ".join(
             f"{g} x{n}" for g, n in sorted(gestos_vistos.items(), key=lambda kv: -kv[1])))
+    if reparto:
+        print(f"  manos por fotograma ninguna {reparto.get(0,0)}  "
+              f"una {reparto.get(1,0)}  dos {reparto.get(2,0)}")
+    if lados_conf:
+        print(f"  confianza del lado  {statistics.mean(lados_conf):.2f} de media"
+              f"   |  peor {min(lados_conf):.2f}")
+        print(f"  lado inestable      {saltos} saltos izquierda<->derecha"
+              f"   |  {ambas_igual} fotogramas con las dos manos del mismo lado")
     print("=" * 58)
 
     print("\nVeredicto:")
@@ -346,6 +415,12 @@ def informe(total, con_mano, duracion, latencias, pellizcos, cpu, gestos_vistos)
         print("  [AVISO]   La inferencia va lenta; habria que bajar a 15 fps.")
     if cpu > 60:
         print("  [AVISO]   Se come demasiado nucleo para convivir con Whisper y EasyOCR.")
+    if lados_conf:
+        if ambas_igual or saltos > 2:
+            print("  [AVISO]   La lateralidad baila: 'cada mano un objetivo' necesitaria")
+            print("            seguir las manos por posicion, no fiarse de la etiqueta.")
+        else:
+            print("  [OK]      Lateralidad estable: se puede atar cada mano a su objetivo.")
 
 
 def _cartel(marco, titulo, ayuda, pie, color):
@@ -508,6 +583,8 @@ def main():
                    help="usa el clasificador de gestos ya entrenado")
     p.add_argument("--guiado", action="store_true",
                    help="te va pidiendo cada gesto y puntua uno por uno (lo mas fiable)")
+    p.add_argument("--manos", type=int, default=1, metavar="N",
+                   help="cuantas manos seguir a la vez (por defecto 1)")
     p.add_argument("--camara", type=int, default=0, help="indice de la webcam (por defecto 0)")
     args = p.parse_args()
 
@@ -521,7 +598,7 @@ def main():
         p.print_help()
         return
     ejecutar(segundos=args.medir, ventana=args.ventana,
-             usar_gestos=args.gestos, camara=args.camara)
+             usar_gestos=args.gestos, camara=args.camara, num_manos=args.manos)
 
 
 if __name__ == "__main__":
