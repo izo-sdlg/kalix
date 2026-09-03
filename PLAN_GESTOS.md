@@ -25,9 +25,10 @@ La regla que manda en todas las fases, heredada de [PLAN_CUERPO.md](PLAN_CUERPO.
 |---|---|
 | Fase 0 · medir antes de escribir | ✅ hecha |
 | Fase 1 · un solo dueño de la cámara | ✅ hecha · 2 comprobaciones en vivo pendientes |
-| Fase 2 · gestos discretos, armados a mano | ⬜ pendiente |
-| Fase 3 · el candado | ⬜ pendiente |
+| Fase 2 · gestos discretos, armados a mano | ⬜ pendiente · diseño cerrado |
+| Fase 3 · el candado | ⬜ pendiente · mecanismo ya medido |
 | Fase 4 · puntero continuo | 🗄️ condicionada a la Fase 2 |
+| Fase 4 · cada mano su objetivo | 🗄️ necesita seguimiento posicional |
 
 ## La arquitectura, en una frase
 
@@ -110,6 +111,57 @@ estaba haciendo en cada fotograma, un fallo del modelo y una pose mal hecha
 son indistinguibles. Con el guion, seis de siete gestos van al 85-100 %.
 De ahí sale el modo `--guiado` de la sonda, y la lección: **una medida sin
 protocolo no es una medida.**
+
+## Lo que midió la ronda de dos manos
+
+Con `--manos 2` y `--candado`, después de la Fase 1.
+
+**El coste sube lo previsto y cabe.** La inferencia pasa de 7,5 ms a 15,3 ms
+-el doble clavado, porque la etapa de puntos corre una vez por mano-, y la
+cadena entera se queda en ~47 ms, muy por debajo de los 100 ms del umbral
+perceptivo. La CPU sube a 60 % de un núcleo **a 29 fps**; a los 15 fps que
+esta ruta fija para gestos discretos son ~30 %, lo mismo que una mano a 30.
+Dos manos no cuestan más de lo presupuestado: cuestan lo mismo a la mitad de
+cadencia.
+
+**La lateralidad no es de fiar.** Sobre 513 fotogramas con dos manos: 3
+saltos izquierda↔derecha, 5 fotogramas con las dos manos etiquetadas del
+mismo lado -físicamente imposible- y una confianza que en el peor caso bajó
+a **0,55**, que es una moneda al aire. `res.handedness` clasifica cada
+fotograma por separado; no es un identificador que persiga a la mano.
+Además, 357 de 899 fotogramas vieron una sola mano teniendo las dos arriba:
+un 40 % de intermitencia.
+
+**El candado funciona, y de forma perfecta.** 120 muestras por paso:
+
+| Paso | manos ok | armado | acción ok |
+|---|---|---|---|
+| candado + puño | 100 % | 100 % | 100 % |
+| candado + señalar | 100 % | 100 % | 100 % |
+| candado + victoria | 100 % | 100 % | 100 % |
+| candado + pellizco | 100 % | 100 % | `pel 0,13` |
+| **sin candado, solo puño** | 100 % | **0 %** | — |
+| **sin candado, solo victoria** | 100 % | **0 %** | — |
+
+Cero armados falsos en 242 fotogramas haciendo gestos con una sola mano, y
+armado perfecto en 480 sosteniéndolo. El pellizco funciona con el candado
+echado, así que el clic no pierde su gesto natural.
+
+### La lección del protocolo
+
+Tres veces en esta ruta se sacó una conclusión falsa de una medición mal
+guiada, y las tres se cayeron al repetir con protocolo:
+
+| Conclusión falsa | De dónde salió | Qué era en realidad |
+|---|---|---|
+| «el clasificador de fábrica no sirve» | 20 s alternando gestos a ojo | seis de siete entre 85 y 100 % |
+| «el pellizco rompe el candado» | pasos con instrucción ambigua | 100 % de armado |
+| «el puño se degrada con dos manos» | había que soltar una mano para pulsar una tecla | 100 % de acierto |
+
+El patrón siempre es el mismo: **cuando no se sabe qué se estaba haciendo en
+cada fotograma, un fallo del modelo y una postura mal hecha son el mismo
+dato.** Ninguna medida de esta ruta vale sin su guion, y por eso los guiones
+viven en la sonda y no en la cabeza de quien mide.
 
 ## El contrato: lo que no se rompe
 
@@ -232,11 +284,20 @@ cada gesto es cuestión de gusto y de qué se usa a diario.
 | `Victory` | `gesto_colocar_ventana` | `Win`+flechas, el snap de Windows |
 | Pellizco | `gesto_clic` | clic en la posición actual |
 | `Closed_Fist` | `gesto_parar` | desarma los gestos, no cierra nada |
-| `Open_Palm` sostenida | `gesto_armar` | arma el modo (ver Fase 3) |
+| `Open_Palm` | — | **reservado**: es la llave del candado (Fase 3) |
 
 `Closed_Fist` va a "parar" y no a "cerrar pestaña" a propósito: es el gesto
 con más acierto (100 %, confianza 0,83) y el más natural para frenar, y una
-pestaña cerrada por error se recupera mal.
+pestaña cerrada por error se recupera mal. La ronda de dos manos confirmó
+que sigue acertando el 100 % con la otra mano sosteniendo el candado.
+
+`Open_Palm` queda reservado y sin acción: es la llave, y una llave que
+además hace cosas no es una llave.
+
+**Cadencia fija: 15 fps.** No es un ajuste que se decida al final. A 30 fps
+son 34 % de núcleo con una mano y 60 % con dos, y ese núcleo lo quieren
+Whisper y EasyOCR. A 15 se queda en la mitad y los gestos discretos no
+notan la diferencia.
 
 **Qué se mide:** falsos positivos por hora de uso normal con el modo armado.
 
@@ -246,21 +307,54 @@ para y se va a la Fase 3 antes de añadir un gesto más.
 ## Fase 3 · El candado
 
 Es la fase que separa un juguete de demo de algo que se puede dejar
-encendido.
+encendido. El riesgo real no es que un gesto no se reconozca: es que se
+reconozca uno que no se hizo. Se gesticula al hablar, al leer y al pensar, y
+un clic en el sitio equivocado puede ser destructivo.
 
-- **Apagado por defecto**, armado explícito por voz o por atajo.
+### El interruptor de hombre muerto
+
+El mecanismo principal, ya medido:
+
+> **Cualquier mano en palma abierta ARMA. Cualquier otra mano que haga un
+> gesto es la que ACTÚA.** Se suelta la palma y KALIX deja de obedecer al
+> instante, sin decir nada ni pulsar nada.
+
+Nadie sostiene una mano abierta y quieta por accidente mientras conversa.
+Eso convierte los falsos positivos de «el riesgo principal» en «casi
+imposible por construcción», y ahorra tener que acordarse de desarmar.
+
+**No mira la lateralidad, a propósito.** La regla no distingue izquierda de
+derecha, así que hereda cero de la inestabilidad medida arriba: un salto de
+etiqueta no puede desarmarlo. Que sea indiferente al orden está comprobado
+con datos sintéticos -`palma+puño` y `puño+palma` dan idéntico resultado- y
+con la medición real, con 0 % de armado falso.
+
+Consecuencia de diseño: **`Open_Palm` no puede ser además un gesto de
+acción.** Es la llave, y una llave que también hace cosas no es una llave.
+
+El resto de la fase:
+
+- **Apagado por defecto**; el candado gobierna, no sustituye al interruptor.
 - **Indicador visible** mientras está armado, en el HUD que ya existe
   ([kalix_overlay.py](kalix_overlay.py)).
 - **Histéresis y antirrebote**: un gesto no dispara tres veces.
+- **Sostener antes de abrir**: el candado no se da por abierto en cuanto
+  desaparece la palma, sino tras N fotogramas sin ella. El seguimiento pierde
+  una mano de vez en cuando y sin esto el candado se abriría a mitad de una
+  orden.
 - **El freno de [kalix_hotkeys.py](kalix_hotkeys.py) desarma los gestos**
   además de todo lo demás (G3).
 
-El riesgo real no es que un gesto no se reconozca: es que se reconozca uno
-que no se hizo. Se gesticula al hablar, al leer y al pensar, y un clic en
-el sitio equivocado puede ser destructivo.
-
 **Qué se mide:** falsos positivos por hora con el modo **desarmado**. Tiene
 que ser exactamente cero.
+
+### Gestos de dos manos, más adelante
+
+Un gesto que exige las dos manos en una pose concreta es casi imposible de
+disparar sin querer. Eso los hace candidatos para **las acciones que hoy
+exigen confirmación** -cerrar, borrar, lo irreversible-: no son «más
+gestos», son gestos de otra categoría de seguridad. Van aquí y no en la
+Fase 2.
 
 ## Fase 4 · Puntero continuo 🗄️
 
@@ -274,6 +368,44 @@ grandes, no para arrastrar el borde de una ventana.
 
 Si se hace, se hace en modo **relativo** -la mano empuja el cursor como un
 joystick- y no absoluto: cansa mucho menos y es más preciso.
+
+### Cada mano su objetivo 🗄️
+
+«Spotify con una mano mientras muevo Opera con la otra». No es un gesto de
+dos manos: es un modelo de control en el que **cada mano mantiene un vínculo
+con un objetivo distinto**, y por eso necesita identidad estable en el
+tiempo, que es justo lo que la medición dice que no hay.
+
+No se puede atar el objetivo a la etiqueta `Left`/`Right`: con 3 saltos, 5
+fotogramas imposibles y una confianza mínima de 0,55, la mano de Spotify se
+pondría a mover Opera. Hace falta **seguir las manos por posición entre
+fotogramas** -vecino más cercano- usando la lateralidad solo como pista
+inicial, y que el vínculo sobreviva a que una mano desaparezca y vuelva: el
+40 % de intermitencia medido no es opcional de tratar.
+
+Es trabajo real, no un muro. Va aquí porque comparte con el puntero la misma
+dependencia: seguimiento continuo y estable, no poses sueltas.
+
+### Dos monitores: la trampa de la X negativa
+
+En este equipo el escritorio virtual va de **X = −1920 a X = +1920**, porque
+la segunda pantalla está a la izquierda de la principal:
+
+| | posición | tamaño |
+|---|---|---|
+| pantalla 1 (principal) | (0, 0) | 1920x1080 |
+| pantalla 2 | **(−1920, 2)** | 1920x1080 |
+| escritorio virtual | (−1920, 0) | **3840x1082** |
+
+Un mapeo escrito como `x_pantalla = x_mano * ancho` -que es como lo hace
+todo tutorial- **nunca podría alcanzar el monitor izquierdo**. El mapeo tiene
+que ir contra el rectángulo virtual completo, que además mide 1082 de alto y
+no 1080 porque la segunda pantalla está dos píxeles más abajo.
+`listar_monitores()` ([vision_engine.py](vision_engine.py)) ya da esos datos.
+
+Para las fases 2 y 3 esto no estorba: los atajos no tienen coordenadas, y
+**mover ventanas entre pantallas no necesita puntero** -`Win`+`Shift`+flecha
+lo hace, y en esta máquina la flecha es la izquierda-.
 
 ## Riesgos, dichos en voz alta
 
