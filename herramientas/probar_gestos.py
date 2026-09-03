@@ -666,27 +666,48 @@ def ejecutar_candado(camara, mide=4.0):
     """
     Mide el interruptor de hombre muerto: una mano arma, la otra actúa.
 
-    Cada paso espera a que TÚ digas que estás en posición, con la barra
-    espaciadora, en vez de contar tres segundos y empezar. La cuenta atrás
-    fija medía dos cosas mezcladas -si el candado funciona y si te dio
-    tiempo a colocarte-, y dio un 46% y un 84% en el mismo paso de dos
-    pasadas seguidas. Mientras esperas, el pie de la ventana te dice
-    cuántas manos ve y si está armado: no hay que adivinar nada.
+    Arranca solo, cuando ve la postura quieta durante un segundo. Ni cuenta
+    atrás ni teclas, y por el mismo motivo las dos veces:
+
+      - La cuenta atrás fija de tres segundos medía dos cosas mezcladas
+        -si el candado funciona y si dio tiempo a colocarse-, y dio un 46%
+        y un 84% en el mismo paso de dos pasadas seguidas.
+      - Pedir la barra espaciadora obliga a quitar una mano del encuadre
+        para alcanzar el teclado, y la mano tarda en volver: el paso
+        CANDADO + PUNO salió con 1,8 manos de media y un 72% de armado, y
+        buena parte de ese 28% era la mano volviendo, no el candado
+        fallando.
+
+    Lo que se abre paso es SOLO el arranque: una vez empieza a medir, cuenta
+    todos los fotogramas, incluidos aquellos en los que el seguimiento
+    pierde una mano. Esa pérdida es un fallo real -en producción el candado
+    se abriría a mitad de la orden- y tiene que salir en el informe, no
+    filtrarse. Por eso el informe separa las dos causas: cuántos fotogramas
+    llegaron con las manos esperadas, y de esos, cuántos armaron.
     """
     detector, procesar, _ = crear_detector(usar_gestos=True, num_manos=2)
     cap = abrir_camara(camara)
     resultados = []
     t_global = time.perf_counter()
     print(f"\nGuion del candado, {len(GUION_CANDADO)} pasos.")
-    print("  ESPACIO cuando estes en posicion  |  ESC para abortar\n")
+    print("  Cada paso arranca solo al ver la postura quieta 1 s.")
+    print("  No toques el teclado: quitar una mano del encuadre falsea la medida.")
+    print("  ESC para abortar.\n")
 
+    ESTABLE = 1.0  # segundos con la postura correcta antes de empezar a medir
     abortado = False
     try:
         for indice, paso in enumerate(GUION_CANDADO, 1):
             con_candado, esperado, titulo, ayuda_izq, ayuda_der = paso
+            manos_esperadas = 2 if con_candado else 1
             muestras = []
             midiendo = False
             t_medida = 0.0
+            estable_desde = None
+            # Sin teclado, un paso cuya postura no se alcanza nunca -mala luz,
+            # mano fuera de foco- se quedaría girando en silencio. Con tope se
+            # rinde y lo dice.
+            limite = time.perf_counter() + 60.0
             while True:
                 ok, marco = cap.read()
                 if not ok:
@@ -708,28 +729,42 @@ def ejecutar_candado(camara, mide=4.0):
                     dibujar(marco, pts, rotulo, valor, lado)
 
                 estado = "ARMADO" if armado else "cerrado"
+                ahora = time.perf_counter()
                 if midiendo:
-                    queda = mide - (time.perf_counter() - t_medida)
+                    queda = mide - (ahora - t_medida)
                     if queda <= 0:
                         break
                     muestras.append((armado, accion, pellizco_accion, len(manos)))
                     pie = f"MIDIENDO  {queda:.1f}s   ({estado})"
                     color = (0, 255, 0)
                 else:
-                    pie = (f"ESPACIO para medir  |  manos en cuadro: {len(manos)}"
-                           f"  |  candado: {estado}")
-                    color = (0, 200, 255)
+                    # El arranque sí exige la postura correcta; la medida no.
+                    if len(manos) == manos_esperadas:
+                        if estable_desde is None:
+                            estable_desde = ahora
+                        if ahora - estable_desde >= ESTABLE:
+                            midiendo = True
+                            t_medida = ahora
+                    else:
+                        estable_desde = None
+                    if estable_desde is not None:
+                        pie = f"quieto... {ESTABLE - (ahora - estable_desde):.1f}s"
+                        color = (0, 255, 0)
+                    else:
+                        pie = (f"pon {manos_esperadas} mano(s) en cuadro"
+                               f"  |  ahora veo {len(manos)}  |  candado: {estado}")
+                        color = (0, 200, 255)
+                        if ahora > limite:
+                            print(f"      [{titulo}] no llegue a ver "
+                                  f"{manos_esperadas} mano(s) en 60 s; lo salto.")
+                            break
 
                 _cartel(marco, f"[{indice}/{len(GUION_CANDADO)}] {titulo}",
                         [ayuda_izq, ayuda_der], pie, color)
-                cv2.imshow("KALIX - candado de dos manos (ESPACIO / ESC)", marco)
-                tecla = cv2.waitKey(1) & 0xFF
-                if tecla == 27:
+                cv2.imshow("KALIX - candado de dos manos (ESC para abortar)", marco)
+                if (cv2.waitKey(1) & 0xFF) == 27:
                     abortado = True
                     break
-                if tecla == 32 and not midiendo:
-                    midiendo = True
-                    t_medida = time.perf_counter()
             if abortado:
                 break
             resultados.append((con_candado, esperado, titulo, muestras))
@@ -750,17 +785,29 @@ def ejecutar_candado(camara, mide=4.0):
 def informe_candado(resultados):
     if not resultados:
         return
-    print("\n" + "=" * 72)
-    print(f"  {'paso':<30}{'armado':>9}{'accion ok':>12}{'manos':>8}")
-    print("  " + "-" * 68)
+    print("\n" + "=" * 84)
+    print(f"  {'paso':<30}{'manos ok':>10}{'armado':>9}{'armado*':>10}{'accion ok':>12}{'manos':>8}")
+    print("  " + "-" * 80)
+    print("  (* solo sobre los fotogramas que llegaron con las manos esperadas)")
+    print("  " + "-" * 80)
 
     armados_falsos = []
+    perdidas = []
     for con_candado, esperado, titulo, muestras in resultados:
         if not muestras:
-            print(f"  {titulo:<30}{'sin datos':>9}")
+            print(f"  {titulo:<30}{'sin datos':>10}")
             continue
+        esperadas = 2 if con_candado else 1
+        completos = [m for m in muestras if m[3] == esperadas]
+        manos_ok = len(completos) / len(muestras) * 100
         armado_pct = sum(1 for m in muestras if m[0]) / len(muestras) * 100
+        # El mismo dato descontando los fotogramas donde el seguimiento
+        # perdió una mano: separa "no armó" de "no había mano que armara".
+        armado_lim = (sum(1 for m in completos if m[0]) / len(completos) * 100
+                      if completos else 0.0)
         manos_media = statistics.mean([m[3] for m in muestras])
+        if con_candado:
+            perdidas.append((titulo, manos_ok))
 
         if esperado == MIDE_PELLIZCO:
             valores = [m[2] for m in muestras if m[2] is not None]
@@ -771,10 +818,11 @@ def informe_candado(resultados):
         else:
             accion_txt = "-"
 
-        print(f"  {titulo:<30}{armado_pct:>8.0f}%{accion_txt:>12}{manos_media:>8.1f}")
+        print(f"  {titulo:<30}{manos_ok:>9.0f}%{armado_pct:>8.0f}%"
+              f"{armado_lim:>9.0f}%{accion_txt:>12}{manos_media:>8.1f}")
         if not con_candado:
             armados_falsos.append((titulo, armado_pct))
-    print("=" * 72)
+    print("=" * 84)
 
     print("\nVeredicto:")
     peor = max((p for _, p in armados_falsos), default=0.0)
@@ -792,6 +840,16 @@ def informe_candado(resultados):
     if armado_ok:
         print(f"  Con candado sostenido, armado el {statistics.mean(armado_ok):.0f}% "
               f"de los fotogramas (peor paso: {min(armado_ok):.0f}%).")
+    if perdidas:
+        peor_seg = min(p for _, p in perdidas)
+        if peor_seg < 95:
+            print(f"  [OJO]     En el peor paso solo el {peor_seg:.0f}% de los fotogramas")
+            print("            traia las dos manos. Compara 'armado' con 'armado*':")
+            print("            si armado* es alto, el candado clasifica bien y lo que")
+            print("            falla es el SEGUIMIENTO perdiendo una mano. Eso en")
+            print("            produccion abre el candado a mitad de la orden, asi que")
+            print("            hara falta sostenerlo N fotogramas antes de darlo por")
+            print("            abierto.")
 
 
 def main():
