@@ -119,6 +119,7 @@ class Intencion:
     excluye: list = field(default_factory=list)
     condicion: Optional[Callable] = None
     solo_voz: bool = False
+    solo_gesto: bool = False
     descripcion: str = ""
 
     MODOS = ("contiene", "empieza", "exacto", "todas")
@@ -128,7 +129,16 @@ class Intencion:
             raise ValueError(
                 f"Intención '{self.id}': modo '{self.modo}' desconocido. "
                 f"Válidos: {', '.join(self.MODOS)}")
-        if not self.frases and self.condicion is None:
+        # Una intención de gesto no tiene frases y no puede tenerlas: no
+        # llega por texto, llega por su id desde el intérprete de gestos.
+        # Sin esta excepción, la validación de abajo -que existe para
+        # cazar intenciones inalcanzables- las rechazaría todas.
+        if self.solo_gesto:
+            if self.frases or self.condicion is not None:
+                raise ValueError(
+                    f"Intención '{self.id}': solo_gesto no admite frases ni "
+                    f"condición. Se alcanza por id, no por texto.")
+        elif not self.frases and self.condicion is None:
             raise ValueError(
                 f"Intención '{self.id}': sin frases y sin condición, "
                 f"no puede dispararse nunca.")
@@ -143,6 +153,10 @@ class Intencion:
 
     def casa(self, texto, origen="voz"):
         """¿Esta intención atiende este texto?"""
+        # Nunca, por ningún texto. Es lo que impide que decir "clic" en
+        # mitad de una frase dispare el gesto del clic.
+        if self.solo_gesto:
+            return False
         if self.solo_voz and origen != "voz":
             return False
 
@@ -209,6 +223,18 @@ class Registro:
 
     def __iter__(self):
         return iter(self._intenciones)
+
+    def por_id(self, id_intencion):
+        """
+        La intención que se llama así, o None.
+
+        El despachador resuelve por texto porque la voz y el teclado
+        traen texto. Los gestos no: el intérprete devuelve el NOMBRE de
+        una intención, y esta es la puerta por la que entra. Sin ella
+        habría que inventarle a cada gesto una frase falsa que resolver,
+        y esa frase acabaría casando con algo dicho en voz alta.
+        """
+        return next((i for i in self._intenciones if i.id == id_intencion), None)
 
     def candidatas(self, texto, origen="voz"):
         """Todas las que casan, de mayor a menor prioridad."""

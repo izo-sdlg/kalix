@@ -274,3 +274,11 @@ resume el archivo de apuntes
 cómo cierra un negocio sus cuentas
 no me encierra la lógica de ese argumento
 a qué hora cierra la biblioteca
+
+# ---------------------------------------------------------------------
+# Control por gestos (FASE 2 de PLAN_GESTOS.md). Solo el interruptor se
+# dice en voz alta: los cinco gestos entran por id, no por texto.
+# ---------------------------------------------------------------------
+modo gestos
+activa los gestos
+controlar con la mano

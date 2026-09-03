@@ -154,5 +154,8 @@
   "resume el archivo de apuntes": "chat_ia",
   "cómo cierra un negocio sus cuentas": "chat_ia",
   "no me encierra la lógica de ese argumento": "chat_ia",
-  "a qué hora cierra la biblioteca": "chat_ia"
+  "a qué hora cierra la biblioteca": "chat_ia",
+  "modo gestos": "activa_los_gestos",
+  "activa los gestos": "activa_los_gestos",
+  "controlar con la mano": "activa_los_gestos"
 }

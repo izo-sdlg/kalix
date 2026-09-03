@@ -189,6 +189,10 @@ class NeuralThread(QThread):
     #: (identificador, texto, estado) -- FASE 8.3, para que la GUI pueda
     #: reflejar qué está pasando en vez de adivinarlo por el espectro.
     comando_signal = pyqtSignal(str, str, str)
+    #: Un gesto reconocido, por su id de intención. Existe porque el bucle
+    #: de gestos corre en su propio hilo y los manejadores tocan la interfaz:
+    #: la señal es lo que devuelve la ejecución al hilo de Qt.
+    gesto_signal = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
@@ -241,6 +245,12 @@ class NeuralThread(QThread):
         self.modo_silencio = False
         self.centinela_activo = False # <--- Estado del Modo Centinela
         self.lector_continuo_activo = False  # FASE 4: blind reader en bucle
+        # Control por gestos: apagado por defecto y sin construir nada. El
+        # bucle se monta la primera vez que se enciende, así que si nunca se
+        # usa, MediaPipe ni se importa.
+        self.gestos_activos = False
+        self.bucle_gestos = None
+        self.gesto_signal.connect(self._ejecutar_gesto)
 
         # Cola de confirmación para acciones irreversibles (apagar, borrar,
         # enviar mensajes). Guarda una función a ejecutar solo si el usuario
@@ -921,6 +931,55 @@ class NeuralThread(QThread):
                 frases=["activa el centinela", "modo centinela",
                         "vigila mi presencia"],
                 descripcion="Vigila con la cámara y pausa la música si te vas.",
+            ),
+
+            # --- Control por gestos (FASE 2 de PLAN_GESTOS.md) ---
+            # El interruptor sí se dice en voz alta; los gestos no. Las
+            # cinco de abajo llevan solo_gesto y son inalcanzables por
+            # texto: sin eso, decir "haz clic ahí" o "para" en mitad de
+            # una frase dispararía el gesto correspondiente.
+            Intencion(
+                id="activa_los_gestos",
+                prioridad=3141,
+                handler=self._h_activa_los_gestos,
+                frases=["activa los gestos", "modo gestos",
+                        "controlar con la mano", "desactiva los gestos"],
+                descripcion="Enciende o apaga el control por gestos con la cámara.",
+            ),
+            Intencion(
+                id="gesto_clic",
+                prioridad=3142,
+                handler=self._h_gesto_clic,
+                solo_gesto=True,
+                descripcion="Pellizco: clic en la posición actual del ratón.",
+            ),
+            Intencion(
+                id="gesto_parar",
+                prioridad=3143,
+                handler=self._h_gesto_parar,
+                solo_gesto=True,
+                descripcion="Puño cerrado: apaga el control por gestos.",
+            ),
+            Intencion(
+                id="gesto_colocar_ventana",
+                prioridad=3144,
+                handler=self._h_gesto_colocar_ventana,
+                solo_gesto=True,
+                descripcion="Victoria: manda la ventana activa a la otra pantalla.",
+            ),
+            Intencion(
+                id="gesto_pestana_siguiente",
+                prioridad=3145,
+                handler=self._h_gesto_pestana_siguiente,
+                solo_gesto=True,
+                descripcion="Deslizar a la derecha: siguiente pestaña.",
+            ),
+            Intencion(
+                id="gesto_pestana_anterior",
+                prioridad=3146,
+                handler=self._h_gesto_pestana_anterior,
+                solo_gesto=True,
+                descripcion="Deslizar a la izquierda: pestaña anterior.",
             ),
 
             # --- Visión y lectura de pantalla ---
@@ -1915,6 +1974,125 @@ class NeuralThread(QThread):
                 f">>> [SISTEMA] ✅ {self.manos.activar_modo_trabajo()}")
         except Exception as e:
             self.terminal_signal.emit(f">>> [ERROR MODO TRABAJO]: {str(e)}")
+
+    # ------------------------------------------------------------
+    # 🖐️ CONTROL POR GESTOS (PLAN_GESTOS.md, Fase 2)
+    # ------------------------------------------------------------
+    def _h_activa_los_gestos(self, texto, texto_lower):
+        """
+        El interruptor. Viene apagado y hay que pedirlo a propósito.
+
+        En la Fase 2 esto es lo único que separa a KALIX de obedecer a
+        cualquier mano que pase por delante de la cámara. El interruptor de
+        hombre muerto -sostener la palma con la otra mano- es la Fase 3.
+        """
+        apagar = "desactiva" in texto_lower or "apaga" in texto_lower
+        if self.gestos_activos or apagar:
+            self._parar_gestos()
+            self._responder(
+                texto_voz="Control por gestos desactivado.",
+                widget=("Gestos", "Ya no miro tus manos.", "🖐️", 4000))
+            return
+
+        try:
+            self._arrancar_gestos()
+        except Exception as e:
+            self._responder(f">>> [ERROR GESTOS] No pude encenderlos: {e}",
+                            "No pude encender el control por gestos.")
+            return
+        self._responder(
+            texto_voz="Control por gestos activado. Cierra el puño para pararme.",
+            widget=("Gestos", "Pellizco = clic · Puño = parar · Desliza = pestaña",
+                    "🖐️", 6000))
+
+    def _arrancar_gestos(self):
+        """Monta el bucle si hace falta y lo enciende."""
+        from gestos_camara import BucleDeGestos
+        if self.bucle_gestos is None:
+            self.bucle_gestos = BucleDeGestos(
+                camara=self.vision.camara,
+                al_emitir=self.gesto_signal.emit,
+                fps=15)
+        self.bucle_gestos.arrancar()
+        self.gestos_activos = True
+
+    def _parar_gestos(self):
+        """
+        Apaga los gestos y suelta la cámara si no queda nadie mirando.
+
+        Seguro de llamar aunque nunca se hayan encendido: lo usa también el
+        freno de emergencia, que no puede permitirse comprobar estados.
+        """
+        self.gestos_activos = False
+        if self.bucle_gestos is not None:
+            try:
+                self.bucle_gestos.parar()
+            except Exception:
+                pass
+
+    def _ejecutar_gesto(self, id_intencion):
+        """
+        Punto de entrada de un gesto, ya en el hilo de la interfaz.
+
+        Llega por señal de Qt desde el hilo del bucle: tocar widgets desde
+        aquel hilo revienta la aplicación.
+
+        Un gesto NO trae texto, así que no se puede resolver por frase.
+        Se busca por id, que es para lo que existe Registro.por_id().
+        """
+        if not self.gestos_activos:
+            return
+        intencion = self.registro.por_id(id_intencion)
+        if intencion is None:
+            self.terminal_signal.emit(
+                f">>> [GESTOS] '{id_intencion}' no está registrada.")
+            return
+        self.ultima_intencion = intencion.id
+        try:
+            # Los manejadores reciben (texto, texto_lower) porque vienen del
+            # camino de la voz. Un gesto no tiene texto: se le pasa su
+            # propio id, que es lo más honesto que hay y sirve para el log.
+            intencion.handler(id_intencion, id_intencion)
+        except Exception as e:
+            self._responder(f">>> [ERROR] El gesto '{intencion.id}' falló: {e}",
+                            "Algo falló al ejecutar ese gesto.")
+
+    def _h_gesto_clic(self, texto, texto_lower):
+        pyautogui.click()
+        self.terminal_signal.emit(">>> [GESTOS] 🤏 clic")
+
+    def _h_gesto_parar(self, texto, texto_lower):
+        """
+        El puño apaga los gestos, y no cierra nada.
+
+        Es el gesto con más acierto de los medidos (100%, confianza 0,83) y
+        el más natural para frenar. Darle "cerrar pestaña" sería gastar el
+        gesto más fiable en la acción que peor se recupera de un error.
+        """
+        self._parar_gestos()
+        self._responder(
+            texto_voz="Gestos apagados.",
+            widget=("Gestos", "Puño cerrado: dejo de mirarte las manos.", "✊", 4000))
+
+    def _h_gesto_colocar_ventana(self, texto, texto_lower):
+        """
+        Manda la ventana activa a la otra pantalla.
+
+        Win+Shift+flecha es lo que ya hace Windows, y hace falta un atajo y
+        no un puntero: en este equipo la segunda pantalla vive en X
+        negativa (de -1920 a 0), así que arrastrar con la mano exigiría el
+        mapeo contra el escritorio virtual que está archivado en la Fase 4.
+        """
+        pyautogui.hotkey("win", "shift", "left")
+        self.terminal_signal.emit(">>> [GESTOS] ✌️ ventana a la otra pantalla")
+
+    def _h_gesto_pestana_siguiente(self, texto, texto_lower):
+        pyautogui.hotkey("ctrl", "tab")
+        self.terminal_signal.emit(">>> [GESTOS] 👉 siguiente pestaña")
+
+    def _h_gesto_pestana_anterior(self, texto, texto_lower):
+        pyautogui.hotkey("ctrl", "shift", "tab")
+        self.terminal_signal.emit(">>> [GESTOS] 👈 pestaña anterior")
 
     def _h_activa_el_centinela(self, texto, texto_lower):
         if not self.centinela_activo:
@@ -2912,6 +3090,14 @@ class NeuralThread(QThread):
             self.centinela_activo = False
             detenido.append("el centinela")
 
+        # G3 del contrato: el freno de emergencia también desarma los
+        # gestos. Es el único freno que funciona cuando KALIX ya te ha
+        # tomado el teclado, y unas manos que siguen mandando clics
+        # después de pulsarlo lo dejarían a medias.
+        if self.gestos_activos:
+            self._parar_gestos()
+            detenido.append("el control por gestos")
+
         if self.lector_continuo_activo:
             self.lector_continuo_activo = False
             detenido.append("el lector continuo")
@@ -3121,6 +3307,7 @@ class NeuralThread(QThread):
                 self.autopilot.detener()
             except Exception:
                 pass
+            self._parar_gestos()   # antes que la cámara: es uno de sus consumidores
             self.vision.stop_camera()
             try:
                 self.voice.shutdown()   # mixer, hilo del TTS y temporales
