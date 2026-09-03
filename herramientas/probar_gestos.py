@@ -64,7 +64,11 @@ sys.path.insert(0, str(RAIZ))
 
 import kalix_console  # noqa: F401,E402
 import cv2  # noqa: E402
-import numpy as np  # noqa: E402
+
+# La fórmula del pellizco y los dos índices que la definen viven en el
+# motor, no aquí: los umbrales del clic salieron de esta sonda, así que las
+# dos tienen que calcular lo mismo por construcción y no por disciplina.
+from gestos_engine import INDICE, PULGAR, pellizco  # noqa: E402
 
 CARPETA_MODELOS = RAIZ / "modelos"
 
@@ -93,10 +97,6 @@ HUESOS = [
     (13, 17), (17, 18), (18, 19), (19, 20),    # meñique
     (0, 17),                                   # base de la palma
 ]
-
-#: Punta del pulgar y punta del índice: la distancia entre estos dos es el
-#: pellizco, que es el candidato natural a "clic".
-PULGAR, INDICE = 4, 8
 
 #: Marca los pasos del guion que no se puntúan contra el clasificador, sino
 #: midiendo la distancia del pellizco.
@@ -214,15 +214,20 @@ def _puntos_en_pixeles(mano, ancho, alto):
 
 def _pellizco(pts):
     """
-    Distancia pulgar-índice dividida por el ancho de la palma.
+    El pellizco, calculado por el MISMO código que usa KALIX.
 
-    Se normaliza a propósito: en píxeles crudos, acercar la mano a la
-    cámara agranda la separación y el umbral del clic dejaría de valer.
-    Dividido por la palma, el número significa lo mismo a 30 cm que a 1 m.
+    Antes esta función tenía aquí su propia copia de la fórmula. Es
+    exactamente el error contra el que avisa el docstring de
+    `comparar_stt.py`: una herramienta de medida con su propia versión de
+    lo que mide se desincroniza y empieza a dar números con aspecto de
+    verdad. Los umbrales del clic salieron de aquí, así que la sonda y el
+    motor tienen que estar calculando lo mismo por construcción.
+
+    Devuelve 0.0 en vez de None cuando la mano no da para calcularlo: aquí
+    el valor solo se promedia y se dibuja, y un None obligaría a filtrar en
+    cinco sitios.
     """
-    separacion = np.hypot(pts[PULGAR][0] - pts[INDICE][0], pts[PULGAR][1] - pts[INDICE][1])
-    palma = max(np.hypot(pts[0][0] - pts[5][0], pts[0][1] - pts[5][1]), 1)
-    return separacion / palma
+    return pellizco(pts) or 0.0
 
 
 #: Un color por lado, para ver de un vistazo si la lateralidad salta.
