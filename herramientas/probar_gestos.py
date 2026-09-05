@@ -19,6 +19,9 @@ Mide si el seguimiento de manos sirve con TU cámara, TU luz y TU escritorio.
     # Dos manos: coste, y si la lateralidad aguanta para "cada mano un objetivo"
     venv\\Scripts\\python.exe herramientas/probar_gestos.py --ventana --gestos --manos 2
 
+    # Los dos deslizamientos, con el interprete de KALIX de verdad en marcha
+    venv\\Scripts\\python.exe herramientas/probar_gestos.py --deslizar
+
 Por qué existe
 --------------
 Los vídeos de control por gestos se graban con buena luz, una webcam cara y
@@ -49,10 +52,13 @@ todos los tutoriales). Solo existe la API de Tasks, que necesita un fichero
 de modelo `.task` en disco. Por eso hace falta `--descargar` y por eso
 aquí se dibujan los huesos a mano: ya no viene `drawing_utils`.
 
-Este fichero NO toca nada de KALIX. Es una sonda: se ejecuta, escupe
-números y se va.
+Esta es una sonda: se ejecuta, escupe números y se va. No modifica nada de
+KALIX, pero sí lo IMPORTA -la fórmula del pellizco, y en `--deslizar` el
+intérprete entero-, porque una herramienta de medida con su propia copia de
+lo que mide se desincroniza y da números con aspecto de verdad.
 """
 import argparse
+import io
 import statistics
 import sys
 import time
@@ -68,7 +74,11 @@ import cv2  # noqa: E402
 # La fórmula del pellizco y los dos índices que la definen viven en el
 # motor, no aquí: los umbrales del clic salieron de esta sonda, así que las
 # dos tienen que calcular lo mismo por construcción y no por disciplina.
-from gestos_engine import INDICE, PULGAR, pellizco  # noqa: E402
+from gestos_engine import INDICE, PULGAR, InterpreteDeGestos, pellizco  # noqa: E402
+# El traductor MediaPipe -> Mano tambien se importa en vez de copiarse: el
+# modo --deslizar hace correr el interprete de KALIX tal cual, y una sonda
+# que traduzca a su manera mediria su traduccion.
+from gestos_camara import manos_desde_resultado  # noqa: E402
 
 CARPETA_MODELOS = RAIZ / "modelos"
 
@@ -846,6 +856,470 @@ def informe_candado(resultados):
             print("            abierto.")
 
 
+
+# ---------------------------------------------------------------------
+# El deslizamiento
+# ---------------------------------------------------------------------
+#
+# Este modo es distinto a los otros dos guiones. `--guiado` y `--candado`
+# puntúan al CLASIFICADOR: miran qué etiqueta sale en cada fotograma. Un
+# deslizamiento no existe en un fotograma, así que aquí no se puntúa una
+# etiqueta: se pone a correr el intérprete de verdad de KALIX y se mira si
+# emite la intención.
+#
+# De ahí que importe `InterpreteDeGestos` y `manos_desde_resultado` en vez
+# de reescribirlos. Una sonda con su propia copia de la lógica mide su
+# copia y no el gesto -el mismo error contra el que avisa `_pellizco`-, y el
+# fallo que trajo hasta aquí fue justo de los que solo aparecen cuando corre
+# el código de verdad: `observar()` marcaba la mano abierta como llave del
+# candado, y deslizar se hace con la mano ABIERTA.
+
+#: Un paso por golpe, alternando lado. La mano vuelve sola al punto de
+#: partida del siguiente, así que el viaje de vuelta no es tiempo muerto: es
+#: el gesto siguiente. Eso además pone a prueba el antirrebote, que es el
+#: otro sospechoso si una pestaña salta dos veces.
+#: La ventana se crea con nombre para poder ponerla ENCIMA DE TODO. La
+#: primera toma se perdio entera por esto: salio detras del editor, nadie vio
+#: las instrucciones ni la cuenta atras, y los ocho golpes se midieron contra
+#: una mano apoyada en el teclado. Una medida cuyo guion vive en la ventana no
+#: puede fiar a quien tenga el foco que el sujeto lo lea.
+TITULO_DESLIZ = "KALIX - guion del deslizamiento (ESC para abortar)"
+
+GUION_DESLIZAMIENTO = [
+    ("gesto_pestana_siguiente", "DESLIZA A LA DERECHA", [
+        "Mano ABIERTA, palma a la camara: asi se desliza de verdad",
+        "Empieza a tu IZQUIERDA, con la mano ENTERA dentro del cuadro",
+        "Con el pie en VERDE: cruza a la derecha de un golpe y PARA ahi",
+        "No la devuelvas: la vuelta es el paso siguiente",
+    ]),
+    ("gesto_pestana_anterior", "DESLIZA A LA IZQUIERDA", [
+        "Mano ABIERTA, palma a la camara",
+        "Empieza a tu DERECHA, con la mano ENTERA dentro del cuadro",
+        "Con el pie en VERDE: cruza a la izquierda de un golpe y PARA ahi",
+        "No la devuelvas: la vuelta es el paso siguiente",
+    ]),
+]
+
+
+class _InterpreteConCuaderno(InterpreteDeGestos):
+    """
+    El intérprete de KALIX con un cuaderno al lado.
+
+    No reimplementa nada: hereda del de verdad y solo anota qué muñeca entró
+    y qué intención salió en cada fotograma.
+
+    Anota `manos[0]` como mano actora, que vale porque este modo corre con
+    UNA mano y el candado apagado. Con dos habría que preguntarle al
+    intérprete cuál eligió, y esa pregunta todavía no existe.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.traza = []      # (instante, x de la muñeca; None si no hay mano)
+        self.emitido = []    # (instante, intención)
+
+    def observar(self, manos, ahora):
+        intenciones = super().observar(manos, ahora)
+        muneca = manos[0].muneca if manos else None
+        self.traza.append((ahora, muneca[0] if muneca else None))
+        self.emitido.extend((ahora, i) for i in intenciones)
+        return intenciones
+
+    def cuaderno_en_blanco(self):
+        """Borra lo anotado SIN tocar el estado del intérprete."""
+        self.traza.clear()
+        self.emitido.clear()
+
+
+def mayor_avance(traza, ventana, sentido=0):
+    """
+    El mayor desplazamiento que cabe en una ventana de `ventana` segundos.
+
+    Es lo mismo que mira `_mirar_deslizamiento`: la x de ahora menos la del
+    fotograma más viejo que todavía cabe en la ventana. La diferencia es que
+    aquí se prueban todos los pares posibles, porque la pregunta no es
+    "¿pasó del umbral?" sino "¿cuánto se movió la mano de verdad?", que es el
+    número que falta para dejar de tener el umbral puesto a ojo.
+
+    `sentido` filtra la dirección: +1 solo hacia la derecha, -1 solo hacia la
+    izquierda, 0 la mayor excursión en cualquiera de las dos.
+
+    Ese filtro no es un adorno. Sin él, la primera medición de verdad dio un
+    golpe con avance -0,74 que había disparado `siguiente`, y no era una
+    contradicción del intérprete: en los 3 s de medida caben el golpe Y la
+    vuelta de la mano, y el máximo sin signo se quedaba con la vuelta. Medir
+    el viaje de vuelta y llamarlo golpe es el mismo error de protocolo que
+    ya se cometió tres veces en esta ruta, esta vez dentro de la sonda.
+
+    Devuelve el desplazamiento con signo: positivo hacia la derecha.
+    """
+    puntos = [(t, x) for t, x in traza if x is not None]
+    mejor = 0.0
+    for i, (t0, x0) in enumerate(puntos):
+        for t1, x1 in puntos[i + 1:]:
+            if t1 - t0 > ventana:
+                break
+            avance = x1 - x0
+            if sentido and avance * sentido <= 0:
+                continue
+            if abs(avance) > abs(mejor):
+                mejor = avance
+    return mejor
+
+
+def _dibujar_mano(marco, mano):
+    """Pinta una `Mano` del intérprete con el dibujante de la sonda."""
+    alto, ancho = marco.shape[:2]
+    pts = [(int(x * ancho), int(y * alto)) for x, y in mano.puntos]
+    etiqueta = "%s %.2f" % (mano.gesto, mano.confianza)
+    dibujar(marco, pts, etiqueta, mano.pellizco or 0.0, mano.lado)
+
+
+def ejecutar_deslizamiento(camara, repeticiones=4, prepara=3.0, mide=3.0,
+                           fps=15, arranque=12.0, guardar=None):
+    """
+    Mide los dos deslizamientos con el intérprete de verdad en marcha.
+
+    Los 15 fps no son un detalle de la sonda: es la cadencia a la que corre
+    el bucle de gestos en KALIX, y la ventana del deslizamiento se llena de
+    muestras a esa cadencia. Medir a 30 daría el doble de puntos en la misma
+    ventana y un gesto más fácil de disparar del que se va a tener.
+
+    El fotograma se lee a la velocidad de la cámara y solo se infiere cada
+    66 ms. Leer a 15 dejaría fotogramas viejos en el búfer de DirectShow, y
+    en un gesto rápido eso no es latencia: es la traza del movimiento contada
+    con relojes que no van.
+
+    Antes del primer golpe hay una cuenta atrás larga con la ventana ya
+    abierta. No es cortesía: el primer intento se midió entero sin que nadie
+    supiera que había empezado, y salió una tabla de ceros que no significaba
+    nada.
+
+    El intérprete NO se reinicia entre pasos, a propósito. Su antirrebote
+    tiene que sobrevivir a la vuelta de la mano igual que en uso real, así
+    que lo que dispare mientras vuelves cuenta y sale en su propia columna.
+    """
+    de_fabrica = InterpreteDeGestos()
+    umbral = de_fabrica.desplazamiento_minimo
+    ventana = de_fabrica.ventana_deslizamiento
+
+    detector, procesar, _ = crear_detector(usar_gestos=True, num_manos=1)
+    interprete = _InterpreteConCuaderno()
+    cap = abrir_camara(camara)
+    pasos = [p for _ in range(repeticiones) for p in GUION_DESLIZAMIENTO]
+    resultados = []
+    t_global = time.perf_counter()
+
+    print("\nGuion del deslizamiento: %d golpes, %d por lado."
+          % (len(pasos), repeticiones))
+    print("  %.0f s para colocarte y %.0f s de medida en cada uno."
+          % (prepara, mide))
+    print("  Umbral actual: %.2f de ancho de cuadro en %.1f s." % (umbral, ventana))
+    print("  El pie de la ventana lleva el avance en vivo. ESC para abortar.\n")
+
+    abortado = False
+    ultima_inferencia = 0.0
+    ultima_mano = None
+    periodo = 1.0 / max(fps, 1)
+    try:
+        cv2.namedWindow(TITULO_DESLIZ, cv2.WINDOW_AUTOSIZE)
+        try:
+            cv2.setWindowProperty(TITULO_DESLIZ, cv2.WND_PROP_TOPMOST, 1)
+        except cv2.error:
+            pass   # sin "siempre encima" se puede medir; sin ventana no.
+
+        # La cuenta atras NO corre mientras no haya una mano en cuadro.
+        #
+        # Sin esto, una toma entera de ocho golpes se midio contra un
+        # encuadre vacio: la camara entregaba fotogramas, MediaPipe no veia
+        # ninguna mano, y el informe salio con ocho ceros que no significaban
+        # nada. Una medida que necesita a alguien delante tiene que negarse a
+        # empezar sin nadie delante, en vez de fabricar una tabla vacia.
+        t_arranque = time.perf_counter()
+        ultima_presencia = 0.0
+        hay_mano = False
+        while not abortado:
+            resto = arranque - (time.perf_counter() - t_arranque)
+            if resto <= 0 and hay_mano:
+                break
+            ok, marco = cap.read()
+            if not ok:
+                break
+            marco = cv2.flip(marco, 1)
+
+            ahora = time.perf_counter()
+            if ahora - ultima_presencia >= periodo:
+                ultima_presencia = ahora
+                res = procesar(_a_imagen_mp(marco),
+                               int((ahora - t_global) * 1000))
+                manos = manos_desde_resultado(res)
+                hay_mano = bool(manos)
+                if manos:
+                    ultima_mano = manos[0]
+            if hay_mano and ultima_mano is not None:
+                _dibujar_mano(marco, ultima_mano)
+            if not hay_mano:
+                t_arranque = time.perf_counter()   # el reloj no avanza
+
+            _cartel(marco, "COLOCATE" if hay_mano else "NO VEO NINGUNA MANO", [
+                "%d golpes, %d por lado, alternando derecha e izquierda"
+                % (len(pasos), repeticiones),
+                "Mano ABIERTA, palma a la camara, el brazo comodo",
+                "Cada paso dice hacia donde. Cruza cuando el pie este VERDE",
+            ],
+                "empieza en %3.1fs" % max(resto, 0.0) if hay_mano
+                else "levanta la mano: no empiezo sin verla",
+                (0, 200, 255) if hay_mano else (0, 80, 255))
+            cv2.imshow(TITULO_DESLIZ, marco)
+            if cv2.waitKey(1) & 0xFF == 27:
+                abortado = True
+
+        for indice, (esperada, titulo, ayudas) in enumerate(pasos, 1):
+            if abortado:
+                break
+            interprete.cuaderno_en_blanco()
+            sentido = 1 if esperada == "gesto_pestana_siguiente" else -1
+            t_paso = time.perf_counter()
+            t_medida = None
+            ultima_mano = None
+            while True:
+                fase_t = time.perf_counter() - t_paso
+                if fase_t >= prepara + mide:
+                    break
+                ok, marco = cap.read()
+                if not ok:
+                    break
+                # Espejo: mover la mano a la derecha tiene que aumentar la x,
+                # o deslizar a la derecha cambiaria a la pestana anterior. Lo
+                # hace igual gestos_camara._a_imagen.
+                marco = cv2.flip(marco, 1)
+
+                ahora = time.perf_counter()
+                if ahora - ultima_inferencia >= periodo:
+                    ultima_inferencia = ahora
+                    res = procesar(_a_imagen_mp(marco),
+                                   int((ahora - t_global) * 1000))
+                    manos = manos_desde_resultado(res)
+                    interprete.observar(manos, ahora)
+                    ultima_mano = manos[0] if manos else None
+
+                if ultima_mano is not None:
+                    _dibujar_mano(marco, ultima_mano)
+
+                midiendo = fase_t >= prepara
+                if midiendo and t_medida is None:
+                    t_medida = time.perf_counter()
+
+                # Solo cuenta el sentido que pide el paso: el pie no puede
+                # ponerse verde porque la mano vuelva.
+                vivo = mayor_avance(interprete.traza[-int(fps * ventana) - 2:],
+                                    ventana, sentido)
+                if midiendo:
+                    pie = ("MIDIENDO %3.1fs   avance %+.2f / %.2f"
+                           % (prepara + mide - fase_t, vivo, umbral))
+                    color = (0, 255, 0) if abs(vivo) >= umbral else (0, 200, 255)
+                else:
+                    pie = "vuelve a tu sitio... %3.1fs" % (prepara - fase_t)
+                    color = (0, 200, 255)
+                _cartel(marco, "[%d/%d] %s" % (indice, len(pasos), titulo),
+                        ayudas, pie, color)
+                cv2.imshow(TITULO_DESLIZ, marco)
+                if cv2.waitKey(1) & 0xFF == 27:
+                    abortado = True
+                    break
+            if abortado:
+                break
+
+            corte = t_medida if t_medida is not None else time.perf_counter()
+            traza_medida = [(t, x) for t, x in interprete.traza if t >= corte]
+            con_mano = sum(1 for _, x in traza_medida if x is not None)
+            resultados.append({
+                "esperada": esperada,
+                "titulo": titulo,
+                # El golpe y la vuelta, por separado. Juntos en un solo
+                # maximo se confunden, y esa confusion ya invalido una tabla.
+                "avance": mayor_avance(traza_medida, ventana, sentido),
+                "vuelta": mayor_avance(traza_medida, ventana, -sentido),
+                "cobertura": (100.0 * con_mano / len(traza_medida)) if traza_medida else 0.0,
+                "muestras": len(traza_medida),
+                "disparos": [i for t, i in interprete.emitido if t >= corte],
+                "en_la_vuelta": [i for t, i in interprete.emitido if t < corte],
+                # La traza en crudo. Una toma en vivo cuesta un minuto de
+                # alguien; volver a analizarla no deberia costar otra.
+                "traza": [(round(ts - corte, 3), x) for ts, x in traza_medida],
+            })
+            r = resultados[-1]
+            print("  [%d/%d] %-22s golpe %+.2f  vuelta %+.2f  %s"
+                  % (indice, len(pasos), titulo, r["avance"], r["vuelta"],
+                     r["disparos"] or "nada"))
+    except KeyboardInterrupt:
+        print("\n(interrumpido)")
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+        detector.close()
+
+    if abortado:
+        print("\nAbortado: no hay informe con el guion a medias.")
+        return
+    if guardar:
+        import json
+        with io.open(guardar, "w", encoding="utf-8") as f:
+            json.dump({"umbral": umbral, "ventana": ventana, "fps": fps,
+                       "pasos": resultados}, f, indent=1)
+        print("")
+        print("Toma guardada en %s" % guardar)
+    informe_deslizamiento(resultados, umbral, ventana)
+
+
+def _veredicto(r):
+    """Qué pasó en un golpe: ok, opuesto, doble o nada."""
+    disparos = r["disparos"]
+    deslices = [d for d in disparos if d.startswith("gesto_pestana_")]
+    otros = [d for d in disparos if not d.startswith("gesto_pestana_")]
+    sobrante = "+".join(o.replace("gesto_", "") for o in otros)
+    if not deslices:
+        return "nada", sobrante or "-"
+    if len(deslices) > 1:
+        return "doble", "x%d" % len(deslices)
+    if deslices[0] != r["esperada"]:
+        return "opuesto", sobrante or "al reves"
+    return "ok", sobrante or "ok"
+
+
+def informe_deslizamiento(resultados, umbral, ventana):
+    """
+    Dos preguntas en una tabla: si el gesto sale, y cuánto se movió la mano.
+
+    Van juntas porque separadas engañan. Un 100% de aciertos con un avance
+    justo por encima del umbral no es un gesto que funcione: es uno que
+    funciona hoy y falla el día que se haga con menos ganas.
+    """
+    if not resultados:
+        return
+    print("\n" + "=" * 74)
+    print("  %-26s%7s%8s%8s%7s   resultado"
+          % ("paso", "manos", "golpe", "vuelta", "umbral"))
+    print("  " + "-" * 70)
+
+    cuenta = {"ok": 0, "nada": 0, "opuesto": 0, "doble": 0}
+    for i, r in enumerate(resultados, 1):
+        clase, detalle = _veredicto(r)
+        cuenta[clase] += 1
+        marca = {"ok": "OK  ", "nada": "--  ", "opuesto": "!!  ", "doble": "!!  "}[clase]
+        cola = "" if clase == "ok" else " (%s)" % clase
+        print("  %2d %-23s%6.0f%%%+8.2f%+8.2f%7.2f   %s%s%s"
+              % (i, r["titulo"], r["cobertura"], r["avance"], r["vuelta"],
+                 umbral, marca, detalle, cola))
+
+    total = len(resultados)
+    avances = [abs(r["avance"]) for r in resultados]
+    vueltas = [i for r in resultados for i in r["en_la_vuelta"]]
+    # Golpes cuya VUELTA cabe en la misma medida pasando del umbral: son los
+    # que pueden disparar el gesto contrario sin que nadie lo pida.
+    vuelven = [r for r in resultados if abs(r["vuelta"]) >= umbral]
+
+    print("\n  " + "-" * 70)
+    print("  Aciertos: %d/%d    sin disparo: %d    al reves: %d    doble: %d"
+          % (cuenta["ok"], total, cuenta["nada"], cuenta["opuesto"], cuenta["doble"]))
+    print("  El golpe, en el sentido pedido: minimo %.2f  mediana %.2f  maximo %.2f"
+          % (min(avances), statistics.median(avances), max(avances)))
+    if vuelven:
+        print("  La mano volvio pasando del umbral en %d de %d golpes: la vuelta"
+              % (len(vuelven), total))
+        print("  cabe dentro de la misma medida y puede disparar el gesto contrario.")
+    print("  Umbral en vigor:        %.2f de ancho de cuadro en %.1f s"
+          % (umbral, ventana))
+    if vueltas:
+        print("  Disparos mientras volvia la mano: %d (%s)"
+              % (len(vueltas), ", ".join(sorted(set(vueltas)))))
+
+    print("\n  Lectura")
+    print("  " + "-" * 70)
+
+    # Un golpe corto solo acusa al umbral si la mano estuvo en cuadro. Si se
+    # perdio, el avance no mide el gesto y bajar el umbral hasta ahi seria
+    # arreglar con un numero lo que falla en la deteccion.
+    cortos = [r for r in resultados
+              if _veredicto(r)[0] == "nada" and abs(r["avance"]) < umbral
+              and r["cobertura"] >= 90]
+    perdidas = [r for r in resultados
+                if _veredicto(r)[0] == "nada" and r["cobertura"] < 90]
+    # El sugerido sale SOLO de los golpes con la mano en cuadro. En uno
+    # donde el seguimiento la perdio, el avance no mide el gesto: mide el
+    # hueco, y bajar el umbral hasta ahi seria arreglar con un numero lo que
+    # falla en la deteccion.
+    # Un golpe con la mano en cuadro y casi sin recorrido en el sentido pedido
+    # no es un umbral alto: es un golpe que no se dio. Contarlo como medida
+    # arrastraria el umbral hacia abajo por un fallo de protocolo.
+    no_dados = [r for r in resultados
+                if r["cobertura"] >= 90 and abs(r["avance"]) < 0.10]
+    fiables = [abs(r["avance"]) for r in resultados if r["cobertura"] >= 90]
+    sugerido = max(0.05, min(fiables or avances) * 0.65)
+    colados = [d for r in resultados for d in r["disparos"]
+               if not d.startswith("gesto_pestana_")]
+
+    if cuenta["ok"] == total:
+        holgura = min(avances) - umbral
+        print("  Los %d golpes dispararon la intencion correcta." % total)
+        if holgura < 0.05:
+            print("  [OJO]     Pero el golpe mas corto midio %.2f, a solo %.2f del"
+                  % (min(avances), holgura))
+            print("            umbral. Eso es un gesto que funciona hoy y falla el dia")
+            print("            que se haga con menos ganas. Bajalo a %.2f antes de"
+                  % sugerido)
+            print("            darlo por bueno.")
+        else:
+            print("  El golpe mas corto midio %.2f contra un umbral de %.2f: %.2f de"
+                  % (min(avances), umbral, holgura))
+            print("  margen. El numero puede quedarse donde esta.")
+    elif cuenta["nada"]:
+        if perdidas:
+            print("  [OJO]     %d golpe(s) sin disparo llegaron con menos del 90%% de"
+                  % len(perdidas))
+            print("            fotogramas con mano. Eso no es el umbral: es el")
+            print("            SEGUIMIENTO perdiendo la mano. Repite con mas luz o mas")
+            print("            despacio antes de tocar ningun numero.")
+        if no_dados:
+            print("  [OJO]     %d golpe(s) con la mano en cuadro apenas se movieron en"
+                  % len(no_dados))
+            print("            el sentido pedido (menos de 0.10). Eso no es un umbral")
+            print("            alto: es un golpe que no llego a darse. Repite la toma")
+            print("            antes de mover ningun numero.")
+        if cortos and not no_dados:
+            print("  %d golpe(s) se quedaron cortos: la mano se movio menos de %.2f."
+                  % (len(cortos), umbral))
+            print("  El umbral es lo que sobra, no el gesto.")
+            print("  Sugerido: desplazamiento_minimo=%.2f en gestos_engine.py" % sugerido)
+            print("  Comprueba luego la prueba del silencio: bajarlo acerca el gesto a")
+            print("  lo que hace la mano al gesticular hablando.")
+        if not cortos and not perdidas:
+            print("  Hubo golpes sin disparo con avance de sobra y la mano en cuadro.")
+            print("  El umbral no es el culpable: mira el reposo -si el golpe cayo")
+            print("  dentro de los %.1f s posteriores al anterior, se descarto a"
+                  % InterpreteDeGestos().reposo_deslizamiento)
+            print("  proposito-.")
+    if cuenta["doble"]:
+        print("  [OJO]     %d golpe(s) dispararon DOS veces. En un navegador eso son"
+              % cuenta["doble"])
+        print("            dos pestanas de un solo gesto. Sube reposo_deslizamiento.")
+    if cuenta["opuesto"]:
+        print("  [OJO]     %d golpe(s) dispararon la direccion CONTRARIA. O el espejo"
+              % cuenta["opuesto"])
+        print("            esta al reves, o se conto el viaje de vuelta.")
+    if colados:
+        print("  [OJO]     Durante los golpes se colaron %d intencion(es) que no son"
+              % len(colados))
+        print("            deslizamiento: %s." % ", ".join(sorted(set(colados))))
+        print("            La mano va ABIERTA, asi que un clic ahi es un pellizco")
+        print("            fantasma y no un gesto.")
+    if vueltas:
+        print("  [OJO]     Volver la mano a su sitio disparo %d vez/veces. En uso real"
+              % len(vueltas))
+        print("            eso es una pestana que salta sola al bajar la mano, y es el")
+        print("            argumento mas fuerte para la Fase 3.")
+
+
 def main():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -859,6 +1333,14 @@ def main():
                    help="te va pidiendo cada gesto y puntua uno por uno (lo mas fiable)")
     p.add_argument("--candado", action="store_true",
                    help="mide el interruptor de hombre muerto: una mano arma, la otra actua")
+    p.add_argument("--deslizar", action="store_true",
+                   help="mide los dos deslizamientos con el interprete de KALIX en marcha")
+    p.add_argument("--repeticiones", type=int, default=4, metavar="N",
+                   help="golpes por lado en --deslizar (por defecto 4)")
+    p.add_argument("--arranque", type=float, default=12.0, metavar="SEG",
+                   help="cuenta atras antes del primer golpe en --deslizar")
+    p.add_argument("--guardar", metavar="RUTA",
+                   help="escribe la toma en crudo de --deslizar en un JSON")
     p.add_argument("--manos", type=int, default=1, metavar="N",
                    help="cuantas manos seguir a la vez (por defecto 1)")
     p.add_argument("--preparacion", type=float, default=None, metavar="SEG",
@@ -876,6 +1358,11 @@ def main():
     if args.candado:
         ejecutar_candado(args.camara,
                          **({"prepara": args.preparacion} if args.preparacion else {}))
+        return
+    if args.deslizar:
+        ejecutar_deslizamiento(args.camara, repeticiones=args.repeticiones,
+                               arranque=args.arranque, guardar=args.guardar,
+                               **({"prepara": args.preparacion} if args.preparacion else {}))
         return
     if not args.ventana and args.medir is None:
         p.print_help()
