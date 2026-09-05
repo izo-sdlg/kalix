@@ -37,6 +37,12 @@ esta cámara y esta luz:
         A 15 fps son 200 ms. Suficiente para que un gesto de paso no
         dispare, poco para que se note al hacerlo a propósito.
 
+    tolerancia de 3 fotogramas sin mano
+        La primera medida del deslizamiento en vivo registró 12 parpadeos
+        del seguimiento en 251 fotogramas. Diez duraban 3 fotogramas o
+        menos; los otros dos, 9 y 17, eran la mano saliéndose del encuadre
+        de verdad. El corte cae en el hueco que separa las dos cosas.
+
 Sobre la histéresis del pellizco
 --------------------------------
 Se cierra por debajo de 0,48 y no se vuelve a abrir hasta pasar de 0,83. Un
@@ -142,6 +148,7 @@ class InterpreteDeGestos:
                  confirmacion=3,
                  exigir_candado=False,
                  tolerancia_candado=5,
+                 tolerancia_mano=3,
                  desplazamiento_minimo=0.25,
                  ventana_deslizamiento=0.6,
                  reposo_deslizamiento=0.8):
@@ -155,12 +162,14 @@ class InterpreteDeGestos:
         # ningún gesto ya hecho.
         self.exigir_candado = exigir_candado
         self.tolerancia_candado = tolerancia_candado
+        self.tolerancia_mano = tolerancia_mano
         self.desplazamiento_minimo = desplazamiento_minimo
         self.ventana_deslizamiento = ventana_deslizamiento
         self.reposo_deslizamiento = reposo_deslizamiento
 
         self._armado = not exigir_candado
         self._sin_llave = 0
+        self._sin_actor = 0
         self._cerrado = False
         self._pose = None
         self._pose_veces = 0
@@ -196,9 +205,29 @@ class InterpreteDeGestos:
         self._actualizar_candado(llave is not None)
 
         actor = next((m for m in manos if m is not llave), None)
-        if actor is None or not self._armado:
+        if not self._armado:
+            # Desarmar no admite tolerancia: el estado se tira entero.
             self._olvidar_actor()
             return []
+        if actor is None:
+            # Un parpadeo del seguimiento NO borra lo que se estaba haciendo.
+            #
+            # Antes sí, y se llevaba por delante el deslizamiento entero: la
+            # medida en vivo grabó un golpe de 0,74 a 0,26 -de manual- que no
+            # disparó nada porque en mitad del recorrido faltó UN fotograma,
+            # se limpiaba la traza y no quedaba desplazamiento que acumular.
+            # Con la mano moviéndose deprisa el detector la pierde a menudo:
+            # 12 parpadeos en 251 fotogramas.
+            #
+            # La traza está acotada por tiempo, así que lo viejo caduca solo;
+            # aguantar 200 ms sin mano no arrastra nada rancio. Protege igual
+            # al pellizco, que al reiniciarse en un parpadeo volvía a dar por
+            # nuevo un cierre que ya había hecho clic.
+            self._sin_actor += 1
+            if self._sin_actor >= self.tolerancia_mano:
+                self._olvidar_actor()
+            return []
+        self._sin_actor = 0
 
         return (self._mirar_pellizco(actor)
                 + self._mirar_pose(actor)
@@ -207,6 +236,7 @@ class InterpreteDeGestos:
     def reiniciar(self):
         """Olvida el estado. Se llama al desarmar, para no arrastrar nada."""
         self._sin_llave = 0
+        self._sin_actor = 0
         self._armado = not self.exigir_candado
         self._olvidar_actor()
 

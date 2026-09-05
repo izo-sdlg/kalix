@@ -25,8 +25,8 @@ La regla que manda en todas las fases, heredada de [PLAN_CUERPO.md](PLAN_CUERPO.
 |---|---|
 | Fase 0 · medir antes de escribir | ✅ hecha |
 | Fase 1 · un solo dueño de la cámara | ✅ hecha · 2 comprobaciones en vivo pendientes |
-| Fase 2 · gestos discretos, armados a mano | ✅ escrita · 3 de 5 gestos probados en vivo |
-| Fase 3 · el candado | ⬜ pendiente · mecanismo ya medido |
+| Fase 2 · gestos discretos, armados a mano | ✅ escrita · los 5 probados en vivo, deslizamientos 8/8 |
+| Fase 3 · el candado | ⬜ pendiente · **la medida del deslizamiento la hace urgente** |
 | Fase 4 · puntero continuo | 🗄️ condicionada a la Fase 2 |
 | Fase 4 · cada mano su objetivo | 🗄️ necesita seguimiento posicional |
 
@@ -147,6 +147,82 @@ Cero armados falsos en 242 fotogramas haciendo gestos con una sola mano, y
 armado perfecto en 480 sosteniéndolo. El pellizco funciona con el candado
 echado, así que el clic no pierde su gesto natural.
 
+## Lo que midió la ronda del deslizamiento
+
+Ocho golpes guiados, cuatro por lado, con `--deslizar`. Esta medida es
+distinta de las anteriores: no puntúa al clasificador, sino que pone a correr
+**el intérprete de KALIX de verdad** -importado, no copiado- a sus 15 fps y
+anota qué emite. La toma en crudo se guarda con `--guardar`, así que todo lo
+de abajo se puede volver a analizar sin pedirle a nadie que se plante otra vez
+delante de la cámara.
+
+**El umbral no era el problema, y bajarlo habría sido peor.** Los golpes bien
+dados midieron entre **0,44 y 0,74** de ancho de cuadro, mediana 0,53, contra
+un umbral de 0,25. Sobra más del doble. La primera sospecha que anotaba este
+plan -"si no pasa nada, baja el umbral a 0,15"- era falsa.
+
+**Lo que fallaba era un parpadeo del seguimiento.** Un golpe de 0,74 a 0,26 en
+0,3 s -de manual- no disparó nada porque a mitad del recorrido faltó **un solo
+fotograma**. Sin mano en cuadro, `observar()` llamaba a `_olvidar_actor()` y
+eso limpiaba la traza del movimiento: al volver la mano no quedaba nada contra
+lo que medir el desplazamiento. Quitando ese fotograma de la grabación, el
+mismo golpe dispara.
+
+**El seguimiento se cae mucho más con la mano en marcha.** La Fase 0 midió
+99,7 % de cobertura con la mano quieta en el centro. Durante los golpes hubo
+**12 parpadeos en 251 fotogramas**, y su reparto es limpio:
+
+| duración del parpadeo | veces | qué era |
+|---|---|---|
+| 1 a 3 fotogramas (67-200 ms) | 10 | el detector perdiendo una mano que sigue ahí |
+| 9 y 17 fotogramas (600 y 1133 ms) | 2 | la mano fuera del encuadre de verdad |
+
+De ese hueco sale `tolerancia_mano=3`: 200 ms sin mano no borran nada, más sí.
+La traza está acotada por tiempo, así que lo viejo caduca solo. De propina
+protege al pellizco, que al reiniciarse en un parpadeo daba por nuevo un
+cierre que ya había hecho clic.
+
+**La vuelta de la mano dispara el gesto contrario.** En 4 de los 8 golpes, el
+viaje de vuelta cruzó el umbral dentro de la misma ventana de medida, y entre
+paso y paso se colaron 9 disparos más. Deslizar a la derecha y devolver el
+brazo son, para el detector, dos deslizamientos opuestos. `reposo_deslizamiento`
+tapa 0,8 s; una vuelta más lenta que eso pasa por debajo.
+
+### La segunda toma, con el arreglo puesto
+
+**8 de 8**, cero al revés, cero dobles, y la mano en cuadro el 100 % del
+tiempo en los ocho pasos. Con eso, el deslizamiento queda comprobado en vivo
+de punta a punta.
+
+Dos matices que no conviene maquillar.
+
+**Esta toma no ejerce el arreglo del parpadeo.** Tuvo 0 parpadeos en 252
+fotogramas, así que la tolerancia no llegó a hacer falta. Lo que verifica el
+arreglo es la reproducción de la toma anterior -donde el golpe perdido dispara
+al ponerla- y los tres tests. La tolerancia sigue mereciendo estar: el uso real
+no es tan disciplinado como un guion.
+
+**Los parpadeos venían de deslizar demasiado grande**, no de deslizar deprisa:
+
+| | recorrido del golpe | fotogramas sin mano |
+|---|---|---|
+| toma 1, hasta los bordes | 0,44 a 0,74 | **17 %** |
+| toma 2, la mano entera dentro | 0,30 a 0,45 | **0 %** |
+
+El seguimiento no se cae por la velocidad: se cae en los bordes del encuadre.
+Un golpe que se queda dentro se sigue perfecto.
+
+**Y por eso el margen del umbral es más fino de lo que parecía.** El golpe
+natural -el que no se sale del cuadro- midió entre 0,30 y 0,45. Contra un
+umbral de 0,25 quedan **0,05** en el más corto, no el doble que sugería la
+primera toma. Sigue valiendo, pero es el primer número que mirar si algún día
+el gesto se siente duro.
+
+**Y una mano que solo deambula cruza el umbral.** En un paso, la mano derivó de
+0,430 a 0,171 en 0,56 s -reposicionando el brazo, sin ánimo de deslizar- y
+emitió `gesto_pestana_anterior`. Es un falso positivo con el modo armado, que
+es exactamente el criterio de parada de la Fase 2.
+
 ### La lección del protocolo
 
 Tres veces en esta ruta se sacó una conclusión falsa de una medición mal
@@ -157,11 +233,19 @@ guiada, y las tres se cayeron al repetir con protocolo:
 | «el clasificador de fábrica no sirve» | 20 s alternando gestos a ojo | seis de siete entre 85 y 100 % |
 | «el pellizco rompe el candado» | pasos con instrucción ambigua | 100 % de armado |
 | «el puño se degrada con dos manos» | había que soltar una mano para pulsar una tecla | 100 % de acierto |
+| «este golpe fue hacia la izquierda» | la sonda tomaba el mayor recorrido **sin signo** de los 3 s de medida | era la vuelta de la mano, no el golpe |
 
 El patrón siempre es el mismo: **cuando no se sabe qué se estaba haciendo en
 cada fotograma, un fallo del modelo y una postura mal hecha son el mismo
 dato.** Ninguna medida de esta ruta vale sin su guion, y por eso los guiones
 viven en la sonda y no en la cabeza de quien mide.
+
+La cuarta ocurrió **dentro de la sonda**, que es el aviso de que esto no se
+cura con disciplina: la primera tabla del deslizamiento daba un golpe con
+avance -0,74 que había disparado `siguiente`, y no era una contradicción del
+intérprete. En los 3 s de medida caben el golpe y la vuelta, y el máximo sin
+signo se quedaba con la vuelta. El instrumento medía el viaje de vuelta y lo
+llamaba golpe.
 
 ## El contrato: lo que no se rompe
 
@@ -480,72 +564,80 @@ descubrir:
 
 ### Qué se ha probado en vivo, y qué no
 
-Primera sesión con las manos delante de la cámara. Encendiendo con «modo
-gestos»:
-
 | Gesto | Estado |
 |---|---|
 | Pellizco → clic | ✅ funciona |
 | `Victory` → ventana a la otra pantalla | ✅ funciona |
 | `Closed_Fist` → apagar | ✅ funciona |
-| Deslizar derecha → siguiente pestaña | ⚠️ **no probado tras el arreglo** |
-| Deslizar izquierda → anterior | ⚠️ **no probado tras el arreglo** |
+| Deslizar derecha → siguiente pestaña | ✅ funciona · 8/8 medido |
+| Deslizar izquierda → anterior | ✅ funciona · 8/8 medido |
 
-Los dos deslizamientos **no hacían nada** en esa sesión. La causa está
-arreglada y explicada abajo, pero **el arreglo no se ha vuelto a probar
-todavía**: no darlo por bueno hasta verlo funcionando.
+Los cinco gestos de la Fase 2 están probados en vivo.
 
-### El fallo del deslizamiento, y por qué no lo vio ningún test
+Llegar ahí costó dos arreglos, no uno. La primera toma medida dio **3 aciertos
+de 8**, y las cinco fallas tenían tres causas distintas:
 
-`observar()` buscaba la llave del candado siempre, también con el candado
-apagado. Al deslizar, la mano va **abierta**, el clasificador la da como
-`Open_Palm` -que es la llave-, así que esa mano quedaba marcada como llave y
-no como actora. Sin mano actora se borraba la traza del movimiento en cada
-fotograma y el desplazamiento no podía acumularse nunca.
+| Causa | Cuántas | Estado |
+|---|---|---|
+| Un parpadeo del seguimiento borraba la traza | 1 clara, y contaminaba el resto | ✅ arreglado con `tolerancia_mano=3` |
+| La vuelta de la mano dispara el gesto contrario | 2 al revés, 1 doble | ⬜ es la Fase 3 |
+| La mano fuera del encuadre | 1 | ✅ protocolo: no salirse del cuadro |
 
-Los otros tres gestos no lo sufrían porque ninguno es `Open_Palm`. Por eso el
-síntoma parecía «los deslizamientos no van» y no «la mano abierta no puede
-dar órdenes», que es lo que pasaba.
+La segunda toma, con el arreglo puesto y sin salirse del encuadre, dio 8 de 8.
 
-Los cuatro tests de deslizamiento fabricaban la mano con gesto `"None"`, que
-no es como se desliza de verdad. Es un hueco de los que no se ven hasta que
-alguien usa la cosa, y la lección se parece mucho a la del protocolo de
-medida: **una prueba que no reproduce la postura real no prueba el gesto
-real.**
+### El fallo del parpadeo, y por qué no lo vio ningún test
+
+Es hermano exacto del anterior, y por el mismo motivo.
+
+Los tests de deslizamiento fabricaban la mano **visible en todos los
+fotogramas**, que no es como pasa de verdad: durante un golpe rápido el
+detector la pierde a menudo -12 veces en 251 fotogramas-. Un fotograma sin
+mano llamaba a `_olvidar_actor()`, que limpia la traza, y el desplazamiento se
+quedaba sin nada contra lo que medirse.
+
+El test anterior se escapó por deslizar con gesto `"None"` en vez de con la
+mano abierta. Este, por deslizar sin perder un solo fotograma. Los dos son la
+misma lección con otra ropa: **una prueba que no reproduce las condiciones
+reales no prueba el gesto real**, y las condiciones reales incluyen que el
+detector falle de vez en cuando.
+
+Se añaden tres tests: el golpe con un parpadeo dentro dispara, el golpe con
+una ausencia de verdad no, y un parpadeo no repite el clic. La suite pasa de
+722 a 725.
 
 ### La prueba pendiente
 
-**1. Que los deslizamientos funcionen.** Encender «modo gestos» -si ya
-estaban encendidos, apagar y volver a encender, porque el intérprete se
-construye al arrancar el bucle-, poner el foco en un navegador con varias
-pestañas y deslizar la mano **abierta** un cuarto del ancho del encuadre en
-menos de medio segundo.
+**1. La prueba del silencio**, que es el criterio de parada de la fase: con los
+gestos encendidos, hablar y gesticular normal un par de minutos sin mirar a la
+cámara. No debería dispararse nada.
 
-- Si no pasa nada, el problema es el umbral: `desplazamiento_minimo=0,25` en
-  `ventana_deslizamiento=0,6` s. Bajarlo a 0,15 o, mejor, medir cuánto se
-  desplaza la mano de verdad y fijarlo con un número propio, como se hizo con
-  el pellizco.
-- Si cambia **dos** pestañas de un gesto, lo corto es
-  `reposo_deslizamiento=0,8` s.
+Ya hay un aviso serio de que **sí se va a disparar**: en la toma medida, una
+mano que solo reposicionaba el brazo -de 0,430 a 0,171 en 0,56 s- emitió
+`gesto_pestana_anterior` sin que nadie quisiera deslizar. Un deslizamiento no
+tiene pose que lo distinga: es solo movimiento, y el brazo se mueve todo el
+rato.
 
-**2. La prueba del silencio**, que es el criterio de parada de la fase: con
-los gestos encendidos, hablar y gesticular normal un par de minutos sin
-mirar a la cámara. No debería dispararse nada. Cada gesto imprime su línea en
-la consola (`>>> [GESTOS] 🤏 clic`), así que ahí se ve lo que saltó aunque no
-se note el efecto.
+**Antes de probar:** el pellizco hace clic **donde esté el ratón** -la mano no
+mueve el cursor hasta la Fase 4-, así que conviene dejar el puntero sobre algo
+inofensivo. El freno sigue siendo `Ctrl`+`Shift`+`Q`.
 
-Si dispara solo mientras se gesticula al hablar, se para y se va a la Fase 3
-sin añadir un gesto más.
+**2. La Fase 3, que ha dejado de ser opcional.** El plan ya decía que el
+candado no era negociable; la medida lo confirma con números propios. Los tres
+gestos de pose se pueden equivocar poco, pero el deslizamiento es movimiento
+puro y **no hay umbral que separe "deslizar" de "mover el brazo"**: subirlo
+mata el gesto, bajarlo lo dispara solo. Lo único que los separa es la
+intención, y expresarla es justo lo que hace la palma abierta de la otra mano.
 
-**Antes de probar:** el pellizco hace clic **donde esté el ratón** -la mano
-no mueve el cursor hasta la Fase 4-, así que conviene dejar el puntero sobre
-algo inofensivo. El freno sigue siendo `Ctrl`+`Shift`+`Q`.
+La lógica ya está escrita y probada: basta con encender `exigir_candado=True`
+en el `InterpreteDeGestos` que construye `_arrancar_gestos()`. Queda el
+indicador visible en el HUD ([kalix_overlay.py](kalix_overlay.py)) y medir los
+falsos positivos con el modo **desarmado**, que tienen que ser exactamente
+cero.
 
-**3. La Fase 3.** El mecanismo ya está medido y la lógica ya está escrita y
-probada: basta con encender `exigir_candado=True` en el `InterpreteDeGestos`
-que construye `_arrancar_gestos()`. Queda el indicador visible en el HUD
-([kalix_overlay.py](kalix_overlay.py)) y medir los falsos positivos con el
-modo **desarmado**, que tienen que ser exactamente cero.
+Ojo con una consecuencia que la medida deja clara: con el candado echado, la
+mano que desliza **no puede ser la de la palma abierta**, así que el
+deslizamiento pasa a ser un gesto de dos manos. Es un cambio de ergonomía, no
+solo de seguridad, y hay que probarlo antes de darlo por bueno.
 
 ### Deudas anotadas, ninguna urgente
 
@@ -553,9 +645,12 @@ modo **desarmado**, que tienen que ser exactamente cero.
   cargado, pero la medición que de verdad importa es
   `herramientas/medir_eco.py` con el bucle de gestos **capturando** mientras
   KALIX habla. Ahora ya se puede hacer: enciende «modo gestos» y mide.
-- **El umbral del deslizamiento no está medido.** 0,25 de ancho de cuadro en
-  0,6 s es un valor razonado, no medido como lo están los del pellizco. Es el
-  único número del sistema que no salió de una medición, y por tanto el
-  primer sospechoso si el gesto se siente duro o se dispara de más.
-- **`Thumb_Up` y `Thumb_Down` están sin usar.** Acertaron el 100 %, pero no
-  se les encontró acción natural. Están libres.
+- **El reposo del deslizamiento sigue sin medir.** `desplazamiento_minimo` ya
+  no es el número puesto a ojo -0,25 quedó confirmado con margen del doble-,
+  pero `reposo_deslizamiento=0,8` s sigue siéndolo, y es el que gobierna si la
+  vuelta de la mano dispara. La toma guardada tiene los datos para fijarlo.
+- **La sonda no anota CUÁNDO disparó cada intención**, solo en qué fase. Con
+  la marca de tiempo se podría atribuir cada disparo a su tramo del recorrido
+  sin tener que deducirlo de la traza.
+- **`Thumb_Up` y `Thumb_Down` están sin usar.** Acertaron el 100 %, pero no se
+  les encontró acción natural. Están libres.

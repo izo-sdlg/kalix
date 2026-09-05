@@ -120,6 +120,22 @@ class TestClic:
         ])
         assert salida == ["gesto_clic", "gesto_clic"]
 
+    def test_un_parpadeo_no_repite_el_clic(self):
+        """
+        El seguimiento pierde la mano de vez en cuando. Si un fotograma sin
+        mano reiniciara la histéresis, al volver la MISMA mano todavía
+        cerrada se daría por nuevo un cierre que ya hizo clic: dos clics
+        donde el usuario hizo uno, y un clic de más es de los que duelen.
+        """
+        i = InterpreteDeGestos()
+        salida = alimentar(i, [
+            [mano(separacion=1.0)],
+            [mano(separacion=0.2)],   # clic
+            [],                       # parpadeo del seguimiento
+            [mano(separacion=0.2)],   # la misma mano, sigue cerrada
+        ])
+        assert salida == ["gesto_clic"]
+
 
 class TestPoses:
     def test_hay_que_sostenerla_para_que_dispare(self):
@@ -226,6 +242,36 @@ class TestDeslizamiento:
         i = InterpreteDeGestos(desplazamiento_minimo=0.25, reposo_deslizamiento=0.8)
         recorrido = [[mano(x=min(0.20 + 0.06 * n, 0.95))] for n in range(20)]
         assert alimentar(i, recorrido) == ["gesto_pestana_siguiente"]
+
+    def test_un_parpadeo_no_borra_el_deslizamiento(self):
+        """
+        El caso exacto que grabó la primera medida en vivo, con sus números:
+        la mano cruza de 0,74 a 0,26 -un deslizamiento de manual- y no
+        disparaba nada porque a mitad del recorrido faltó UN fotograma y la
+        traza se limpiaba entera.
+
+        Es hermano del fallo anterior de esta clase. Aquel se escapó porque
+        los tests deslizaban con gesto "None"; este, porque deslizaban con
+        la mano visible en todos los fotogramas, que tampoco es como pasa
+        de verdad: durante un golpe rápido el detector la pierde a menudo.
+        """
+        i = InterpreteDeGestos(desplazamiento_minimo=0.25, tolerancia_mano=3)
+        golpe = [[mano(x=0.74)], [mano(x=0.70)], [mano(x=0.59)],
+                 [],                                   # el parpadeo
+                 [mano(x=0.29)], [mano(x=0.26)]]
+        assert alimentar(i, golpe) == ["gesto_pestana_anterior"]
+
+    def test_perder_la_mano_de_verdad_si_borra_la_traza(self):
+        """
+        La tolerancia son 200 ms, no una amnistía. Los parpadeos medidos
+        duraban 3 fotogramas o menos; los de 9 y 17 eran la mano fuera del
+        encuadre, y lo que hiciera antes de irse ya no es el mismo gesto.
+        """
+        i = InterpreteDeGestos(desplazamiento_minimo=0.25, tolerancia_mano=3)
+        golpe = [[mano(x=0.74)], [mano(x=0.70)], [mano(x=0.59)],
+                 [], [], [], [],                       # se fue de verdad
+                 [mano(x=0.29)], [mano(x=0.27)], [mano(x=0.26)]]
+        assert alimentar(i, golpe) == []
 
 
 class TestCandado:
