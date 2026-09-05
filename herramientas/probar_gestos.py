@@ -22,6 +22,9 @@ Mide si el seguimiento de manos sirve con TU cámara, TU luz y TU escritorio.
     # Los dos deslizamientos, con el interprete de KALIX de verdad en marcha
     venv\\Scripts\\python.exe herramientas/probar_gestos.py --deslizar
 
+    # La contraria: cuanto se dispara SOLO en 5 minutos de vida normal
+    venv\\Scripts\\python.exe herramientas/probar_gestos.py --silencio 5
+
 Por qué existe
 --------------
 Los vídeos de control por gestos se graban con buena luz, una webcam cara y
@@ -79,6 +82,8 @@ from gestos_engine import INDICE, PULGAR, InterpreteDeGestos, pellizco  # noqa: 
 # modo --deslizar hace correr el interprete de KALIX tal cual, y una sonda
 # que traduzca a su manera mediria su traduccion.
 from gestos_camara import manos_desde_resultado  # noqa: E402
+
+from collections import deque  # noqa: E402
 
 CARPETA_MODELOS = RAIZ / "modelos"
 
@@ -1320,6 +1325,314 @@ def informe_deslizamiento(resultados, umbral, ventana):
         print("            argumento mas fuerte para la Fase 3.")
 
 
+
+# ---------------------------------------------------------------------
+# El silencio
+# ---------------------------------------------------------------------
+#
+# Los otros tres guiones preguntan "¿sale el gesto cuando lo hago?". Este
+# pregunta la contraria, que es la que decide si esto se puede dejar
+# encendido: **¿sale el gesto cuando NO lo hago?**
+#
+# El riesgo real de un control por gestos no es que uno no se reconozca: es
+# que se reconozca uno que nadie hizo. Se gesticula al hablar, al leer y al
+# pensar, y un clic en el sitio equivocado puede ser destructivo.
+#
+# Aquí no hay guion que seguir, y eso NO significa que no haya protocolo.
+# Significa que el protocolo es el contrario: vivir delante del ordenador
+# sin hacerle caso a la cámara. Lo que sí hace falta es poder interpretar
+# cada disparo después, así que de cada uno se guarda qué estaba haciendo la
+# mano -pose, confianza, pellizco, muñeca y cuánto se había desplazado-. Sin
+# eso, un falso positivo y un gesto hecho sin querer vuelven a ser el mismo
+# dato, que es el error que esta ruta ya ha cometido cuatro veces.
+
+#: Cada cuánto se recuerda por consola que la medida sigue viva.
+LATIDO_SILENCIO = 30.0
+
+
+def _retrato(manos, traza, ahora, ventana):
+    """
+    Qué estaba haciendo la mano en el instante de un disparo.
+
+    Es lo que convierte "saltó algo" en un dato accionable: con la pose, el
+    pellizco y el desplazamiento reciente se distingue de un vistazo un
+    pellizco fantasma de una deriva del brazo que cruzó el umbral.
+    """
+    actora = manos[0] if manos else None
+    return {
+        "manos": len(manos),
+        "gesto": actora.gesto if actora else None,
+        "confianza": round(actora.confianza, 2) if actora else 0.0,
+        "pellizco": round(actora.pellizco, 2) if actora and actora.pellizco else None,
+        "muneca_x": round(actora.muneca[0], 3) if actora and actora.muneca else None,
+        "avance": round(mayor_avance(list(traza), ventana), 2),
+    }
+
+
+def ejecutar_silencio(camara, minutos=5.0, fps=15, con_candado=False,
+                      guardar=None, espera_encuadre=300.0):
+    """
+    Cuenta lo que se dispara solo mientras nadie le habla a la cámara.
+
+    Sin ventana a propósito. Las otras medidas ponen el guion en el
+    fotograma porque hay que seguirlo; aquí mirar la cámara cambiaría justo
+    lo que se quiere medir, que es cómo se mueven las manos cuando uno se ha
+    olvidado de que hay una cámara.
+
+    Eso deja un agujero que hay que tapar antes de empezar: sin ventana, un
+    encuadre mal apuntado da cero disparos y parece un resultado excelente.
+    Ya pasó una vez -una toma entera contra un cuadro vacío-, así que esto
+    no arranca hasta ver una mano, y el informe dice en qué porcentaje del
+    tiempo hubo alguna. Un cero con la cámara mirando a la pared no es un
+    cero.
+
+    No pulsa ninguna tecla ni despacha nada: habla directamente con el
+    intérprete, que solo devuelve nombres.
+    """
+    de_fabrica = InterpreteDeGestos()
+    ventana = de_fabrica.ventana_deslizamiento
+
+    detector, procesar, _ = crear_detector(usar_gestos=True, num_manos=2)
+    interprete = InterpreteDeGestos(exigir_candado=con_candado)
+    cap = abrir_camara(camara)
+    traza = deque()
+    disparos = []
+    con_mano = 0
+    total = 0
+    t_global = time.perf_counter()
+
+    modo = "CON candado" if con_candado else "sin candado"
+    print("")
+    print("Medida del silencio, %s, %.0f minutos." % (modo, minutos))
+    print("  Trabaja, habla y gesticula como cualquier otro rato.")
+    print("  NO le hagas gestos a la camara y NO la mires: eso es la medida.")
+    print("  Ctrl+C corta y saca el informe con lo que lleve.")
+    print("")
+    print("  Antes de empezar: ensename una mano un momento, para saber que el")
+    print("  encuadre te coge. Un cero con la camara mirando a la pared no es un cero.")
+
+    try:
+        t_espera = time.perf_counter()
+        ultimo_aviso = t_espera
+        while True:
+            if time.perf_counter() - t_espera > espera_encuadre:
+                print("")
+                print("[FALLO] No he visto ninguna mano en %.0f s. Sin confirmar el"
+                      % espera_encuadre)
+                print("        encuadre, la medida no valdria nada: la abandono.")
+                return
+            ok, marco = cap.read()
+            if not ok:
+                break
+            ahora = time.perf_counter()
+            res = procesar(_a_imagen_mp(cv2.flip(marco, 1)),
+                           int((ahora - t_global) * 1000))
+            if manos_desde_resultado(res):
+                break
+            if ahora - ultimo_aviso >= 20.0:
+                ultimo_aviso = ahora
+                print("  ... sigo sin ver ninguna mano. Ensename una y arranco.")
+            time.sleep(1.0 / max(fps, 1))
+        # Y ahora se espera a que la mano SE VAYA. La medida arrancaba con la
+        # mano todavia levantada de confirmar el encuadre, o sea con el candado
+        # ya armado, y la primera toma con candado registro un disparo en el
+        # segundo 0 por eso. Confirmar que la camara te ve no puede ser parte
+        # de lo que se mide.
+        print("  Te veo. Baja la mano y arranco.")
+        libres = 0
+        while libres < fps:
+            ok, marco = cap.read()
+            if not ok:
+                break
+            ahora = time.perf_counter()
+            res = procesar(_a_imagen_mp(cv2.flip(marco, 1)),
+                           int((ahora - t_global) * 1000))
+            libres = libres + 1 if not manos_desde_resultado(res) else 0
+            time.sleep(1.0 / max(fps, 1))
+        print("  Empieza la medida: olvidate de la camara.")
+        print("")
+    except KeyboardInterrupt:
+        print("")
+        print("(interrumpido antes de empezar)")
+        cap.release()
+        detector.close()
+        return
+
+    t_inicio = time.perf_counter()
+    duracion = minutos * 60.0
+    ultimo_latido = t_inicio
+    ultima_inferencia = 0.0
+    periodo = 1.0 / max(fps, 1)
+    try:
+        while True:
+            transcurrido = time.perf_counter() - t_inicio
+            if transcurrido >= duracion:
+                break
+            ok, marco = cap.read()
+            if not ok:
+                break
+            ahora = time.perf_counter()
+            if ahora - ultimo_latido >= LATIDO_SILENCIO:
+                ultimo_latido = ahora
+                print("  ... %s  %d disparo(s), manos en cuadro el %.0f%% del tiempo"
+                      % (_reloj(transcurrido), len(disparos),
+                         100.0 * con_mano / max(total, 1)))
+            if ahora - ultima_inferencia < periodo:
+                continue
+            ultima_inferencia = ahora
+
+            res = procesar(_a_imagen_mp(cv2.flip(marco, 1)),
+                           int((ahora - t_global) * 1000))
+            manos = manos_desde_resultado(res)
+            total += 1
+            if manos:
+                con_mano += 1
+                traza.append((ahora, manos[0].muneca[0] if manos[0].muneca else None))
+                while traza and traza[0][0] < ahora - ventana:
+                    traza.popleft()
+            else:
+                traza.clear()
+
+            for intencion in interprete.observar(manos, ahora):
+                retrato = _retrato(manos, traza, ahora, ventana)
+                retrato["t"] = round(transcurrido, 1)
+                retrato["intencion"] = intencion
+                disparos.append(retrato)
+                print("  %s  %-24s %d mano(s)  %s %.2f  pellizco %s  avance %+.2f"
+                      % (_reloj(transcurrido), intencion, retrato["manos"],
+                         retrato["gesto"], retrato["confianza"],
+                         "-" if retrato["pellizco"] is None else "%.2f" % retrato["pellizco"],
+                         retrato["avance"]))
+
+    except KeyboardInterrupt:
+        print("")
+        print("(cortado a mano)")
+    finally:
+        medido = time.perf_counter() - t_inicio
+        cap.release()
+        detector.close()
+
+    if guardar and total:
+        import json
+        with io.open(guardar, "w", encoding="utf-8") as f:
+            json.dump({"con_candado": con_candado, "segundos": round(medido, 1),
+                       "fotogramas": total, "con_mano": con_mano,
+                       "disparos": disparos}, f, indent=1)
+        print("")
+        print("Toma guardada en %s" % guardar)
+
+    informe_silencio(disparos, medido, total, con_mano, con_candado)
+
+
+def _reloj(segundos):
+    return "%d:%02d" % (int(segundos) // 60, int(segundos) % 60)
+
+
+def informe_silencio(disparos, medido, total, con_mano, con_candado):
+    """
+    Falsos positivos por hora, y de qué gesto sale cada uno.
+
+    La cobertura va arriba del todo y no en una nota al pie: es la que dice
+    si el cero significa algo. Un cero con las manos fuera de cuadro el 90%
+    del tiempo no mide el candado, mide el encuadre.
+    """
+    if not total:
+        print("")
+        print("No llego ni un fotograma: no hay informe.")
+        return
+    cobertura = 100.0 * con_mano / total
+    por_hora = len(disparos) * 3600.0 / max(medido, 1.0)
+    # El rato en que de verdad habia algo que confundir. Es el denominador
+    # honrado: en el resto del tiempo el sistema no podia equivocarse aunque
+    # quisiera, y meterlo en la cuenta diluye el numero hacia abajo.
+    expuesto = con_mano / max(total / max(medido, 1.0), 0.001)
+    por_minuto_expuesto = len(disparos) * 60.0 / max(expuesto, 1.0)
+
+    print("")
+    print("=" * 74)
+    print("  Medida del silencio, %s" % ("CON candado" if con_candado else "sin candado"))
+    print("  " + "-" * 70)
+    print("  Duracion:            %s (%d fotogramas a ~%.0f fps)"
+          % (_reloj(medido), total, total / max(medido, 1.0)))
+    print("  Mano en cuadro:      %.0f s de %.0f (%.0f%%)"
+          % (expuesto, medido, cobertura))
+    print("  Disparos:            %d" % len(disparos))
+    print("  Falsos por hora:     %.1f" % por_hora)
+    print("  Por minuto de mano:  %.1f" % por_minuto_expuesto)
+
+    if disparos:
+        print("")
+        print("  %-26s%8s   de que" % ("intencion", "veces"))
+        print("  " + "-" * 70)
+        cuenta = {}
+        for d in disparos:
+            cuenta[d["intencion"]] = cuenta.get(d["intencion"], 0) + 1
+        for intencion in sorted(cuenta, key=lambda k: -cuenta[k]):
+            muestras = [d for d in disparos if d["intencion"] == intencion]
+            if intencion == "gesto_clic":
+                pellizcos = [d["pellizco"] for d in muestras if d["pellizco"] is not None]
+                de_que = ("pellizco %.2f a %.2f" % (min(pellizcos), max(pellizcos))
+                          if pellizcos else "sin lectura")
+            elif intencion.startswith("gesto_pestana_"):
+                avances = [abs(d["avance"]) for d in muestras]
+                de_que = "avance %.2f a %.2f" % (min(avances), max(avances))
+            else:
+                confianzas = [d["confianza"] for d in muestras]
+                de_que = "confianza %.2f a %.2f" % (min(confianzas), max(confianzas))
+            print("  %-26s%8d   %s" % (intencion, cuenta[intencion], de_que))
+
+    print("")
+    print("  Lectura")
+    print("  " + "-" * 70)
+
+    # La poca exposicion solo invalida un CERO. Con disparos encima de la mesa
+    # no debilita el resultado: lo agrava, porque el mismo numero sale de menos
+    # tiempo. La primera version avisaba en los dos casos y mandaba repetir una
+    # medida que ya estaba decidida.
+    if cobertura < 40 and not disparos:
+        print("  [OJO]     Solo hubo manos en cuadro el %.0f%% del tiempo. Un cero con"
+              % cobertura)
+        print("            tan poca exposicion dice mas del encuadre que de los gestos:")
+        print("            en el resto del rato no habia nada que confundir. Repite con")
+        print("            las manos donde la camara las vea.")
+    elif cobertura < 40 and disparos:
+        print("  Ojo al denominador, y no en contra: solo hubo manos en cuadro el %.0f%%"
+              % cobertura)
+        print("  del tiempo, asi que estos %d disparos salieron de %.0f s de mano visible,"
+              % (len(disparos), expuesto))
+        print("  no de %.0f. La poca exposicion no rebaja el resultado, lo empeora."
+              % medido)
+
+    if not disparos:
+        if con_candado:
+            print("  Cero disparos con el candado puesto, que es lo que la Fase 3 exige.")
+            print("  Solo significa algo comparado con la misma medida SIN candado: si")
+            print("  aquella tambien dio cero, el candado no ha demostrado nada todavia.")
+        else:
+            print("  Cero disparos sin candado. Es mejor de lo que la medida del")
+            print("  deslizamiento hacia temer, pero deja la Fase 3 sin nada que")
+            print("  mejorar: alarga la medida antes de darla por buena.")
+    else:
+        deslices = sum(1 for d in disparos if d["intencion"].startswith("gesto_pestana_"))
+        clics = sum(1 for d in disparos if d["intencion"] == "gesto_clic")
+        if con_candado:
+            print("  [OJO]     El candado NO da cero: %d disparo(s). La Fase 3 exige cero"
+                  % len(disparos))
+            print("            exacto, asi que esto no esta cerrado.")
+        else:
+            print("  %d disparo(s) en %s de vida normal: %.1f a la hora."
+                  % (len(disparos), _reloj(medido), por_hora))
+            print("  Este es el numero contra el que hay que comparar la Fase 3.")
+        if deslices:
+            print("  %s del deslizamiento. Era el sospechoso: no tiene pose que lo"
+                  % ("Uno vino" if deslices == 1 else "%d vinieron" % deslices))
+            print("  distinga, es movimiento puro, y el brazo se mueve todo el rato.")
+        if clics:
+            print("  %s. Un clic falso es el peor de todos: cae donde este el raton"
+                  % ("Uno fue un clic" if clics == 1 else "%d fueron clics" % clics))
+            print("  y puede ser destructivo.")
+
+
 def main():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1340,7 +1653,11 @@ def main():
     p.add_argument("--arranque", type=float, default=12.0, metavar="SEG",
                    help="cuenta atras antes del primer golpe en --deslizar")
     p.add_argument("--guardar", metavar="RUTA",
-                   help="escribe la toma en crudo de --deslizar en un JSON")
+                   help="escribe la toma en crudo de --deslizar o --silencio en un JSON")
+    p.add_argument("--silencio", type=float, nargs="?", const=5.0, metavar="MIN",
+                   help="cuenta lo que se dispara SOLO durante N minutos de vida normal")
+    p.add_argument("--con-candado", action="store_true", dest="con_candado",
+                   help="en --silencio, mide con el candado de la Fase 3 puesto")
     p.add_argument("--manos", type=int, default=1, metavar="N",
                    help="cuantas manos seguir a la vez (por defecto 1)")
     p.add_argument("--preparacion", type=float, default=None, metavar="SEG",
@@ -1358,6 +1675,10 @@ def main():
     if args.candado:
         ejecutar_candado(args.camara,
                          **({"prepara": args.preparacion} if args.preparacion else {}))
+        return
+    if args.silencio:
+        ejecutar_silencio(args.camara, minutos=args.silencio,
+                          con_candado=args.con_candado, guardar=args.guardar)
         return
     if args.deslizar:
         ejecutar_deslizamiento(args.camara, repeticiones=args.repeticiones,
