@@ -336,6 +336,45 @@ class TestCandado:
         salida = alimentar(i, [[mano(LLAVE), mano("Closed_Fist")]] * 2)
         assert salida == [], "la cuenta de la pose tenia que haberse reiniciado"
 
+    def test_una_sola_mano_no_se_arma_a_si_misma(self):
+        """
+        El agujero que encontro la medida del silencio, con sus numeros.
+
+        Una palma abierta cuya confianza baila alrededor del corte de 0,60 es
+        la llave en un fotograma -y arma- y deja de serlo en el siguiente, con
+        lo que pasaba a ser su propia mano actora con el candado ya armado. Se
+        grabo con `Open_Palm 0,53` haciendo clic.
+
+        El candado exige DOS manos por definicion; comprobar solo que esta no
+        es la llave no es lo mismo.
+        """
+        i = InterpreteDeGestos(exigir_candado=True)
+        sola = [
+            [mano(LLAVE, confianza=0.72, separacion=1.20)],   # llave: arma
+            [mano(LLAVE, confianza=0.53, separacion=0.30)],   # cae del corte
+            [mano(LLAVE, confianza=0.72, separacion=1.20)],
+            [mano("None", confianza=0.80, separacion=0.30)],
+        ]
+        assert alimentar(i, sola) == []
+
+    def test_la_actora_sobrevive_a_un_parpadeo_de_la_llave(self):
+        """
+        Y el reverso, que es para lo que existe la tolerancia: con la pareja
+        ya vista, perder la llave un fotograma no cancela la orden a medias.
+        """
+        i = InterpreteDeGestos(exigir_candado=True, confirmacion=3,
+                               tolerancia_candado=5)
+        pareja = [[mano(LLAVE), mano("Closed_Fist")]] * 2
+        solo_actora = [[mano("Closed_Fist")]]      # la llave parpadea
+        assert alimentar(i, pareja + solo_actora) == ["gesto_parar"]
+
+    def test_pasada_la_tolerancia_la_actora_sola_deja_de_mandar(self):
+        i = InterpreteDeGestos(exigir_candado=True, confirmacion=3,
+                               tolerancia_candado=3)
+        alimentar(i, [[mano(LLAVE), mano("None", confianza=0.0)]])
+        sola = [[mano("Closed_Fist")]] * 10
+        assert alimentar(i, sola) == []
+
 
 class TestSilencio:
     def test_sin_manos_no_pasa_nada(self):

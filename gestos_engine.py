@@ -170,6 +170,10 @@ class InterpreteDeGestos:
         self._armado = not exigir_candado
         self._sin_llave = 0
         self._sin_actor = 0
+        # Arranca "sin pareja vista" a proposito, y no en cero: si empezara a
+        # cero, la primera mano suelta ya contaria como si hubiera tenido
+        # compania.
+        self._sin_pareja = tolerancia_candado
         self._cerrado = False
         self._pose = None
         self._pose_veces = 0
@@ -205,6 +209,8 @@ class InterpreteDeGestos:
         self._actualizar_candado(llave is not None)
 
         actor = next((m for m in manos if m is not llave), None)
+        if self.exigir_candado:
+            actor = self._actor_con_pareja(llave, actor)
         if not self._armado:
             # Desarmar no admite tolerancia: el estado se tira entero.
             self._olvidar_actor()
@@ -237,6 +243,7 @@ class InterpreteDeGestos:
         """Olvida el estado. Se llama al desarmar, para no arrastrar nada."""
         self._sin_llave = 0
         self._sin_actor = 0
+        self._sin_pareja = self.tolerancia_candado
         self._armado = not self.exigir_candado
         self._olvidar_actor()
 
@@ -268,6 +275,32 @@ class InterpreteDeGestos:
             if self._armado:
                 self._olvidar_actor()
             self._armado = False
+
+    def _actor_con_pareja(self, llave, actor):
+        """
+        Con el candado exigido hacen falta DOS manos, no una que no sea llave.
+
+        El candado dice "cualquier mano en palma abierta ARMA; cualquier OTRA
+        mano que haga un gesto es la que ACTÚA". Las dos manos son
+        constitutivas, pero mirar solo si esta mano no es la llave abre un
+        agujero que la medida del silencio encontro y que no se ve leyendo el
+        codigo: una sola mano en palma abierta cuya confianza baila alrededor
+        del corte de 0,60 es la llave en un fotograma -y arma- y deja de serlo
+        en el siguiente, con lo que pasa a ser su propia mano actora mientras
+        el candado sigue armado. Se grabo con `Open_Palm 0,53` haciendo clic.
+
+        La tolerancia sigue existiendo para lo que se creo -que el seguimiento
+        pierda la llave a mitad de una orden no cancele la orden-, pero solo
+        se aplica si la pareja llego a verse: con una sola mano en cuadro no
+        hay nada que tolerar, porque nunca hubo dos.
+        """
+        if llave is not None and actor is not None:
+            self._sin_pareja = 0
+            return actor
+        self._sin_pareja += 1
+        if llave is None and self._sin_pareja >= self.tolerancia_candado:
+            return None
+        return actor
 
     def _olvidar_actor(self):
         self._cerrado = False

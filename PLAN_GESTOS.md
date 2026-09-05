@@ -26,7 +26,7 @@ La regla que manda en todas las fases, heredada de [PLAN_CUERPO.md](PLAN_CUERPO.
 | Fase 0 · medir antes de escribir | ✅ hecha |
 | Fase 1 · un solo dueño de la cámara | ✅ hecha · 2 comprobaciones en vivo pendientes |
 | Fase 2 · gestos discretos, armados a mano | ✅ escrita · los 5 probados en vivo, deslizamientos 8/8 |
-| Fase 3 · el candado | ⬜ pendiente · **la medida del deslizamiento la hace urgente** |
+| Fase 3 · el candado | 🔄 en marcha · medido: 54 veces menos falsos, pero todavía no cero |
 | Fase 4 · puntero continuo | 🗄️ condicionada a la Fase 2 |
 | Fase 4 · cada mano su objetivo | 🗄️ necesita seguimiento posicional |
 
@@ -222,6 +222,64 @@ el gesto se siente duro.
 0,430 a 0,171 en 0,56 s -reposicionando el brazo, sin ánimo de deslizar- y
 emitió `gesto_pestana_anterior`. Es un falso positivo con el modo armado, que
 es exactamente el criterio de parada de la Fase 2.
+
+## Lo que midió el silencio
+
+La pregunta contraria a la de los otros guiones. Aquellos preguntan «¿sale el
+gesto cuando lo hago?»; este pregunta la que decide si esto se puede dejar
+encendido: **¿sale cuando NO lo hago?**
+
+Dos tomas de cinco minutos de vida normal delante del ordenador, con
+`--silencio`, sin tocar KALIX: la sonda habla con el intérprete, que solo
+devuelve nombres.
+
+| | mano en cuadro | disparos | por hora | **por minuto de mano** |
+|---|---|---|---|---|
+| sin candado | 50 s de 300 | **58** | 696 | **70,2** |
+| con candado | 228 s de 300 | **5** | 60 | **1,3** |
+
+La última columna es la honrada. Las dos tomas tuvieron exposiciones muy
+distintas -17 % y 76 % de fotogramas con mano-, y en el rato sin manos el
+sistema no podía equivocarse aunque quisiera: contarlo diluye el número. Por
+minuto de mano visible, **el candado corta los falsos positivos 54 veces**.
+
+**El sospechoso no era el que parecía.** El plan apuntaba al deslizamiento,
+que es movimiento puro y no tiene pose que lo distinga. Aportó 8 de 58. Los
+otros 49 fueron **clics**, y en 47 de ellos el clasificador no reconocía
+ninguna pose: decía `None`. El pellizco es geometría pura sin puerta de pose
+-la yema del pulgar cerca del índice basta- y eso es exactamente lo que hace
+una mano escribiendo, sujetando el ratón o apoyada en la mesa. El umbral de
+cierre es 0,48 y la mediana de los falsos fue **0,37**.
+
+Uno de los 58 fue `gesto_parar`: los gestos se habrían apagado solos.
+
+### El agujero del candado: una mano se armaba a sí misma
+
+Los 5 que quedaron con el candado puesto no eran ruido de fondo. Tienen una
+causa concreta, y se reproduce en cuatro fotogramas sin cámara:
+
+```
+fot 0  Open_Palm conf 0,72  -> es la llave, ARMA, no hay mano actora
+fot 1  Open_Palm conf 0,53  -> cae del corte 0,60 y deja de ser llave...
+                              ...con lo que pasa a ser la mano ACTORA,
+                              con el candado todavía armado. Clic.
+```
+
+El candado dice «cualquier mano en palma abierta ARMA; cualquier **otra** mano
+que haga un gesto es la que ACTÚA». Las dos manos son constitutivas, pero el
+código solo comprobaba que esta mano **no fuera la llave en ese fotograma**, y
+eso no es lo mismo: una sola palma abierta cuya confianza baila alrededor del
+corte es la llave en un fotograma y su propia actora en el siguiente. Se grabó
+con `Open_Palm 0,53` haciendo clic.
+
+La tolerancia sigue existiendo para lo que se creó -que el seguimiento pierda
+la llave a mitad de una orden no cancele la orden-, pero ahora solo se aplica
+**si la pareja llegó a verse**: con una sola mano en cuadro no hay nada que
+tolerar, porque nunca hubo dos.
+
+La ronda de dos manos había medido «0 % de armado falso» y no lo vio, porque
+probó la mano suelta haciendo puño y victoria. Nunca probó la mano suelta
+haciendo **la llave**, que es la que se arma a sí misma.
 
 ### La lección del protocolo
 
@@ -455,7 +513,9 @@ El resto de la fase:
   además de todo lo demás (G3).
 
 **Qué se mide:** falsos positivos por hora con el modo **desarmado**. Tiene
-que ser exactamente cero.
+que ser exactamente cero. Medido con `--silencio --con-candado`: de 70,2 por
+minuto de mano a 1,3, y los 5 que quedaban salían de que una sola mano se
+armaba a sí misma. Falta repetirlo con esa puerta cerrada.
 
 ### Gestos de dos manos, más adelante
 
@@ -607,37 +667,49 @@ una ausencia de verdad no, y un parpadeo no repite el clic. La suite pasa de
 
 ### La prueba pendiente
 
-**1. La prueba del silencio**, que es el criterio de parada de la fase: con los
-gestos encendidos, hablar y gesticular normal un par de minutos sin mirar a la
-cámara. No debería dispararse nada.
+La Fase 2 está cerrada: los cinco gestos funcionan. La prueba del silencio dio
+**58 falsos positivos en cinco minutos** -696 a la hora- y con eso se dispara
+el criterio de parada de la fase, que dice literalmente que se para y se va a
+la Fase 3 sin añadir un gesto más. Es donde estamos.
 
-Ya hay un aviso serio de que **sí se va a disparar**: en la toma medida, una
-mano que solo reposicionaba el brazo -de 0,430 a 0,171 en 0,56 s- emitió
-`gesto_pestana_anterior` sin que nadie quisiera deslizar. Un deslizamiento no
-tiene pose que lo distinga: es solo movimiento, y el brazo se mueve todo el
-rato.
+**1. Repetir el silencio con el candado, ahora que una mano no puede armarse a
+sí misma.** Es la única de las tres causas medidas que ya está tapada, y la
+medida cuesta cinco minutos de vida normal:
 
-**Antes de probar:** el pellizco hace clic **donde esté el ratón** -la mano no
-mueve el cursor hasta la Fase 4-, así que conviene dejar el puntero sobre algo
-inofensivo. El freno sigue siendo `Ctrl`+`Shift`+`Q`.
+```
+venv\Scripts\python.exe herramientas/probar_gestos.py --silencio 5 --con-candado
+```
 
-**2. La Fase 3, que ha dejado de ser opcional.** El plan ya decía que el
-candado no era negociable; la medida lo confirma con números propios. Los tres
-gestos de pose se pueden equivocar poco, pero el deslizamiento es movimiento
-puro y **no hay umbral que separe "deslizar" de "mover el brazo"**: subirlo
-mata el gesto, bajarlo lo dispara solo. Lo único que los separa es la
-intención, y expresarla es justo lo que hace la palma abierta de la otra mano.
+El objetivo es cero. Lo anterior fue 1,3 por minuto de mano, contra 70,2 sin
+candado.
 
-La lógica ya está escrita y probada: basta con encender `exigir_candado=True`
-en el `InterpreteDeGestos` que construye `_arrancar_gestos()`. Queda el
-indicador visible en el HUD ([kalix_overlay.py](kalix_overlay.py)) y medir los
-falsos positivos con el modo **desarmado**, que tienen que ser exactamente
-cero.
+**2. El pellizco no tiene puerta de pose, y eso es harina aparte.** 47 de los
+49 clics falsos salieron con el clasificador diciendo `None`: no hay ninguna
+comprobación de que la mano esté haciendo algo parecido a un gesto, solo de
+que el pulgar esté cerca del índice. El candado lo tapa mientras está
+desarmado, pero **no** mientras lo tienes armado a propósito: si en ese
+momento la otra mano está sobre el teclado, sigue haciendo clic.
+
+Hay sitio para arreglarlo con un número -la mediana de los falsos fue 0,37
+contra un umbral de 0,48-, pero subir el umbral encarece el gesto de verdad, y
+cuánto no está medido. Antes de tocarlo hay que medir el pellizco **hecho a
+propósito** con `--guiado`, que ya sabe hacerlo, y ver cuánto hueco queda.
+
+**3. Encender el candado en KALIX.** `exigir_candado=True` en el
+`InterpreteDeGestos` que construye `_arrancar_gestos()`, más el indicador
+visible en el HUD ([kalix_overlay.py](kalix_overlay.py)): un modo armado que no
+se ve es un modo que se queda encendido sin que nadie lo sepa.
 
 Ojo con una consecuencia que la medida deja clara: con el candado echado, la
 mano que desliza **no puede ser la de la palma abierta**, así que el
-deslizamiento pasa a ser un gesto de dos manos. Es un cambio de ergonomía, no
-solo de seguridad, y hay que probarlo antes de darlo por bueno.
+deslizamiento pasa a ser un gesto de dos manos. Los otros cuatro ya se
+probaron así en la ronda de dos manos y salieron al 100 %; el deslizamiento,
+nunca. Es un cambio de ergonomía, no solo de seguridad, y hay que probarlo
+antes de darlo por bueno.
+
+**Antes de probar nada en KALIX:** el pellizco hace clic **donde esté el
+ratón** -la mano no mueve el cursor hasta la Fase 4-, así que conviene dejar
+el puntero sobre algo inofensivo. El freno sigue siendo `Ctrl`+`Shift`+`Q`.
 
 ### Deudas anotadas, ninguna urgente
 
@@ -646,11 +718,15 @@ solo de seguridad, y hay que probarlo antes de darlo por bueno.
   `herramientas/medir_eco.py` con el bucle de gestos **capturando** mientras
   KALIX habla. Ahora ya se puede hacer: enciende «modo gestos» y mide.
 - **El reposo del deslizamiento sigue sin medir.** `desplazamiento_minimo` ya
-  no es el número puesto a ojo -0,25 quedó confirmado con margen del doble-,
-  pero `reposo_deslizamiento=0,8` s sigue siéndolo, y es el que gobierna si la
-  vuelta de la mano dispara. La toma guardada tiene los datos para fijarlo.
-- **La sonda no anota CUÁNDO disparó cada intención**, solo en qué fase. Con
-  la marca de tiempo se podría atribuir cada disparo a su tramo del recorrido
-  sin tener que deducirlo de la traza.
+  no es el número puesto a ojo -0,25 aguanta, aunque con 0,05 de margen sobre
+  el golpe natural y no el doble que sugería la primera toma-, pero
+  `reposo_deslizamiento=0,8` s sigue siéndolo, y es el que gobierna si la
+  vuelta de la mano dispara. Las tomas guardadas tienen los datos para fijarlo.
+- **La sonda no anota CUÁNDO disparó cada intención** en `--deslizar`, solo en
+  qué fase. En `--silencio` sí, y ahí se vio lo útil que es.
+- **`--silencio` no anota si el candado estaba armado** en el instante del
+  disparo, ni cuál de las manos era la llave. Se dedujo del retrato -una mano,
+  `Open_Palm 0,53`- y se confirmó en seco, pero con ese dato el diagnóstico
+  habría sido inmediato.
 - **`Thumb_Up` y `Thumb_Down` están sin usar.** Acertaron el 100 %, pero no se
   les encontró acción natural. Están libres.
