@@ -253,6 +253,7 @@ class VoiceEngine:
         self.motor_stt = "whisper"
         self.whisper_modelo = "small"
         self.whisper_computo = "int8"
+        self.whisper_hilos = 0  # 0 = valor por defecto de faster-whisper (4)
         self._whisper = None
         self._whisper_lock = threading.Lock()
         self._whisper_config_lock = threading.Lock()
@@ -376,17 +377,23 @@ class VoiceEngine:
             motor = (config.get("Voice", "motor_stt") or "whisper").lower()
             modelo = config.get("Voice", "whisper_modelo") or "small"
             computo = config.get("Voice", "whisper_computo") or "int8"
+            try:
+                hilos = max(0, int(config.get("Voice", "whisper_hilos") or 0))
+            except (TypeError, ValueError):
+                hilos = 0
 
             # Este lock solo protege preferencias/publicación, nunca la
             # descarga: guardar ajustes no espera a que termine la carga.
             with self._whisper_config_lock:
-                if (modelo, computo) != (self.whisper_modelo, self.whisper_computo):
+                actual_hilos = int(getattr(self, "whisper_hilos", 0) or 0)
+                if (modelo, computo, hilos) != (self.whisper_modelo, self.whisper_computo, actual_hilos):
                     self._whisper_generacion += 1
                     self._whisper = None
                     self._whisper_roto = False
                 self.motor_stt = motor
                 self.whisper_modelo = modelo
                 self.whisper_computo = computo
+                self.whisper_hilos = hilos
 
             self._aplicar_palabra_clave(config)
         except Exception as e:
@@ -1249,11 +1256,16 @@ class VoiceEngine:
                     if self._whisper is not None:
                         return self._whisper
                     modelo, computo = self.whisper_modelo, self.whisper_computo
+                    hilos = int(getattr(self, "whisper_hilos", 0) or 0)
                     generacion = self._whisper_generacion
                 try:
                     from faster_whisper import WhisperModel
-                    print(f"[VOZ] 🧠 Cargando Whisper '{modelo}' ({computo})...")
-                    cargado = WhisperModel(modelo, device="cpu", compute_type=computo)
+                    etiqueta_hilos = f", {hilos} hilos" if hilos > 0 else ""
+                    print(f"[VOZ] 🧠 Cargando Whisper '{modelo}' ({computo}{etiqueta_hilos})...")
+                    kwargs = {"device": "cpu", "compute_type": computo}
+                    if hilos > 0:
+                        kwargs["cpu_threads"] = hilos
+                    cargado = WhisperModel(modelo, **kwargs)
                 except Exception as e:
                     with self._whisper_config_lock:
                         if generacion != self._whisper_generacion:
