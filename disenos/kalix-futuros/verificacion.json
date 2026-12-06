@@ -1,0 +1,20 @@
+{
+  "vistas": 5,
+  "experienciasNuevas": 4,
+  "paletas": 2,
+  "renderizados": 50,
+  "errores": [],
+  "desbordamientos": [],
+  "recorridos": [
+    "Cinco composiciones con movimiento verificable y pausa",
+    "Contexto: selección, preguntas, colocación, deshacer y transferencia de materiales a un encargo",
+    "Encargo: edición validada, ejecución, pausa estable, bloqueo, recuperación, revisión y descarga",
+    "Memoria: búsqueda, procedencia, exclusión reversible y reanudación con contexto",
+    "Rutina: prerrequisitos, demostración, orden inválido, corrección, ensayo, pausa, nombre obligatorio y guardado seguro",
+    "Mezcla elegida: composición Materia, presencia Enjambre, mascota independiente y dos paletas",
+    "Notas por experiencia, voto y exportación",
+    "Respeta movimiento reducido"
+  ],
+  "externas": [],
+  "estado": "completo"
+}

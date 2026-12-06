@@ -8,14 +8,14 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QFrame, QTextEdit, QLineEdit,
     QProgressBar, QGraphicsOpacityEffect,
-    QSystemTrayIcon, QMenu # <--- NUEVO: Para el Modo Fantasma
+    QSystemTrayIcon, QMenu, QPushButton # <--- NUEVO: Para el Modo Fantasma
 )
 from PyQt6.QtGui import (
     QAction, QPixmap, QPainter, QColor, QRadialGradient,
     QShortcut, QKeySequence
 )
 from PyQt6.QtCore import (
-    Qt, QTimer, QRect, QPropertyAnimation, QEasingCurve, pyqtSignal
+    Qt, QTimer, QRect, QPropertyAnimation, QEasingCurve, QVariantAnimation, pyqtSignal
 )
 import qdarktheme
 import threading  # <--- ¡AQUÍ ESTÁ LA SOLUCIÓN!
@@ -23,6 +23,7 @@ import threading  # <--- ¡AQUÍ ESTÁ LA SOLUCIÓN!
 from kalix_widgets import DynamicWidget
 from kalix_espectro import EspectroWidget, AnilloMini
 from kalix_audio_nivel import LectorNivelMic
+import kalix_aplausos
 from kalix_hotkeys import AtajoDeEmergencia
 from kalix_iconos import BotonIcono
 import kalix_paletas
@@ -34,6 +35,9 @@ from kalix_settings import SettingsWindow
 from kalix_scheduler import KalixScheduler
 from macro_engine import MacroEngine
 from kalix_overlay import KalixOverlay
+from kalix_mascota import MascotaEscritorio
+from kalix_espacio_ui import EspacioKalix
+from kalix_bitacora import PanelBitacora
 
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
 
@@ -63,12 +67,23 @@ class FondoWidget(QWidget):
     dejan ver según el deslizador de Transparencia de Paneles.
     """
 
+    redimensionado = pyqtSignal()
+
+    def resizeEvent(self, evento):
+        super().resizeEvent(evento)
+        self.redimensionado.emit()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._pixmap_original = QPixmap()
         self._pixmap_escalado = QPixmap()
         self._opacidad = 1.0
         self._tinte = None
+        self._color_lienzo = QColor("#0f1022")
+
+    def set_color_lienzo(self, color):
+        self._color_lienzo = QColor(color)
+        self.update()
 
     def set_opacidad(self, valor):
         """1.0 = foto a plena luz, 0.34 = atenuada, 0.0 = sin foto."""
@@ -121,6 +136,7 @@ class FondoWidget(QWidget):
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.fillRect(self.rect(), self._color_lienzo)
 
         if not self._pixmap_original.isNull() and self._opacidad > 0.01:
             # El reescalado es caro (las fotos suelen ser de varios miles de px),
@@ -158,20 +174,27 @@ class KalixWindow(QMainWindow):
     freno_signal = pyqtSignal()
     apagado_signal = pyqtSignal()
 
-    def __init__(self):
+    def __init__(self, modo_isla=False):
         super().__init__()
+        self.modo_isla = modo_isla
+        self.isla = None
+        self._ultima_orden_isla = None
+        self._metricas_isla = None
         self.config = ConfigManager()
+        self._preparar_materia()
         self._setup_window()
         self._apply_theme()
         
         # --- INSTANCIA DEL OVERLAY (MISMO PROCESO QT) ---
         self.overlay = KalixOverlay(config=self.config)
         self.overlay.accion_signal.connect(self._manejar_accion_overlay)
-        if self.config.get("Overlay", "show_on_startup"):
+        if not modo_isla and self.config.get("Overlay", "show_on_startup"):
             self.overlay.show()
 
         self._build_ui()
+        self.espectro.set_movimiento(self.config.get("GUI", "movimiento") != "quieto")
         self._apply_custom_styles()
+        self._crear_mascota()
         self.setup_tray_icon()
         
         self._start_heartbeat()
@@ -185,12 +208,88 @@ class KalixWindow(QMainWindow):
         # =======================================================
         # <--- NUEVO: PRUEBA DE WIDGET AL INICIAR EL SISTEMA --->
         # =======================================================
-        self.show_dynamic_widget(
-            title="Sistema Inicializado", 
-            description="Módulos visuales en línea y esperando órdenes.", 
-            icon="🛡️",
-            duration_ms=6000 # Desaparecerá en 6 segundos
-        )
+        if not modo_isla:
+            self.show_dynamic_widget("Tu espacio está listo",
+                                     "Elige por dónde empezar. Mimo puede acompañarte en el escritorio.", "✦", 4000)
+
+    def _preparar_materia(self):
+        """Migra la identidad una vez y conserva una copia de la anterior."""
+        if self.config.get("GUI", "materia_version", 0) >= 1:
+            return
+        anterior = {k: self.config.get("GUI", k) for k in (
+            "paleta", "espectro_forma", "espectro_tam", "fondo_modo", "opacity")}
+        self.config.set_many({"GUI": {"materia_version": 1, "apariencia_anterior": anterior,
+                                      "paleta": "nacar", "espectro_forma": "enjambre",
+                                      "espectro_tam": 220, "fondo_modo": "solido", "opacity": 1.0}})
+
+    def _crear_mascota(self):
+        self.mascota = MascotaEscritorio(self.config)
+        self.mascota.abrir_solicitado.connect(self.mostrar_ventana)
+        self.mascota.ocultar_solicitado.connect(lambda: self.establecer_mascota_visible(False))
+        self.mascota.mostrar_solicitado.connect(lambda: self.establecer_mascota_visible(True))
+        self.mascota.microfono_solicitado.connect(lambda: self._alternar_microfono(desde="la mascota"))
+        self.mascota.contexto_solicitado.connect(self._abrir_contexto_desde_mascota)
+        self.mascota.posicion_cambiada.connect(self._guardar_posicion_mascota)
+        self.destroyed.connect(self.mascota.deleteLater)
+        self.establecer_mascota_visible(bool(self.config.get("Mascota", "visible")), guardar=False)
+
+    def mostrar_ventana(self):
+        if self.modo_isla:
+            self.isla.abrir_espacio()
+            return
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _abrir_contexto_desde_mascota(self):
+        self.espacio.traer_portapapeles()
+        if self.modo_isla:
+            self.isla.abrir("Contexto")
+        else:
+            self.espacio.flotar_contexto()
+
+    def _guardar_posicion_mascota(self, x, y):
+        if not self.config.set("Mascota", "posicion", [x, y]):
+            self.terminal_text.append("> No pude guardar la posición de la mascota.")
+
+    def actualizar_actividad_mascota(self):
+        mascota = getattr(self, "mascota", None)
+        if mascota:
+            ia_activa = getattr(self, "_ia_estado", "inactivo") in ("pensando", "trabajando")
+            mascota.set_ocupada(
+                ia_activa
+                or bool(getattr(self, "_comandos_activos", set()))
+                or bool(getattr(getattr(self, "espacio", None), "_consultas", {}))
+            )
+
+    def alternar_mascota(self):
+        self.establecer_mascota_visible(not self.mimo_visible)
+
+    def establecer_mascota_visible(self, visible, guardar=True):
+        visible = bool(visible)
+        if guardar and not self.config.set("Mascota", "visible", visible):
+            self.terminal_text.append("> No pude guardar la preferencia de la mascota; se aplica durante esta sesión.")
+        self.mimo_visible = visible
+        if not self.modo_isla or not self.mascota.isWindow():
+            self.mascota.setVisible(visible)
+        if self.modo_isla and self.isla is not None:
+            self.isla.reflejar_mimo(visible)
+        self.espacio.reflejar_mascota(visible)
+        accion = getattr(self, "accion_mascota", None)
+        if accion:
+            accion.blockSignals(True)
+            accion.setChecked(visible)
+            accion.blockSignals(False)
+
+    def elegir_paleta(self, nombre):
+        if nombre not in ("nacar", "glaciar"):
+            return
+        if not self.config.set("GUI", "paleta", nombre):
+            self.terminal_text.append("> No pude guardar la paleta; se aplica durante esta sesión.")
+        self.paleta = kalix_paletas.obtener(nombre)
+        self._apply_theme()
+        self._aplicar_paleta()
+        self.overlay.aplicar_paleta_nueva(self.paleta)
 
     # ==============================================================
     # ⌨️ ATAJOS DE LA VENTANA (F1 · F2 · F3)
@@ -235,18 +334,28 @@ class KalixWindow(QMainWindow):
             self.atajos_ventana.append(atajo)
 
     def toggle_hud(self):
+        if self.modo_isla:
+            self.isla.abrir("Voz y gestos")
+            return
         if self.overlay.isVisible():
             self.overlay.hide()
         else:
             self.overlay.show()
 
     def _setup_window(self):
-        self.setWindowTitle("KALIX - Sistema Operativo IA")
+        self.setWindowTitle("Kalix · Tu espacio")
         self.resize(self.config.get("GUI", "window_width") or 1000, self.config.get("GUI", "window_height") or 600)
         self.setWindowOpacity(self.config.get("GUI", "opacity") or 0.95)
 
+    def setWindowOpacity(self, value):
+        super().setWindowOpacity(value)
+        if self.modo_isla and self.isla is not None:
+            self.isla.actualizar_opacidad()
+
     def _apply_theme(self):
-        qdarktheme.setup_theme(self.config.get("GUI", "theme") or "dark")
+        p = kalix_paletas.obtener(self.config.get("GUI", "paleta"))
+        tema = ("light" if p["clara"] else "dark") if "clara" in p else self.config.get("GUI", "theme")
+        qdarktheme.setup_theme(tema or "dark")
 
     def _apply_custom_styles(self):
         """Papel tapiz y su atenuación, según lo elegido en el Panel de Control."""
@@ -284,7 +393,15 @@ class KalixWindow(QMainWindow):
         self._karaoke_activo = False
         self._ultimo_speech_id = 0
         self._medida_objetivo = None
-        self._animaciones = []
+        self._animaciones = {}
+        self._contador_medida = QVariantAnimation(self)
+        self._contador_medida.setDuration(610)
+        self._contador_medida.setStartValue(0.)
+        self._contador_medida.setEndValue(1.)
+        self._contador_medida.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._contador_medida.valueChanged.connect(self._mostrar_avance_medida)
+        self._reloj_pulso = QTimer(self, interval=210)
+        self._reloj_pulso.timeout.connect(self._lanzar_pulso_pendiente)
 
         self.central_widget = FondoWidget()
         self.central_widget.setObjectName("CentralWidget")
@@ -314,6 +431,14 @@ class KalixWindow(QMainWindow):
                        self.chip_voz, self.chip_cola):
             barra.addWidget(widget)
         barra.addStretch()
+        self.botones_paleta = []
+        for clave, titulo in (("nacar", "Nácar"), ("glaciar", "Glaciar")):
+            boton_paleta = QPushButton(titulo)
+            boton_paleta.setCheckable(True)
+            boton_paleta.clicked.connect(lambda _=False, n=clave: self.elegir_paleta(n))
+            boton_paleta.setToolTip(f"Cambiar a la paleta {titulo}")
+            self.botones_paleta.append((clave, boton_paleta))
+            barra.addWidget(boton_paleta)
         self.main_layout.addWidget(self.barra_titulo)
 
         # ---------- cuerpo ----------
@@ -342,7 +467,10 @@ class KalixWindow(QMainWindow):
         self.anillo_ram = AnilloMini("RAM", "segundo", self.paleta)
         riel_v.addWidget(self.anillo_cpu, alignment=Qt.AlignmentFlag.AlignHCenter)
         riel_v.addWidget(self.anillo_ram, alignment=Qt.AlignmentFlag.AlignHCenter)
-        self.cuerpo.addWidget(self.riel)
+        # El riel anterior conserva los controles y los vitales para el HUD;
+        # la navegación de Materia tiene nombres y recorridos propios.
+        self.riel.setParent(self.central_widget)
+        self.riel.hide()
 
         # --- escena central ---
         self.escena = QFrame()
@@ -355,18 +483,52 @@ class KalixWindow(QMainWindow):
         self.widgets_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         escena_v.addLayout(self.widgets_layout)
 
-        escena_v.addStretch(2)
+        presencia = QHBoxLayout()
+        presencia.setSpacing(24)
+        self.lbl_invitacion = QLabel("Una pregunta.\nUn pequeño avance.\nAlgo que terminar.")
+        self.lbl_invitacion.setWordWrap(True)
+        presencia.addWidget(self.lbl_invitacion, 1)
         self.espectro = EspectroWidget(
             paleta=self.paleta,
             forma=self.config.get("GUI", "espectro_forma") or "aro",
             tam=self.config.get("GUI", "espectro_tam") or 150,
+            escala=0.48 if self.modo_isla else 1.0,
         )
-        escena_v.addWidget(self.espectro, alignment=Qt.AlignmentFlag.AlignHCenter)
-
-        self.lbl_estado_orbe = QLabel("EN REPOSO · DI «KALIX»")
-        self.lbl_estado_orbe.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        escena_v.addWidget(self.lbl_estado_orbe)
-        escena_v.addStretch(3)
+        self.lbl_estado_orbe = QLabel("EN REPOSO")
+        self.lbl_estado_orbe.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        if self.modo_isla:
+            from disenos.isla.tema import BarrasVivas, PulsoEstado, TarjetaLuz
+            escena_v.setContentsMargins(2, 0, 2, 4)
+            escena_v.setSpacing(10)
+            self.hero_presencia = TarjetaLuz("#5eb6ff", intensidad=0.78, radio=18)
+            self.hero_presencia.setObjectName("HeroPresenciaIsla")
+            hero_h = QHBoxLayout(self.hero_presencia)
+            hero_h.setContentsMargins(14, 12, 16, 12)
+            hero_h.setSpacing(14)
+            hero_h.addWidget(self.espectro, 0, Qt.AlignmentFlag.AlignVCenter)
+            self.titulo_presencia = QLabel()
+            self.titulo_presencia.setProperty("papel", "tituloIsla")
+            self.titulo_presencia.setStyleSheet("font-size: 19px; font-weight: 700; color: #ffffff; background: transparent;")
+            self.pulso_presencia = PulsoEstado("EN VIVO", "#5eb6ff")
+            fila_tit = QHBoxLayout()
+            fila_tit.setSpacing(8)
+            fila_tit.addWidget(self.titulo_presencia)
+            fila_tit.addWidget(self.pulso_presencia)
+            fila_tit.addStretch(1)
+            estado = QVBoxLayout()
+            estado.setSpacing(4)
+            estado.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+            estado.addLayout(fila_tit)
+            estado.addWidget(self.lbl_estado_orbe)
+            hero_h.addLayout(estado, 1)
+            self.barras_presencia = BarrasVivas("#5eb6ff")
+            hero_h.addWidget(self.barras_presencia, 0, Qt.AlignmentFlag.AlignVCenter)
+            escena_v.addWidget(self.hero_presencia)
+        else:
+            presencia.addWidget(self.espectro)
+            escena_v.addLayout(presencia)
+            escena_v.addWidget(self.lbl_estado_orbe)
+            escena_v.addStretch(1)
 
         # tarjetas de conversación
         self.tarjeta_tu, self.lbl_tu_quien, self.lbl_tu = self._crear_tarjeta("TÚ")
@@ -411,17 +573,30 @@ class KalixWindow(QMainWindow):
         self.btn_micro.clicked.connect(lambda: self._alternar_microfono())
         self.command_input = QLineEdit()
         self.command_input.setPlaceholderText("Dile algo a KALIX...")
+        if self.modo_isla:
+            self.command_input.setPlaceholderText("Pregúntale o pídele algo a Kalix…")
+            self.command_input.setAccessibleName("Mensaje para Kalix")
         self.command_input.returnPressed.connect(self._enviar_comando_texto)
         self.btn_send_command = BotonIcono("enviar", "Enviar comando de texto a KALIX",
                                            self.paleta["lienzo"], 30)
         self.btn_send_command.setObjectName("BotonEnviar")
         self.btn_send_command.clicked.connect(self._enviar_comando_texto)
-        fila_comando.addWidget(self.btn_micro)
-        fila_comando.addWidget(self.command_input, 1)
-        fila_comando.addWidget(self.btn_send_command)
-        escena_v.addLayout(fila_comando)
+        if self.modo_isla:
+            self.capsula_comando = QFrame()
+            self.capsula_comando.setObjectName("CapsulaComando")
+            cap_l = QHBoxLayout(self.capsula_comando)
+            cap_l.setContentsMargins(6, 5, 6, 5)
+            cap_l.setSpacing(8)
+            cap_l.addWidget(self.btn_micro)
+            cap_l.addWidget(self.command_input, 1)
+            cap_l.addWidget(self.btn_send_command)
+            escena_v.addWidget(self.capsula_comando)
+        else:
+            fila_comando.addWidget(self.btn_micro)
+            fila_comando.addWidget(self.command_input, 1)
+            fila_comando.addWidget(self.btn_send_command)
+            escena_v.addLayout(fila_comando)
 
-        self.cuerpo.addWidget(self.escena, 1)
 
         # --- columna de tarjetas de estado ---
         self.costado = QWidget()
@@ -453,41 +628,34 @@ class KalixWindow(QMainWindow):
         for tarjeta in (self.mini_maquina, self.mini_red, self.mini_atajos):
             costado_v.addWidget(tarjeta)
         costado_v.addStretch()
-        self.cuerpo.addWidget(self.costado)
+        self.costado.setParent(self.central_widget)
+        self.costado.hide()
+
+        self.espacio = EspacioKalix(self)
+        self.cuerpo.addWidget(self.espacio, 1)
 
         self.main_layout.addLayout(self.cuerpo)
 
         # ---------- cajón de la bitácora ----------
         # No va en el layout: flota por encima de la escena, como el HUD.
-        self.cajon = QFrame(self.central_widget)
-        self.cajon.setObjectName("CajonBitacora")
-        # Sin esto el marco no pinta su propio fondo y deja ver lo de detrás.
-        self.cajon.setAutoFillBackground(True)
-        cajon_v = QVBoxLayout(self.cajon)
-        cajon_v.setContentsMargins(11, 10, 11, 11)
-        cajon_v.setSpacing(7)
-
-        cabecera_cajon = QHBoxLayout()
-        self.lbl_cajon = QLabel("BITÁCORA")
-        self.btn_cerrar_cajon = BotonIcono("cerrar", "Cerrar la bitácora",
-                                           self.paleta["texto_tenue_solido"], 20)
-        self.btn_cerrar_cajon.setObjectName("BotonCerrarCajon")
-        self.btn_cerrar_cajon.clicked.connect(self.alternar_cajon)
-        cabecera_cajon.addWidget(self.lbl_cajon)
-        cabecera_cajon.addStretch()
-        cabecera_cajon.addWidget(self.btn_cerrar_cajon)
-        cajon_v.addLayout(cabecera_cajon)
-
-        # La consola de siempre, entera: no se pierde nada, solo se guarda.
-        self.terminal_text = QTextEdit()
-        self.terminal_text.setReadOnly(True)
-        cajon_v.addWidget(self.terminal_text)
+        self.cajon = PanelBitacora(self.paleta, self.central_widget, en_isla=self.modo_isla)
+        self.cajon.cerrar_solicitado.connect(self.alternar_cajon)
+        self.lbl_cajon = self.cajon.titulo
+        self.btn_cerrar_cajon = self.cajon.cerrar
+        # Conserva el punto de entrada de todos los módulos que registran actividad.
+        self.terminal_text = self.cajon.registro
 
         self.cajon.setVisible(False)
         self._cajon_abierto = False
         self._anim_cajon = QPropertyAnimation(self.cajon, b"geometry", self)
         self._anim_cajon.setDuration(240)
         self._anim_cajon.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim_cajon.finished.connect(self._terminar_animacion_bitacora)
+        if not self.modo_isla:
+            self.central_widget.redimensionado.connect(self._ajustar_cajon)
+        self.atajo_cerrar_bitacora = QShortcut(QKeySequence("Esc"), self.cajon)
+        self.atajo_cerrar_bitacora.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.atajo_cerrar_bitacora.activated.connect(self.alternar_cajon)
 
         self._aplicar_paleta()
 
@@ -570,6 +738,12 @@ class KalixWindow(QMainWindow):
         vidrio_alto = kalix_paletas.vidrio_rgba(p, min(1.0, alfa + 0.10))
         filo = "rgba(255, 255, 255, 0.10)"
         senal, segundo = p["senal"], p["segundo"]
+        for clave, boton_paleta in self.botones_paleta:
+            boton_paleta.setChecked(self.config.get("GUI", "paleta") == clave)
+            boton_paleta.setStyleSheet(
+                f"QPushButton {{ color: {p['texto']}; background: transparent; border: 1px solid {p.get('borde', segundo)};"
+                f" border-radius: 10px; padding: 4px 12px; font-size: 10px; }}"
+                f"QPushButton:checked {{ background: {p['superficie']}; color: {senal}; }}")
         texto, tenue = p["texto"], p["texto_tenue"]
         compacta = self._aire <= 7
         radio = 12
@@ -578,6 +752,7 @@ class KalixWindow(QMainWindow):
         mono = "Consolas, 'Cascadia Mono', monospace"
 
         self.central_widget.setStyleSheet(f"#CentralWidget {{ background: {p['lienzo']}; }}")
+        self.central_widget.set_color_lienzo(p["lienzo"])
 
         # ---------- barra de título ----------
         self.barra_titulo.setStyleSheet(f"""
@@ -654,6 +829,8 @@ class KalixWindow(QMainWindow):
         self.anillo_cpu.set_paleta(p)
         self.anillo_ram.set_paleta(p)
         self.espectro.set_paleta(p)
+        self.lbl_invitacion.setStyleSheet(
+            f"color: {texto}; font-family: Georgia; font-size: 28px; line-height: 1.4; background: transparent;")
 
         self.lbl_estado_orbe.setStyleSheet(
             f"color: {tenue}; font-family: {mono}; font-size: 9px;"
@@ -744,55 +921,75 @@ class KalixWindow(QMainWindow):
         silenciado = bool(getattr(self, "_micro_pintado", False))
         self._micro_pintado = None
         self._reflejar_microfono(silenciado)
-        self.btn_send_command.setStyleSheet(f"""
-            QPushButton#BotonEnviar {{
-                background: {senal};
-                border: none;
-                border-radius: 9px;
-            }}
-            QPushButton#BotonEnviar:hover {{ background: {segundo}; }}
-        """)
-        self.btn_send_command.set_color(p["lienzo"])
-        self.command_input.setStyleSheet(f"""
-            QLineEdit {{
-                background: rgba(0,0,0,0.30);
-                color: {texto};
-                border: 1px solid {filo};
-                border-radius: 15px;
-                padding: 7px 14px;
-                font-family: {ui};
-                font-size: {cuerpo}px;
-                selection-background-color: {kalix_paletas.rgba(senal, 0.35)};
-            }}
-            QLineEdit:focus {{ border-color: {kalix_paletas.rgba(senal, 0.55)}; }}
-        """)
+        if self.modo_isla:
+            self.central_widget.setStyleSheet("#CentralWidget { background: transparent; border: none; }")
+            self.central_widget.set_color_lienzo("#08080a")
+            self.barra_titulo.setStyleSheet("QFrame#BarraTitulo { background: transparent; border: none; }")
+            self.escena.setStyleSheet("QFrame#Escena { background: transparent; border: none; }")
+            estilo_tarjeta_isla = (
+                "QFrame#Tarjeta { background: #121218; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; }"
+            )
+            estilo_mini_isla = (
+                "QFrame#Mini { background: #121218; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; }"
+            )
+            self.tarjeta_tu.setStyleSheet(estilo_tarjeta_isla)
+            self.tarjeta_kalix.setStyleSheet(estilo_tarjeta_isla)
+            for tarjeta in (self.mini_maquina, self.mini_red, self.mini_atajos):
+                tarjeta.setStyleSheet(estilo_mini_isla)
+            if hasattr(self, "capsula_comando"):
+                self.capsula_comando.setStyleSheet("""
+                    QFrame#CapsulaComando {
+                        background: #121218;
+                        border: 1px solid rgba(255, 255, 255, 0.11);
+                        border-radius: 16px;
+                    }
+                """)
+            self.btn_send_command.setStyleSheet("""
+                QPushButton#BotonEnviar {
+                    background: #f5f5f7;
+                    border: 1px solid #f5f5f7;
+                    border-radius: 14px;
+                }
+                QPushButton#BotonEnviar:hover { background: #ffffff; }
+            """)
+            self.btn_send_command.set_color("#09090b")
+            self.command_input.setStyleSheet(f"""
+                QLineEdit {{
+                    background: transparent;
+                    color: #f5f5f7;
+                    border: none;
+                    padding: 6px 4px;
+                    font-family: {ui};
+                    font-size: {cuerpo}px;
+                    selection-background-color: rgba(94, 182, 255, 0.32);
+                }}
+            """)
+        else:
+            self.btn_send_command.setStyleSheet(f"""
+                QPushButton#BotonEnviar {{
+                    background: {senal};
+                    border: none;
+                    border-radius: 9px;
+                }}
+                QPushButton#BotonEnviar:hover {{ background: {segundo}; }}
+            """)
+            self.btn_send_command.set_color(p["lienzo"])
+            self.command_input.setStyleSheet(f"""
+                QLineEdit {{
+                    background: rgba(0,0,0,0.30);
+                    color: {texto};
+                    border: 1px solid {filo};
+                    border-radius: 15px;
+                    padding: 7px 14px;
+                    font-family: {ui};
+                    font-size: {cuerpo}px;
+                    selection-background-color: {kalix_paletas.rgba(senal, 0.35)};
+                }}
+                QLineEdit:focus {{ border-color: {kalix_paletas.rgba(senal, 0.55)}; }}
+            """)
 
         # ---------- cajón de la bitácora ----------
-        # Opaco a propósito: es un cajón que tapa, no otro cristal.
-        self.cajon.setStyleSheet(f"""
-            QFrame#CajonBitacora {{
-                background: {p['lienzo']};
-                border: 1px solid {filo};
-                border-radius: {radio}px;
-            }}
-        """)
-        self.lbl_cajon.setStyleSheet(
-            f"color: {senal}; font-family: {mono}; font-size: 8px;"
-            f" letter-spacing: 3px; background: transparent; border: none;"
-        )
-        self.btn_cerrar_cajon.setStyleSheet(
-            "QPushButton#BotonCerrarCajon { background: transparent; border: none; }"
-        )
-        self.btn_cerrar_cajon.set_color(p["texto_tenue_solido"])
-        self.terminal_text.setStyleSheet(f"""
-            QTextEdit {{
-                background: transparent;
-                color: {tenue};
-                border: none;
-                font-family: {mono};
-                font-size: {cuerpo - 1}px;
-            }}
-        """)
+        self.cajon.aplicar_paleta(p)
 
         for aviso in list(self._widgets_activos.values()):
             try:
@@ -801,17 +998,33 @@ class KalixWindow(QMainWindow):
                 pass
 
         self._pintar_chip_estado()
+        espacio = getattr(self, "espacio", None)
+        if espacio is not None:
+            espacio.aplicar_paleta(p)
+            # Superficie editorial continua, sin la caja de cristal del orbe.
+            self.escena.setStyleSheet("QFrame#Escena { background: transparent; border: none; }")
+            if self.modo_isla:
+                self.escena.setStyleSheet("QFrame#Escena { background: transparent; border: none; }")
+                self.lbl_estado_orbe.setStyleSheet("color:#9a9aa7; font-size:11px; background:transparent;")
+        mascota = getattr(self, "mascota", None)
+        if mascota is not None:
+            mascota.aplicar_config()
 
     # =======================================================
-    # 🔦 ESTADO VISUAL (reposo / escuchando / hablando)
+    # 🔦 ESTADO VISUAL (reposo / escuchando / pensando / trabajando / hablando)
     # =======================================================
     def _pintar_chip_estado(self):
         p = self.paleta
         estado = self._estado_visual
+        detalle = getattr(self, "_ia_detalle", "")
         # Hexadecimal, no "rgba(...)": este color también se mezcla más abajo.
-        color = {"reposo": p["texto_tenue_solido"],
-                 "escuchando": p["senal"],
-                 "hablando": p["segundo"]}[estado]
+        color = {
+            "reposo": p["texto_tenue_solido"],
+            "escuchando": p["senal"],
+            "hablando": p["segundo"],
+            "pensando": "#5ec4a8",
+            "trabajando": "#e69f45",
+        }.get(estado, p["senal"])
         borde = ("rgba(255,255,255,0.12)" if estado == "reposo"
                  else kalix_paletas.rgba(color, 0.40))
         fondo = ("transparent" if estado == "reposo"
@@ -831,22 +1044,71 @@ class KalixWindow(QMainWindow):
         """)
         self.lbl_estado_orbe.setText({
             "reposo": "MICRÓFONO EN PAUSA",
-            "escuchando": "ESCUCHANDO · DI «KALIX»",
+            "escuchando": "ESCUCHANDO · PUEDES HABLAR",
             "hablando": "HABLANDO",
-        }[estado])
+            "pensando": (detalle.upper() if detalle else "PENSANDO RESPUESTA"),
+            "trabajando": (detalle.upper() if detalle else "TRABAJANDO EN SEGUNDO PLANO"),
+        }.get(estado, estado.upper()))
+        if self.modo_isla:
+            self.titulo_presencia.setText({
+                "reposo": "Aquí estoy",
+                "escuchando": "Te escucho",
+                "hablando": "Kalix responde",
+                "pensando": "Pensando...",
+                "trabajando": "Trabajando en tu tarea",
+            }.get(estado, "Aquí estoy"))
+            self.lbl_estado_orbe.setText({
+                "reposo": "Micrófono en pausa · pulsa o escribe abajo",
+                "escuchando": "Puedes hablar directamente o escribir",
+                "hablando": "Voz en curso",
+                "pensando": detalle or "Consultando la IA",
+                "trabajando": detalle or "Antigravity ejecutando en segundo plano",
+            }.get(estado, detalle))
+            acento_isla = {
+                "reposo": "#6c7a96",
+                "escuchando": "#5eb6ff",
+                "hablando": "#9e8cff",
+                "pensando": "#5ec4a8",
+                "trabajando": "#e69f45",
+            }.get(estado, "#5eb6ff")
+            if hasattr(self, "hero_presencia"):
+                self.hero_presencia.set_acento(acento_isla, intensidad=0.52 if estado == "reposo" else 0.82)
+            if hasattr(self, "pulso_presencia"):
+                tag = {
+                    "reposo": "EN PAUSA",
+                    "escuchando": "EN VIVO",
+                    "hablando": "HABLANDO",
+                    "pensando": "PENSANDO",
+                    "trabajando": "TRABAJANDO",
+                }.get(estado, "EN VIVO")
+                self.pulso_presencia.configurar(tag, acento_isla, vivo=estado != "reposo")
+            if hasattr(self, "barras_presencia"):
+                nivel_barras = {
+                    "hablando": 0.85,
+                    "trabajando": 0.90,
+                    "pensando": 0.65,
+                }.get(estado, 0.55)
+                self.barras_presencia.configurar(acento_isla, activo=estado != "reposo", nivel=nivel_barras)
 
     def _set_estado_visual(self, estado):
         """Un único sitio decide el estado: chip, orbe, rótulo y tinte del fondo."""
         if estado == self._estado_visual:
             return
         self._estado_visual = estado
+        self._reflejar_actividad_isla()
         self.espectro.set_estado(estado)
         self._pintar_chip_estado()
+        mascota = getattr(self, "mascota", None)
+        if mascota is not None:
+            mascota.set_estado(estado)
 
         # El HUD flotante habla el mismo idioma de estados que la ventana.
         overlay = getattr(self, "overlay", None)
         if overlay is not None and hasattr(overlay, "set_estado"):
-            overlay.set_estado(estado)
+            try:
+                overlay.set_estado(estado, getattr(self, "_ia_detalle", ""))
+            except TypeError:
+                overlay.set_estado(estado)
 
         # Al dejar de escuchar, el reparto por frecuencia del micrófono se
         # corta en seco. Si no, seguiría mandando sobre el dibujo casi medio
@@ -856,10 +1118,14 @@ class KalixWindow(QMainWindow):
             if overlay is not None and hasattr(overlay, "set_bandas"):
                 overlay.set_bandas(None)
 
-        if self.config.get("GUI", "tinte_estado"):
-            color = {"reposo": None,
-                     "escuchando": self.paleta["senal"],
-                     "hablando": self.paleta["segundo"]}[estado]
+        if not self.modo_isla and self.config.get("GUI", "tinte_estado"):
+            color = {
+                "reposo": None,
+                "escuchando": self.paleta["senal"],
+                "hablando": self.paleta["segundo"],
+                "pensando": "#5ec4a8",
+                "trabajando": "#e69f45",
+            }.get(estado)
             self.central_widget.set_tinte(color)
         else:
             self.central_widget.set_tinte(None)
@@ -913,6 +1179,9 @@ class KalixWindow(QMainWindow):
         overlay = getattr(self, "overlay", None)
         if overlay is not None and hasattr(overlay, "reflejar_microfono"):
             overlay.reflejar_microfono(silenciado)
+        mascota = getattr(self, "mascota", None)
+        if mascota is not None:
+            mascota.reflejar_microfono(silenciado)
 
     def _reflejar_modo_estudiante(self, activo):
         """
@@ -935,18 +1204,26 @@ class KalixWindow(QMainWindow):
     # 🗄️ CAJÓN DE LA BITÁCORA
     # =======================================================
     def _geometria_cajon(self, abierto):
-        margen = self._aire
+        margen = 16
         arriba = self.barra_titulo.height() + margen
-        ancho = 236
+        ancho = min(720, max(460, round(self.central_widget.width() * 0.62)),
+                    max(1, self.central_widget.width() - 2 * margen))
         alto = max(120, self.central_widget.height() - arriba - margen)
-        x = self.riel.width() + margen * 2 if abierto else -ancho
+        x = self.central_widget.width() - ancho - margen if abierto else self.central_widget.width() + margen
         return QRect(x, arriba, ancho, alto)
 
     def alternar_cajon(self):
+        if self.modo_isla:
+            if self.isla.seccion == "Bitácora":
+                self.isla.volver()
+            else:
+                self.isla.abrir("Bitácora")
+            return
         abrir = not self._cajon_abierto
         self._cajon_abierto = abrir
 
-        self.cajon.setGeometry(self._geometria_cajon(not abrir))
+        if not self.cajon.isVisible():
+            self.cajon.setGeometry(self._geometria_cajon(False))
         self.cajon.setVisible(True)
         self.cajon.raise_()
 
@@ -954,18 +1231,22 @@ class KalixWindow(QMainWindow):
         self._anim_cajon.setStartValue(self.cajon.geometry())
         self._anim_cajon.setEndValue(self._geometria_cajon(abrir))
         self._anim_cajon.start()
+        self.espacio.btn_bitacora.setChecked(abrir)
 
         self.btn_cajon.setStyleSheet(
             self._estilo_icono_activo if abrir else self._estilo_icono
         )
         if abrir:
-            barra = self.terminal_text.verticalScrollBar()
-            barra.setValue(barra.maximum())
+            self.cajon.busqueda.setFocus()
 
-    def resizeEvent(self, evento):
-        super().resizeEvent(evento)
-        if hasattr(self, "cajon"):
-            self.cajon.setGeometry(self._geometria_cajon(self._cajon_abierto))
+    def _terminar_animacion_bitacora(self):
+        if not self._cajon_abierto:
+            self.cajon.hide()
+
+    def _ajustar_cajon(self):
+        self._anim_cajon.stop()
+        self.cajon.setGeometry(self._geometria_cajon(self._cajon_abierto))
+        self._terminar_animacion_bitacora()
 
     def _guardar_tamano_ventana(self):
         """
@@ -979,7 +1260,7 @@ class KalixWindow(QMainWindow):
         decenas de eventos por segundo -el mismo motivo por el que el HUD
         guarda su posición al soltar el ratón y no al moverlo-.
         """
-        if self.isMinimized() or self.isMaximized():
+        if self.modo_isla or self.isMinimized() or self.isMaximized():
             return  # el tamaño de una ventana minimizada o maximizada no dice nada
         ancho, alto = self.width(), self.height()
         if ancho < 400 or alto < 300:
@@ -1012,6 +1293,7 @@ class KalixWindow(QMainWindow):
 
         self.espectro.set_forma(self.config.get("GUI", "espectro_forma") or "aro")
         self.espectro.set_tamano(self.config.get("GUI", "espectro_tam") or 150)
+        self.espectro.set_movimiento(self.config.get("GUI", "movimiento") != "quieto")
 
         # El micrófono del orbe sigue al que se acaba de elegir en el Panel,
         # y al interruptor que lo apaga entero.
@@ -1038,7 +1320,12 @@ class KalixWindow(QMainWindow):
 
         self._refrescar_chips()
 
-        self.cajon.setGeometry(self._geometria_cajon(self._cajon_abierto))
+        if hasattr(self, "mascota"):
+            self.mascota.aplicar_config()
+            self.establecer_mascota_visible(self.config.get("Mascota", "visible"), guardar=False)
+
+        if not self.modo_isla:
+            self.cajon.setGeometry(self._geometria_cajon(self._cajon_abierto))
         self.central_widget.update()
 
     # =======================================================
@@ -1110,6 +1397,9 @@ class KalixWindow(QMainWindow):
         os._exit(0)
 
     def _open_settings(self):
+        if self.modo_isla:
+            self.isla.abrir("Ajustes de Kalix")
+            return
         dialog = SettingsWindow(self)
         dialog.exec()
 
@@ -1136,6 +1426,7 @@ class KalixWindow(QMainWindow):
         # Conectamos también al núcleo neural para inyección de pensamientos
         if hasattr(self, 'neural'):
             self.reloj.tarea_lista_signal.connect(self.neural.inyectar_pensamiento)
+            self.neural.tarea_resultado_signal.connect(self.reloj.registrar_resultado)
         self.reloj.start()
 
     # ==============================================================
@@ -1219,13 +1510,34 @@ class KalixWindow(QMainWindow):
         """Primera pulsación: parar todo, sin apagar."""
         detenido = []
         if hasattr(self, "neural"):
-            detenido = self.neural.freno_de_emergencia()
+            try:
+                detenido = self.neural.freno_de_emergencia()
+            except Exception as e:
+                print(f"[KALIX] No pude completar el freno del núcleo: {e}")
 
         # Las macros de la ventana son otras: el motor del núcleo graba, este
         # reproduce desde la interfaz.
         try:
+            if self.motor_macros.cancelar_reproduccion():
+                detenido.append("la reproducción de macro de la ventana")
+        except Exception:
+            pass
+        try:
             if getattr(self.motor_macros, "grabando", False):
                 self.motor_macros.detener_escucha()
+        except Exception:
+            pass
+
+        motor_hud = getattr(getattr(self, "overlay", None), "motor_macros", None)
+        try:
+            if motor_hud is not None and motor_hud.cancelar_reproduccion():
+                detenido.append("la reproducción de macro del HUD")
+        except Exception:
+            pass
+        try:
+            if motor_hud is not None and motor_hud.grabando:
+                motor_hud.detener_escucha()
+                detenido.append("grabación del HUD")
         except Exception:
             pass
 
@@ -1237,22 +1549,7 @@ class KalixWindow(QMainWindow):
         """KALIX despierta cuando el reloj interno detona una tarea agendada."""
         self.terminal_text.append(f"> ⏰ [RELOJ INTERNO]: ¡Es hora! -> {descripcion}")
         
-        # Soportamos tanto "macro:nombre" como "macro nombre"
-        if comando.startswith("macro:") or comando.startswith("macro "):
-            nombre_macro = comando.replace("macro:", "").replace("macro ", "").strip()
-            
-            self.terminal_text.append(f"> ⚡ [SISTEMA]: Ejecutando rutina motriz '{nombre_macro}'...")
-            
-            # 1. Ejecutamos los movimientos en la PC
-            self.motor_macros.ejecutar_macro(nombre_macro)
-            
-            # 2. Notificación por voz en hilo secundario (sin congelar la GUI)
-            if hasattr(self, 'neural') and hasattr(self.neural, 'voice'):
-                threading.Thread(
-                    target=self.neural.voice.speak_blocking, 
-                    args=(f"Es hora. Ejecutando la macro {nombre_macro}.",), 
-                    daemon=True
-                ).start()
+        # El núcleo ejecuta y confirma; la ventana solo presenta el aviso.
 
     def _update_monitor_ui(self, data):
         """
@@ -1262,6 +1559,10 @@ class KalixWindow(QMainWindow):
         """
         cpu = data.get("cpu", 0) or 0
         ram = data.get("ram", 0) or 0
+        self._metricas_isla = round(cpu), round(ram)
+        if self.isla is not None:
+            self.isla.metrics = self._metricas_isla
+            self.isla.refresh()
         disco = data.get("disco")
 
         self.val_maquina["cpu"].setText(f"{round(cpu)}%")
@@ -1313,7 +1614,10 @@ class KalixWindow(QMainWindow):
         aunque el motor neural todavía esté arrancando.
         """
         if accion == "toggle_consola":
-            self.toggle_window()
+            if self.modo_isla:
+                self.isla.abrir("Conversación")
+            else:
+                self.toggle_window()
             return
 
         if accion == "captura":
@@ -1329,6 +1633,19 @@ class KalixWindow(QMainWindow):
 
         if accion == "toggle_microfono":
             self._alternar_microfono(desde="el HUD")
+
+        elif accion == "toggle_gestos":
+            comando = ("desactiva los gestos" if self.neural.gestos_activos
+                       else "activa los gestos")
+            self.neural.procesar_comando_manual(comando)
+
+        elif accion in ("activar_gestos", "desactivar_gestos"):
+            activar = accion == "activar_gestos"
+            if activar != self.neural.gestos_activos:
+                self.neural.procesar_comando_manual("activa los gestos" if activar else "desactiva los gestos")
+
+        elif accion.startswith("sensibilidad_gestos:"):
+            self.neural.cambiar_sensibilidad_gestos(int(accion.split(":", 1)[1]))
 
         elif accion == "leer_pantalla":
             self.terminal_text.append("> 📖 Leyendo la pantalla...")
@@ -1364,16 +1681,25 @@ class KalixWindow(QMainWindow):
     def _start_neural_engine(self):
         self.neural = NeuralThread()
         self.neural.terminal_signal.connect(self._update_terminal)
+        self.neural.apagado_signal.connect(self.close_application)
+        self.neural.estado_gestos_signal.connect(self._actualizar_estado_gestos)
         self.neural.start()
         self.neural.widget_signal.connect(self.show_dynamic_widget)
         self.neural.progress_signal.connect(self._update_widget_progress)
         self.neural.comando_signal.connect(self._on_estado_de_comando)
+        if hasattr(self.neural, "ia_estado_signal"):
+            self.neural.ia_estado_signal.connect(self._on_estado_ia)
+        self._ia_estado = "inactivo"
+        self._ia_detalle = ""
 
         # Late 30 veces por segundo: decide el estado (reposo/escuchando/hablando)
         # y va encendiendo las palabras al ritmo exacto de la voz.
         self._vigia_voz = QTimer(self)
         self._vigia_voz.timeout.connect(self._vigilar_voz)
         self._vigia_voz.start(33)
+        self._vigia_gestos = QTimer(self)
+        self._vigia_gestos.timeout.connect(self._actualizar_vista_gestos)
+        self._vigia_gestos.start(120)
 
         # El micrófono del orbe se abre DESPUÉS, a propósito: el núcleo acaba
         # de arrancar y lo primero que hace es calibrar el ruido ambiente
@@ -1384,6 +1710,20 @@ class KalixWindow(QMainWindow):
 
         self._refrescar_chips()
 
+    def _actualizar_estado_gestos(self, estado):
+        # Filtra avisos del hilo que quedaron encolados antes del apagado.
+        if not self.neural.gestos_activos:
+            estado = "apagado"
+        self.overlay.set_estado_gestos(estado)
+        if estado != "apagado" and not self.modo_isla:
+            self.overlay.show()
+
+    def _actualizar_vista_gestos(self):
+        menu = self.overlay.menu_gestos
+        vista = self.neural.vista_de_gestos(menu.isVisible())
+        if vista is not None:
+            menu.set_vista(vista, vista.get("ultima_accion"))
+
     def _refrescar_chips(self):
         """
         Pone al día los rótulos de cerebro y voz de la barra de título.
@@ -1392,10 +1732,14 @@ class KalixWindow(QMainWindow):
         ocurría lo primero: la voz sí cambiaba en caliente, pero el chip que
         la anuncia seguía diciendo la anterior hasta el siguiente arranque.
         """
-        proveedor = (self.config.get("IA", "provider") or "gemini").upper()
+        proveedor = (self.config.get("IA", "provider") or "gemini_cli").upper()
         self.chip_modelo.setText(proveedor)
         voz = (self.config.get("Voice", "tts_voice") or "").split("-")[-1].replace("Neural", "")
-        self.chip_voz.setText(f"VOZ · {voz.upper()}" if voz else "VOZ")
+        local = bool(getattr(getattr(getattr(self, "neural", None), "voice", None),
+                             "voz_respaldo_activa", False))
+        self._voz_local_visible = local
+        self.chip_voz.setText("VOZ · LOCAL" if local else (f"VOZ · {voz.upper()}" if voz else "VOZ"))
+        self.overlay.set_voz_local(local)
 
     # =======================================================
     # 📥 COLA DE COMANDOS
@@ -1410,6 +1754,13 @@ class KalixWindow(QMainWindow):
         un contador en la barra de título mientras haya gente esperando, y
         una línea en la bitácora cuando algo termina mal.
         """
+        activos = getattr(self, "_comandos_activos", {})
+        if estado == Estado.EJECUTANDO:
+            activos[identificador] = texto
+        else:
+            activos.pop(identificador, None)
+        self._comandos_activos = activos
+        self.actualizar_actividad_mascota()
         esperando = getattr(self, "_comandos_esperando", None)
         if esperando is None:
             esperando = self._comandos_esperando = {}
@@ -1430,6 +1781,112 @@ class KalixWindow(QMainWindow):
             self.terminal_text.append(f"> 🗑️ Descartado de la cola: «{texto}»")
         elif estado == Estado.FALLIDO:
             self.terminal_text.append(f"> ❌ Falló: «{texto}»")
+        resultado = {Estado.TERMINADO: "Listo", Estado.CANCELADO: "Cancelado",
+                     Estado.FALLIDO: "Fallido"}.get(estado)
+        if resultado:
+            self._ultima_orden_isla = resultado, texto
+        self._reflejar_actividad_isla(resultado)
+
+    def _on_estado_ia(self, estado, detalle=""):
+        """Sincroniza las animaciones de ventana, espectro, Mimo, HUD e Isla con la IA."""
+        self._ia_estado = estado or "inactivo"
+        self._ia_detalle = (detalle or "").strip()
+        mascota = getattr(self, "mascota", None)
+        if mascota is not None and hasattr(mascota, "set_detalle_ia"):
+            mascota.set_detalle_ia(self._ia_detalle)
+        self.actualizar_actividad_mascota()
+
+        if self._ia_estado in ("pensando", "trabajando"):
+            if self._estado_visual == self._ia_estado:
+                self._pintar_chip_estado()
+                overlay = getattr(self, "overlay", None)
+                if overlay is not None and hasattr(overlay, "set_estado"):
+                    try:
+                        overlay.set_estado(self._ia_estado, self._ia_detalle)
+                    except TypeError:
+                        overlay.set_estado(self._ia_estado)
+                self._reflejar_actividad_isla()
+            else:
+                voz = getattr(getattr(self, "neural", None), "voice", None)
+                if not getattr(voz, "is_playing", False):
+                    self._set_estado_visual(self._ia_estado)
+        else:
+            self._reflejar_actividad_isla()
+
+    def _reflejar_actividad_isla(self, aviso=None):
+        if self.isla is not None:
+            activos = list(getattr(self, "_comandos_activos", {}).values())
+            detalle_ia = getattr(self, "_ia_detalle", "")
+            if detalle_ia and getattr(self, "_ia_estado", "inactivo") in ("pensando", "trabajando"):
+                activos = [detalle_ia] + activos
+            self.isla.receive_activity(self._estado_visual,
+                                       activos,
+                                       list(getattr(self, "_comandos_esperando", {}).values()),
+                                       self._ultima_orden_isla, aviso)
+
+    def iniciar_isla(self, mostrar=False, animar_entrada=False, *, esperar_entrada=False):
+        from kalix_isla import IslaPrincipal
+        self.isla = IslaPrincipal(self)
+        for atajo in self.atajos_ventana:
+            atajo.setParent(self.isla)
+        self.establecer_mascota_visible(self.mimo_visible, guardar=False)
+        self.isla.metrics = self._metricas_isla
+        self._reflejar_actividad_isla()
+        QApplication.instance().aboutToQuit.connect(self.isla.finalizar)
+        if esperar_entrada:
+            return
+        if (mostrar or not self.config.get("System", "start_minimized")
+                or self.config.get("Overlay", "show_on_startup")):
+            if animar_entrada:
+                self.isla.reproducir_entrada_aplausos(al_terminar=self.saludar_por_aplausos)
+            else:
+                self.isla.show()
+                if mostrar:
+                    self.isla.expand(True)
+
+    def saludar_por_aplausos(self):
+        from kalix_sonidos_aplausos import primer_saludo_del_dia, reproducir_clip
+
+        if primer_saludo_del_dia() and self.config.get("System", "voice_enabled"):
+            reproducir_clip("saludo")
+
+    def apagar_por_aplausos(self, *, duracion=None):
+        """Reproduce la secuencia de cierre con «! !» y cara incómoda antes de apagar Kalix."""
+        if getattr(self, "_apagando_por_aplausos", False):
+            return
+        self._apagando_por_aplausos = True
+        if self.modo_isla and getattr(self, "isla", None) is not None:
+            self.isla.reproducir_cierre_aplausos(
+                duracion=duracion, al_terminar=self.close_application,
+                despedir=self.config.get("System", "voice_enabled"))
+        else:
+            self.close_application()
+
+    def _alternar_isla(self):
+        if self.modo_isla:
+            self.toggle_window()
+            return
+        if self.isla is not None:
+            self.isla.close()
+            return
+        from PyQt6.QtCore import QSettings
+        from disenos.isla.isla import Island
+        from kalix_paths import data_path
+        settings = QSettings(data_path(".kalix-preview/preferencias-isla.ini"), QSettings.Format.IniFormat)
+        isla = Island(settings, connected=True, media_enabled=True)
+        self.isla = isla
+        isla.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        isla.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        isla.closed.connect(self._isla_cerrada)
+        self.destroyed.connect(isla.close)
+        isla.metrics = self._metricas_isla
+        self._reflejar_actividad_isla()
+        self.accion_isla.setText("Cerrar isla de Kalix")
+        isla.show()
+
+    def _isla_cerrada(self):
+        self.isla = None
+        self.accion_isla.setText("Abrir isla de Kalix")
 
     def _update_widget_progress(self, title, porcentaje):
         """FASE 6.7: actualiza la barrita de progreso de un widget ya visible (ej. descargas)."""
@@ -1464,8 +1921,11 @@ class KalixWindow(QMainWindow):
         if not texto:
             return
         self.lbl_tu.setText(html_escape(texto))
+        nueva = self.tarjeta_tu.isHidden()
         self.tarjeta_tu.setVisible(True)
-        self._animar_entrada(self.tarjeta_tu)
+        if nueva and self.modo_isla and self.isla:
+            self.isla._ajustar_extension()
+        self._animar_entrada(self.tarjeta_tu, nueva=nueva)
 
     def _mostrar_respuesta_kalix(self, texto, con_karaoke=True, palabras=None):
         """
@@ -1494,9 +1954,12 @@ class KalixWindow(QMainWindow):
         else:
             self._pintar_texto_animado(None)  # completo, sin animación
 
+        nueva = self.tarjeta_kalix.isHidden()
         self.tarjeta_kalix.setVisible(True)
+        if nueva and self.modo_isla and self.isla:
+            self.isla._ajustar_extension()
         self._preparar_medida(texto)
-        self._animar_entrada(self.tarjeta_kalix, al_terminar=self._disparar_pulso)
+        self._animar_entrada(self.tarjeta_kalix, self._disparar_pulso, nueva=nueva)
 
     def _mapear_palabras(self, texto, palabras):
         """
@@ -1595,51 +2058,53 @@ class KalixWindow(QMainWindow):
     # =======================================================
     # ✨ MOVIMIENTO: ENTRADA -> PULSO
     # =======================================================
-    def _animar_entrada(self, tarjeta, al_terminar=None):
-        """
-        La tarjeta llega desde abajo (crece y se funde). Al terminar, encadena
-        el pulso: es la combinación de movimiento que se eligió.
-        """
-        movimiento = self.config.get("GUI", "movimiento") or "entrada_pulso"
-        if movimiento in ("quieto", "pulso"):
-            if al_terminar and movimiento == "pulso":
+    def _movimiento_tarjetas(self):
+        if self.modo_isla and self.isla and not self.isla.motion:
+            return "quieto"
+        return self.config.get("GUI", "movimiento") or "entrada_pulso"
+
+    def _animar_entrada(self, tarjeta, al_terminar=None, *, nueva):
+        previa = self._animaciones.pop(tarjeta, None)
+        opacidad = 0.
+        if previa is not None:
+            opacidad = tarjeta.graphicsEffect().opacity()
+            previa.stop()
+            previa.deleteLater()
+        movimiento = self._movimiento_tarjetas()
+        if movimiento in ("quieto", "pulso") or (not nueva and previa is None):
+            tarjeta.setGraphicsEffect(None)
+            if al_terminar and movimiento != "quieto":
                 al_terminar()
             return
 
-        alto = max(tarjeta.sizeHint().height(), 1)
-
         efecto = QGraphicsOpacityEffect(tarjeta)
+        efecto.setOpacity(opacidad)
         tarjeta.setGraphicsEffect(efecto)
-
-        fundido = QPropertyAnimation(efecto, b"opacity", self)
-        fundido.setDuration(260)
-        fundido.setStartValue(0.0)
-        fundido.setEndValue(1.0)
-
-        crecer = QPropertyAnimation(tarjeta, b"maximumHeight", self)
-        crecer.setDuration(260)
-        crecer.setStartValue(0)
-        crecer.setEndValue(alto)
-        crecer.setEasingCurve(QEasingCurve.Type.OutCubic)
+        fundido = QPropertyAnimation(efecto, b"opacity", tarjeta)
+        fundido.setDuration(200)
+        fundido.setEasingCurve(QEasingCurve.Type.OutCubic)
+        fundido.setStartValue(opacidad)
+        fundido.setEndValue(1.)
 
         def terminar():
-            # Se suelta el tope de alto para que la tarjeta pueda crecer si el
-            # texto se reajusta, y se quita el efecto (deja el texto más nítido).
-            tarjeta.setMaximumHeight(16777215)
+            self._animaciones.pop(tarjeta, None)
             tarjeta.setGraphicsEffect(None)
+            fundido.deleteLater()
             if al_terminar:
                 al_terminar()
 
-        crecer.finished.connect(terminar)
-        self._animaciones = [fundido, crecer]   # sin referencia, Qt las descarta
+        fundido.finished.connect(terminar)
+        self._animaciones[tarjeta] = fundido
         fundido.start()
-        crecer.start()
 
     def _preparar_medida(self, texto):
         """
         Busca la primera cifra medible de la respuesta. Si la hay, la fila del
-        dato aparece y el pulso la anima; si no, se queda escondida.
+        dato aparece y el pulso la anima si está habilitado; sin pulso se
+        muestra el valor final. Si no hay una medida, la fila queda escondida.
         """
+        self._contador_medida.stop()
+        self._reloj_pulso.stop()
         self._medida_objetivo = None
         # La unidad es obligatoria: sin ella, una hora ("06:35") o una fecha
         # se colaban como si fueran una medida y quedaba un «6.0» sin sentido.
@@ -1657,10 +2122,14 @@ class KalixWindow(QMainWindow):
             return
 
         unidad = coincidencia.group(2) or ""
+        movimiento = self._movimiento_tarjetas()
+        con_pulso = movimiento in ("entrada_pulso", "pulso")
         self._medida_objetivo = valor
         self.lbl_unidad.setText(unidad)
-        self.lbl_cifra.setText("0" if valor >= 10 else "0.0")
-        self.barra_dato.setValue(0)
+        cifra = ("0" if valor >= 10 else "0.0") if con_pulso else (
+            f"{valor:.0f}" if valor >= 10 else f"{valor:.1f}")
+        self.lbl_cifra.setText(cifra)
+        self.barra_dato.setValue(0 if con_pulso else int(min(100, valor)))
         # Primero se muestra la fila y DESPUÉS se decide la barra: si se
         # esconde estando el padre oculto, Qt la vuelve a mostrar con él.
         self.fila_medida.setVisible(True)
@@ -1668,33 +2137,29 @@ class KalixWindow(QMainWindow):
 
     def _disparar_pulso(self):
         """La cifra cuenta hacia arriba, la barra se llena y el orbe suelta anillos."""
-        movimiento = self.config.get("GUI", "movimiento") or "entrada_pulso"
+        movimiento = self._movimiento_tarjetas()
         if movimiento not in ("entrada_pulso", "pulso"):
             return
 
         self.espectro.lanzar_onda()
-        QTimer.singleShot(220, self.espectro.lanzar_onda)
-        QTimer.singleShot(440, self.espectro.lanzar_onda)
+        self._pulsos_pendientes = 2
+        self._reloj_pulso.start()
+        if self._medida_objetivo is not None:
+            self._contador_medida.start()
 
-        if self._medida_objetivo is None:
-            return
+    def _lanzar_pulso_pendiente(self):
+        if self.espectro.isVisible() and self._movimiento_tarjetas() != "quieto":
+            self.espectro.lanzar_onda()
+        self._pulsos_pendientes -= 1
+        if not self._pulsos_pendientes:
+            self._reloj_pulso.stop()
 
+    def _mostrar_avance_medida(self, avance):
         objetivo = self._medida_objetivo
-        pasos = 26
-        self._paso_contador = 0
-
-        def contar():
-            self._paso_contador += 1
-            avance = self._paso_contador / pasos
-            suave = 1 - (1 - avance) ** 3          # frena al llegar
-            valor = objetivo * suave
-            self.lbl_cifra.setText(f"{valor:.0f}" if objetivo >= 10 else f"{valor:.1f}")
-            if self.barra_dato.isVisible():
-                self.barra_dato.setValue(int(min(100, valor)))
-            if self._paso_contador < pasos:
-                QTimer.singleShot(28, contar)
-
-        contar()
+        valor = objetivo * avance
+        self.lbl_cifra.setText(f"{valor:.0f}" if objetivo >= 10 else f"{valor:.1f}")
+        if not self.barra_dato.isHidden():
+            self.barra_dato.setValue(int(min(100, valor)))
 
     # =======================================================
     # 🎙️ NIVEL REAL DEL MICRÓFONO PARA EL ORBE
@@ -1713,7 +2178,12 @@ class KalixWindow(QMainWindow):
             return
 
         try:
-            lector = LectorNivelMic(config=self.config)
+            salida = getattr(getattr(getattr(self, "neural", None), "voice", None),
+                             "salida_audio", None)
+            if salida is not None and hasattr(salida, "ultimo_pcm"):
+                lector = LectorNivelMic(config=self.config, fuente_compartida=salida)
+            else:
+                lector = LectorNivelMic(config=self.config)
             if not lector.arrancar():
                 self.terminal_text.append(
                     f"> 🎙️ Espectro sin micrófono real: {lector.motivo}. Sigo escuchando igual."
@@ -1771,6 +2241,8 @@ class KalixWindow(QMainWindow):
         nivel, bandas = lectura
         self.espectro.set_nivel(nivel)
         self.espectro.set_bandas(bandas)
+        if hasattr(self, "mascota"):
+            self.mascota.set_nivel(nivel)
 
         overlay = getattr(self, "overlay", None)
         if overlay is not None and hasattr(overlay, "set_bandas"):
@@ -1790,10 +2262,17 @@ class KalixWindow(QMainWindow):
         if voz is None:
             return
 
+        if bool(getattr(voz, "voz_respaldo_activa", False)) != getattr(self, "_voz_local_visible", False):
+            self._refrescar_chips()
+
         # --- estado visual ---
         silenciado = bool(getattr(neural, "modo_silencio", False))
-        if getattr(voz, "is_speaking", False):
+        reproduciendo = getattr(voz, "is_playing", False)
+        estado_ia = getattr(self, "_ia_estado", "inactivo")
+        if reproduciendo:
             self._set_estado_visual("hablando")
+        elif estado_ia in ("pensando", "trabajando"):
+            self._set_estado_visual(estado_ia)
         elif silenciado:
             self._set_estado_visual("reposo")
         else:
@@ -1813,7 +2292,7 @@ class KalixWindow(QMainWindow):
 
         # --- frase nueva: arranca el karaoke ---
         speech_id = getattr(voz, "speech_id", 0)
-        if speech_id != self._ultimo_speech_id:
+        if reproduciendo and speech_id != self._ultimo_speech_id:
             self._ultimo_speech_id = speech_id
             self._mostrar_respuesta_kalix(
                 getattr(voz, "last_speech_text", ""),
@@ -1825,7 +2304,7 @@ class KalixWindow(QMainWindow):
         if not self._karaoke_activo:
             return
 
-        if not getattr(voz, "is_speaking", False):
+        if not reproduciendo:
             self._karaoke_activo = False
             self._pintar_texto_animado(None)   # al terminar, todo encendido
             return
@@ -1852,6 +2331,8 @@ class KalixWindow(QMainWindow):
             dentro = posicion <= (tramo["inicio_ms"] + tramo["duracion_ms"])
             nivel = 0.9 if dentro else 0.35
             self.espectro.set_nivel(nivel)
+            if hasattr(self, "mascota"):
+                self.mascota.set_nivel(nivel)
             overlay = getattr(self, "overlay", None)
             if overlay is not None and hasattr(overlay, "set_nivel"):
                 overlay.set_nivel(nivel)
@@ -1866,6 +2347,9 @@ class KalixWindow(QMainWindow):
         if not texto:
             return
         self.command_input.clear()
+        self.enviar_texto(texto)
+
+    def enviar_texto(self, texto):
         if hasattr(self, 'neural'):
             self.neural.procesar_comando_manual(texto)
         else:
@@ -1881,20 +2365,35 @@ class KalixWindow(QMainWindow):
         # Usamos un icono por defecto del sistema
         self.tray_icon.setIcon(self.style().standardIcon(self.style().StandardPixmap.SP_ComputerIcon))
         
-        show_action = QAction("Mostrar / Ocultar Consola", self)
+        show_action = QAction("Mostrar / ocultar Kalix", self)
         quit_action = QAction("Apagar KALIX", self)
+        self.accion_mascota = QAction("Mostrar mascota", self)
+        self.accion_mascota.setCheckable(True)
+        self.accion_mascota.setChecked(self.mascota.isVisible())
+        self.accion_mascota.toggled.connect(self.establecer_mascota_visible)
         
         startup_action = QAction("Iniciar con Windows", self)
         startup_action.setCheckable(True)
         startup_action.setChecked(self.check_autostart())
+
+        aplausos_action = QAction("Control por aplausos", self)
+        aplausos_action.setCheckable(True)
+        aplausos_action.triggered.connect(self._configurar_aplausos)
         
         show_action.triggered.connect(self.toggle_window)
         quit_action.triggered.connect(self.close_application)
         startup_action.triggered.connect(self.toggle_autostart)
         
         tray_menu = QMenu()
-        tray_menu.addAction(show_action)
+        if not self.modo_isla:
+            tray_menu.addAction(show_action)
+        self.accion_isla = tray_menu.addAction("Mostrar / plegar isla" if self.modo_isla else "Abrir isla de Kalix")
+        self.accion_isla.triggered.connect(self._alternar_isla)
+        if not self.modo_isla:
+            tray_menu.addAction(self.accion_mascota)
         tray_menu.addAction(startup_action)
+        tray_menu.addAction(aplausos_action)
+        tray_menu.aboutToShow.connect(lambda: aplausos_action.setChecked(kalix_aplausos.detector_activo()))
         tray_menu.addSeparator() 
         tray_menu.addAction(quit_action)
         
@@ -1903,11 +2402,29 @@ class KalixWindow(QMainWindow):
         
         self.tray_icon.activated.connect(self.tray_activated)
 
+    def _configurar_aplausos(self, activar):
+        try:
+            kalix_aplausos.configurar_detector(activar)
+        except OSError as error:
+            self.tray_icon.showMessage("Control por aplausos", f"No se pudo cambiar la escucha: {error}")
+            return
+        self.tray_icon.showMessage(
+            "Control por aplausos",
+            "Dos para abrir Kalix · Tres para apagarlo." if activar else "Escucha por aplausos desactivada.",
+        )
+
     def tray_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
             self.toggle_window()
 
     def toggle_window(self):
+        if self.modo_isla:
+            self.isla.show()
+            self.isla.expand(not self.isla.opened)
+            if self.isla.opened:
+                self.isla.raise_()
+                self.isla.activateWindow()
+            return
         if self.isVisible():
             self.hide()
         else:
@@ -1920,8 +2437,11 @@ class KalixWindow(QMainWindow):
         try:
             registry_key = winreg.OpenKey(key, key_path, 0, winreg.KEY_ALL_ACCESS)
             if checked:
-                exe_path = os.path.abspath(sys.argv[0])
-                winreg.SetValueEx(registry_key, "KALIX_Core", 0, winreg.REG_SZ, f'"{exe_path}"')
+                argumentos = [sys.executable]
+                if not getattr(sys, "frozen", False):
+                    argumentos.append(os.path.join(RAIZ_KALIX, "kalix_window.py"))
+                winreg.SetValueEx(registry_key, "KALIX_Core", 0, winreg.REG_SZ,
+                                  subprocess.list2cmdline(argumentos))
             else:
                 winreg.DeleteValue(registry_key, "KALIX_Core")
             winreg.CloseKey(registry_key)
@@ -1969,12 +2489,48 @@ class KalixWindow(QMainWindow):
         el reinicio: si el micrófono o la cámara quedan tomados, el KALIX que
         arranca después no puede escuchar ni ver.
         """
+        if getattr(self, "isla", None) is not None:
+            if self.modo_isla:
+                self.isla.finalizar()
+            else:
+                self.isla.close()
+        if hasattr(self, "espacio"):
+            self.espacio.cerrar()
+        if hasattr(self, "mascota"):
+            self.mascota.close()
         # El tamaño se guarda antes de esconder nada: después, width() y
         # height() ya no dicen la verdad.
         try:
             self._guardar_tamano_ventana()
         except Exception:
             pass
+
+        neural = getattr(self, "neural", None)
+        if neural is not None:
+            neural.running = False
+            try:
+                neural.freno_de_emergencia()
+            except Exception as e:
+                print(f"[KALIX] No pude completar el freno del núcleo al cerrar: {e}")
+
+        motores = (getattr(self, "motor_macros", None),
+                   getattr(getattr(self, "overlay", None), "motor_macros", None),
+                   getattr(neural, "motor_macros", None))
+        # Cortar los tres motores antes de esperar o cerrar otro recurso.
+        for motor in motores:
+            if motor is not None:
+                try:
+                    motor.cancelar_reproduccion()
+                except Exception as e:
+                    print(f"[KALIX] No pude cancelar un motor de macros: {e}")
+        for motor in motores:
+            if motor is not None:
+                try:
+                    motor.esperar_liberacion(timeout=0.5)
+                    if motor.grabando:
+                        motor.detener_escucha()
+                except Exception as e:
+                    print(f"[KALIX] No pude detener un motor de macros: {e}")
 
         # Primero detenemos lo que usa hardware (cámara, micrófono, altavoces)
         # para que Windows no deje esos dispositivos bloqueados tras el cierre.
@@ -1989,7 +2545,7 @@ class KalixWindow(QMainWindow):
                 self.neural.centinela_activo = False
                 self.neural.lector_continuo_activo = False
                 if hasattr(self.neural, 'autopilot'):
-                    self.neural.autopilot.activo = False
+                    self.neural.autopilot.detener()
                 if hasattr(self.neural, 'vision'):
                     self.neural.vision.stop_camera()
                 if hasattr(self.neural, 'voice'):
@@ -2007,26 +2563,57 @@ class KalixWindow(QMainWindow):
                     pass
 
 
-if __name__ == "__main__":
+def main(mostrar=False, animar_entrada=None, escena_inicial=None):
     app = QApplication(sys.argv)
     
     # Previene que la aplicación se cierre al esconder la última ventana (Modo Fantasma)
     app.setQuitOnLastWindowClosed(False) 
+    if animar_entrada is None:
+        animar_entrada = os.environ.pop("KALIX_ENTRADA_APLAUSOS", "") == "1"
     
-    kalix_app = KalixWindow()
+    kalix_app = KalixWindow(modo_isla=True)
+    kalix_app.iniciar_isla(mostrar, animar_entrada=animar_entrada,
+                          esperar_entrada=escena_inicial is not None)
 
-    # "Arrancar minimizado" se guardaba en el Panel de Control y no lo leía
-    # nadie. Minimizado aquí significa Modo Fantasma: sin ventana, con el
-    # icono en la bandeja y el núcleo escuchando -que es para lo que se
-    # pide, arrancar con Windows sin que salte una ventana en la cara-.
-    if not kalix_app.config.get("System", "start_minimized"):
-        kalix_app.show()
-    else:
-        kalix_app.tray_icon.showMessage(
-            "KALIX en Modo Fantasma",
-            "Arranqué minimizado. Doble clic aquí para abrir la consola.",
-            QSystemTrayIcon.MessageIcon.Information,
-            3000,
-        )
+    with kalix_aplausos.recibir("mostrar") as abrir, kalix_aplausos.recibir("apagar") as apagar:
+        def comprobar_aplausos():
+            nonlocal escena_inicial
+            if apagar.esperar():
+                if escena_inicial is not None:
+                    kalix_aplausos._comunicar(escena_inicial[2], enviar=True)
+                    escena_inicial = None
+                kalix_app.apagar_por_aplausos()
+            elif escena_inicial is not None:
+                proceso, lista, entrega = escena_inicial
+                terminada = lista.esperar()
+                estado = proceso.poll()
+                if terminada or estado is not None:
+                    escena_inicial = None
+                    if not terminada and estado:
+                        kalix_app.isla.reproducir_entrada_aplausos(
+                            al_terminar=kalix_app.saludar_por_aplausos)
+                    else:
+                        kalix_app.isla.position()
+                        kalix_app.isla.show()
+                        kalix_app.isla.raise_()
+                        kalix_aplausos._comunicar(entrega, enviar=True)
+                        kalix_app.saludar_por_aplausos()
+            elif abrir.esperar():
+                escena = getattr(kalix_app.isla, "escena_aplausos", None)
+                escena_visible = escena is not None and escena.isVisible()
+                if not kalix_app.isla.isVisible() and not escena_visible:
+                    kalix_app.isla.reproducir_entrada_aplausos(
+                        al_terminar=kalix_app.saludar_por_aplausos)
+                elif kalix_app.isla.isVisible():
+                    kalix_app.isla.show()
+                    kalix_app.isla.expand(True)
+                    kalix_app.isla.raise_()
 
-    sys.exit(app.exec())
+        reloj_aplausos = QTimer(app)
+        reloj_aplausos.timeout.connect(comprobar_aplausos)
+        reloj_aplausos.start(45)
+        return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

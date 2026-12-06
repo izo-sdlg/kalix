@@ -25,7 +25,7 @@ class RouterFalso(LLMRouter):
     solo interesa la lógica de decisión, que es pura.
     """
 
-    def __init__(self, respuestas, disponibles=("gemini", "openrouter", "ollama")):
+    def __init__(self, respuestas, disponibles=("gemini", "openai", "ollama")):
         self.respuestas = respuestas      # proveedor -> texto o excepción
         self.disponibles = set(disponibles)
         self.llamados = []                # a quién se llamó, en orden
@@ -67,28 +67,26 @@ class TestSinCredenciales:
     def test_pasa_al_siguiente(self):
         router = RouterFalso({
             "gemini": SinCredenciales("sin clave", "gemini"),
-            "openrouter": "respondo yo",
+            "openai": "respondo yo",
         })
         assert router.generate("hola", provider="gemini") == "respondo yo"
-        assert router.llamados == ["gemini", "openrouter"]
+        assert router.llamados == ["gemini", "openai"]
 
 
 class TestSinConexion:
-    def test_un_fallo_de_red_en_la_nube_se_salta_el_resto_de_la_nube(self):
+    def test_un_fallo_de_endpoint_prueba_otro_proveedor_de_nube(self):
         """
-        El cambio que más se nota: sin internet, esperar el timeout de
-        OpenRouter para que diga lo mismo que Gemini es tiempo tirado con
-        el usuario delante esperando una respuesta hablada.
+        La caída de Gemini no demuestra que OpenAI esté inaccesible.
         """
         router = RouterFalso({
             "gemini": SinConexion("no hay red", "gemini"),
-            "openrouter": "no debería llegar aquí",
+            "openai": "respondo yo desde otra nube",
             "ollama": "respondo yo, que soy local",
         })
 
-        assert router.generate("hola", provider="gemini") == "respondo yo, que soy local"
-        assert router.llamados == ["gemini", "ollama"]
-        assert "openrouter" not in router.llamados
+        assert router.generate("hola", provider="gemini") == "respondo yo desde otra nube"
+        assert router.llamados == ["gemini", "openai"]
+        assert "ollama" not in router.llamados
 
     def test_que_falle_el_local_no_descarta_la_nube(self):
         """Ollama caído es "no está levantado", no "no hay internet"."""
@@ -108,7 +106,7 @@ class TestLimiteExcedido:
         """
         router = RouterFalso({
             "gemini": LimiteExcedido("cuota agotada", "gemini"),
-            "openrouter": "respondo yo",
+            "openai": "respondo yo",
         })
         assert router.generate("hola", provider="gemini") == "respondo yo"
 
@@ -139,7 +137,7 @@ class TestCuandoNadieResponde:
     def test_lanza_el_ultimo_error_con_su_tipo(self):
         router = RouterFalso({
             "gemini": SinCredenciales("sin clave", "gemini"),
-            "openrouter": SinCredenciales("sin clave", "openrouter"),
+            "openai": SinCredenciales("sin clave", "openai"),
             "ollama": SinConexion("no levantado", "ollama"),
         })
         with pytest.raises(SinConexion):
@@ -156,7 +154,7 @@ class TestCuandoNadieResponde:
             router.generate("hola", provider="gemini")
 
         mensaje = str(fallo.value)
-        assert "gemini" in mensaje and "openrouter" in mensaje and "ollama" in mensaje
+        assert "gemini" in mensaje and "openai" in mensaje and "ollama" in mensaje
         assert router.llamados == []  # ni una sola llamada de red
 
 
@@ -188,64 +186,13 @@ class TestClasificacionDeFallos:
         assert isinstance(fallo, LimiteExcedido)
 
 
-class TestModelosGratuitosDeOpenRouter:
-    """
-    El filtro del botón "Gratuitos" del Panel de Control.
-
-    Nace de que Gemini agotara su cuota gratuita de 20 peticiones al día y
-    hubiera que buscarle a KALIX un segundo cerebro que no cobrara. La
-    lista se lee del catálogo en vivo porque los identificadores caducan.
-    """
-
-    def test_gratuito_es_el_que_cuesta_cero(self):
-        assert LLMRouter._es_gratuito({"pricing": {"prompt": "0", "completion": "0"}})
-
-    def test_de_pago_es_el_que_cobra_algo(self):
-        assert not LLMRouter._es_gratuito(
-            {"pricing": {"prompt": "0", "completion": "0.0000002"}})
-
-    @pytest.mark.parametrize("modelo", [
-        {},                                    # sin bloque de precios
-        {"pricing": {}},                       # vacío
-        {"pricing": {"prompt": "0"}},          # incompleto
-        {"pricing": {"prompt": "gratis", "completion": "0"}},  # no numérico
-    ])
-    def test_ante_la_duda_no_promete_gratis(self, modelo):
-        """
-        Un modelo colado en la lista de gratuitos se descubre en la
-        factura; uno excluido de más, pulsando otra vez. No es simétrico.
-        """
-        assert not LLMRouter._es_gratuito(modelo)
-
-    def test_un_generador_de_musica_no_es_un_cerebro(self):
-        """
-        El caso real que obligó a mirar la modalidad: los modelos lyria de
-        Google declaran prompt y completion a cero -se cobran por segundo
-        de audio- y pasaban el filtro del precio. Elegir uno como cerebro
-        de KALIX falla en la primera pregunta.
-        """
-        lyria = {"pricing": {"prompt": "0", "completion": "0"},
-                 "architecture": {"output_modalities": ["text", "audio"]}}
-        assert LLMRouter._es_gratuito(lyria)          # el precio no lo delata
-        assert not LLMRouter._responde_con_texto(lyria)  # la modalidad sí
-
-    def test_un_modelo_de_texto_pasa(self):
-        assert LLMRouter._responde_con_texto(
-            {"architecture": {"output_modalities": ["text"]}})
-
-    def test_sin_dato_de_modalidad_no_se_descarta_a_ciegas(self):
-        """Un catálogo que deje de traer el campo no puede vaciar la lista."""
-        assert LLMRouter._responde_con_texto({})
-        assert LLMRouter._responde_con_texto({"architecture": {}})
-
-
 class TestRescateAntesDeBajarALocal:
     """
     El salto de nube a local es el más caro de la cadena: se pasa de un
     modelo de decenas de miles de millones de parámetros a uno de tres,
     que obedece la personalidad a medias y se nota en cada frase.
 
-    Y muchos límites son de segundos: los modelos gratuitos de OpenRouter
+    Y muchos límites son de segundos: los modelos gratuitos de OpenAI
     comparten pozo entre todos sus usuarios y contestan "temporarily
     rate-limited upstream, retry shortly". Antes, con Ollama levantado
     -que lo está siempre-, ese 429 pasajero mandaba la pregunta a phi3 sin
@@ -258,10 +205,10 @@ class TestRescateAntesDeBajarALocal:
         class RouterCongestionado(RouterFalso):
             def _despachar(self, provider, prompt, model):
                 self.llamados.append(provider)
-                if provider == "openrouter":
+                if provider == "openai":
                     intentos["n"] += 1
                     if intentos["n"] == 1:
-                        raise LimiteExcedido("pozo compartido", "openrouter")
+                        raise LimiteExcedido("pozo compartido", "openai")
                     return "el modelo grande, a la segunda"
                 if provider == "gemini":
                     raise LimiteExcedido("cuota diaria", "gemini")
@@ -269,14 +216,14 @@ class TestRescateAntesDeBajarALocal:
 
         router = RouterCongestionado({})
         assert router.generate("hola") == "el modelo grande, a la segunda"
-        assert router.ultimo_proveedor == "openrouter"
+        assert router.ultimo_proveedor == "openai"
         assert "ollama" not in router.llamados
 
     def test_si_la_nube_sigue_caida_se_responde_igual_desde_local(self):
         """Callar no es una opción: se intenta el rescate y, si no, phi3."""
         router = RouterFalso({
             "gemini": LimiteExcedido("cuota diaria", "gemini"),
-            "openrouter": LimiteExcedido("pozo compartido", "openrouter"),
+            "openai": LimiteExcedido("pozo compartido", "openai"),
             "ollama": "phi3 al rescate",
         })
         assert router.generate("hola") == "phi3 al rescate"
@@ -289,20 +236,20 @@ class TestRescateAntesDeBajarALocal:
         """
         router = RouterFalso({
             "gemini": LimiteExcedido("cuota", "gemini"),
-            "openrouter": "respondo yo, sin esperas",
+            "openai": "respondo yo, sin esperas",
         })
         assert router.generate("hola") == "respondo yo, sin esperas"
-        assert router.llamados == ["gemini", "openrouter"]
+        assert router.llamados == ["gemini", "openai"]
 
     def test_un_fallo_que_no_es_limite_no_merece_espera(self):
         """Sin clave o caído, reintentar da exactamente lo mismo."""
         router = RouterFalso({
             "gemini": SinCredenciales("sin clave", "gemini"),
-            "openrouter": ErrorProveedor("respuesta rara", "openrouter"),
+            "openai": ErrorProveedor("respuesta rara", "openai"),
             "ollama": "phi3",
         })
         assert router.generate("hola") == "phi3"
-        assert router.llamados == ["gemini", "openrouter", "ollama"]
+        assert router.llamados == ["gemini", "openai", "ollama"]
 
 
 class TestCuarentenaTrasUnLimite:
@@ -353,3 +300,68 @@ class TestCuarentenaTrasUnLimite:
         router = RouterQueSeRecupera({}, disponibles=("gemini", "ollama"))
         assert router.generate("hola") == "gemini recuperado"
         assert router._limitados_hasta == {}
+
+
+class TestProveedoresCLI:
+    def test_cadena_cli_nunca_escala_a_openai_de_pago(self):
+        router = RouterFalso(
+            {
+                "gemini_cli": SinConexion("sin red", "gemini_cli"),
+                "agy_cli": SinConexion("sin red", "agy_cli"),
+                "openai": "NO DEBE LLAMARSE",
+                "ollama": "local al rescate",
+            },
+            disponibles=("gemini_cli", "agy_cli", "openai", "ollama"),
+        )
+        assert router.generate("hola", provider="gemini_cli") == "local al rescate"
+        assert router.llamados == ["gemini_cli", "agy_cli", "ollama"]
+        assert "openai" not in router.llamados
+
+    def test_cancelado_por_usuario_no_dispara_respaldo(self):
+        from llm_router import CanceladoPorUsuario
+
+        router = RouterFalso(
+            {
+                "gemini_cli": CanceladoPorUsuario("cancelado", "gemini_cli"),
+                "agy_cli": "no debe correr",
+                "ollama": "no debe correr",
+            },
+            disponibles=("gemini_cli", "agy_cli", "ollama"),
+        )
+        with pytest.raises(CanceladoPorUsuario):
+            router.generate("hola", provider="gemini_cli")
+        assert router.llamados == ["gemini_cli"]
+
+    def test_memory_top_k_cero_desactiva_recall(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        router = object.__new__(LLMRouter)
+        router.config = SimpleNamespace(get=lambda c, k, d=None: 0 if k == "memory_top_k" else d)
+        router.memory = SimpleNamespace(recall=Mock(return_value="recuerdo"))
+        assert router._cuantos_recuerdos() == 0
+        assert router._enriquecer_con_memoria("hola") == "hola"
+        router.memory.recall.assert_not_called()
+
+    def test_vision_cli_usa_gemini_cli_sin_tocar_openai(self):
+        from unittest.mock import Mock
+
+        router = object.__new__(LLMRouter)
+        router.default_provider = "gemini_cli"
+        router.query_gemini_cli = Mock(return_value="KALIX: Veo tu escritorio.")
+        router.query_openai = Mock(side_effect=AssertionError("No debe usar OpenAI"))
+
+        assert router.query_vision("qué hay", "captura.png") == "Veo tu escritorio."
+        router.query_gemini_cli.assert_called_once_with("qué hay", image_path="captura.png")
+
+    def test_ejecutar_tarea_agente_quita_prefijo_kalix(self):
+        from unittest.mock import Mock
+
+        router = object.__new__(LLMRouter)
+        router.query_agy_cli = Mock(return_value="KALIX: Listo, creé el documento.")
+        cb = lambda t, e: None
+
+        res = router.ejecutar_tarea_agente("haz un word", cwd="C:/tmp", on_progreso=cb)
+        assert res == "Listo, creé el documento."
+        router.query_agy_cli.assert_called_once()
+

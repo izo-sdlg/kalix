@@ -1,8 +1,9 @@
 import os
 import socket
 from dotenv import load_dotenv
+from kalix_paths import data_path
 
-load_dotenv()
+load_dotenv(data_path(".env"))
 
 
 class RetroArchController:

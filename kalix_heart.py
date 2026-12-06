@@ -46,11 +46,11 @@ class SystemMonitor(QThread):
     # ==========================================================
     # 📊 MÉTRICAS
     # ==========================================================
-    def _metricas_rapidas(self):
+    def _metricas_rapidas(self, intervalo_cpu=None):
         """CPU y RAM: baratas, se leen en cada ciclo."""
         memoria = psutil.virtual_memory()
         return {
-            "cpu": psutil.cpu_percent(interval=None),
+            "cpu": psutil.cpu_percent(interval=intervalo_cpu),
             "ram": memoria.percent,
             "ram_usada_gb": round(memoria.used / 1024 ** 3, 1),
             "ram_total_gb": round(memoria.total / 1024 ** 3, 1),
@@ -240,7 +240,9 @@ class SystemMonitor(QThread):
         """Instantánea del sistema en texto, para pedirla por voz."""
         try:
             monitor = SystemMonitor()
-            datos = monitor._metricas_rapidas()
+            # Un reporte puntual puede ser la primera lectura en este hilo.
+            # Un intervalo explícito evita anunciar esa muestra inicial inválida.
+            datos = monitor._metricas_rapidas(intervalo_cpu=0.1)
             datos.update(monitor._metricas_lentas())
 
             lineas = [

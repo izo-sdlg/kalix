@@ -28,9 +28,11 @@ El nivel de seguridad del Panel de Control ajusta la severidad:
 import os
 import re
 import subprocess
+import threading
 import time
 
 import kalix_console  # noqa: F401
+from kalix_confirmaciones import RevisionOrden
 
 
 class TerminalAgent:
@@ -105,6 +107,7 @@ class TerminalAgent:
         self.nivel_seguridad = nivel_seguridad
         self.historial = []
         self._pendiente = None
+        self._bloqueo_pendiente = threading.Lock()
 
     # ==========================================================
     # 🔍 CLASIFICACIÓN DE RIESGO
@@ -125,9 +128,11 @@ class TerminalAgent:
             if re.search(patron, minusculas):
                 return "PROHIBIDO", motivo
 
-        # 2. Encadenar comandos (&&, ||, |, ;) oculta intenciones:
+        # 2. Encadenar comandos (&, &&, ||, |, ; o varias líneas) oculta intenciones:
         #    "dir && del *.*" parecería seguro si solo miráramos el primero.
-        if re.search(r'&&|\|\||;|\|', minusculas):
+        # No intentamos interpretar escapes/comillas de CMD: aun los literales
+        # con estos caracteres requieren revisión y no pasan como consulta.
+        if re.search(r'[&|;\r\n]', minusculas):
             for patron, motivo in self.PATRONES_PELIGROSOS:
                 if re.search(patron, minusculas):
                     return "PELIGROSO", f"{motivo} (dentro de comandos encadenados)"
@@ -138,8 +143,22 @@ class TerminalAgent:
             if re.search(patron, minusculas):
                 return "PELIGROSO", motivo
 
-        # 4. ¿El ejecutable base está en la lista de solo-lectura?
-        base = re.split(r'[\s/\\]', minusculas.lstrip())[0].replace(".exe", "")
+        if re.search(r'[<>^%!()]', texto):
+            return "PELIGROSO", "sintaxis de shell, redirección o expansión que requiere revisión"
+
+        # 4. Separar el ejecutable y sus parámetros. Los nombres simples
+        # entre comillas y la extensión .exe reciben la misma política.
+        partes = re.match(r'^(?:"([^"/\\]+)"|([^\s/\\"]+))(.*)$', texto)
+        if not partes:
+            return "NORMAL", "comando no catalogado"
+        base = (partes.group(1) or partes.group(2)).lower()
+        if base.endswith(".exe"):
+            base = base[:-4]
+        argumentos = re.findall(r'"[^"]*"|\S+', partes.group(3))
+        argumentos = [argumento.strip('"').lower() for argumento in argumentos]
+        riesgo_parametros = self._clasificar_parametros(base, argumentos)
+        if riesgo_parametros is not None:
+            return riesgo_parametros
         if base in self.COMANDOS_SEGUROS:
             return "SEGURO", "comando de solo consulta"
 
@@ -147,6 +166,63 @@ class TerminalAgent:
             return "NORMAL", f"'{base}' puede ejecutar código arbitrario"
 
         return "NORMAL", "comando no catalogado"
+
+    @staticmethod
+    def _clasificar_parametros(base, argumentos):
+        """Solo formas explícitas de consulta de comandos que también modifican."""
+        consulta = ("SEGURO", "comando de solo consulta")
+        if base in ("date", "time"):
+            if argumentos in (["/t"], ["/?"]):
+                return consulta
+            return "PELIGROSO", "cambiar la fecha o la hora del sistema (usa /t para consultar)"
+
+        if base == "chcp":
+            if not argumentos or argumentos == ["/?"]:
+                return consulta
+            return "PELIGROSO", "cambiar la página de códigos de la consola"
+
+        if base == "route":
+            if not argumentos or argumentos == ["/?"]:
+                return consulta
+            if any(a.startswith(("/f", "-f")) for a in argumentos):
+                return "PELIGROSO", "vaciar la tabla de rutas de red"
+            sin_opciones = [a for a in argumentos if a not in
+                            ("/p", "-p", "/4", "-4", "/6", "-6")]
+            if (sin_opciones and sin_opciones[0] == "print" and len(sin_opciones) <= 2
+                    and (len(sin_opciones) == 1 or re.fullmatch(r'[0-9a-f:.?*]+', sin_opciones[1]))):
+                return consulta
+            return "PELIGROSO", "modificar rutas de red o usar parámetros que no son de consulta"
+
+        if base == "arp":
+            if not argumentos or argumentos == ["/?"]:
+                return consulta
+            if any(a.startswith(("-d", "/d", "-s", "/s")) for a in argumentos):
+                return "PELIGROSO", "borrar o añadir entradas de la caché ARP"
+            direccion = r'(?:\d{1,3}\.){3}\d{1,3}'
+            i, objetivos, muestra = 0, 0, False
+            while i < len(argumentos):
+                argumento = argumentos[i]
+                if argumento in ("-a", "-g", "-v"):
+                    muestra = True
+                elif argumento == "-n" and i + 1 < len(argumentos) and re.fullmatch(direccion, argumentos[i + 1]):
+                    i += 1
+                elif re.fullmatch(direccion, argumento) and objetivos == 0:
+                    objetivos += 1
+                else:
+                    return "PELIGROSO", "usar parámetros ARP que no son de consulta"
+                i += 1
+            if muestra:
+                return consulta
+            return "PELIGROSO", "usar parámetros ARP que no son de consulta"
+
+        if base == "ipconfig":
+            if (not argumentos or argumentos == ["/?"]
+                    or all(a in ("/all", "/allcompartments", "/displaydns") for a in argumentos)
+                    or (len(argumentos) == 2 and argumentos[0] in ("/showclassid", "/showclassid6")
+                        and not argumentos[1].startswith(("/", "-")))):
+                return consulta
+            return "PELIGROSO", "modificar DHCP/DNS o usar parámetros de red que no son de consulta"
+        return None
 
     # ==========================================================
     # ▶️ EJECUCIÓN
@@ -181,7 +257,8 @@ class TerminalAgent:
         )
 
         if necesita_confirmacion:
-            self._pendiente = {"comando": comando, "timeout": timeout, "creado": time.time()}
+            with self._bloqueo_pendiente:
+                self._pendiente = {"clave": object(), "comando": comando, "timeout": timeout, "creado": time.time()}
             return "confirmar", (
                 f"Ese comando va a {motivo}:\n\n    {comando}\n\n"
                 "Di 'confirmar comando' si estás seguro."
@@ -189,34 +266,47 @@ class TerminalAgent:
 
         return "ok", self._ejecutar_real(comando, timeout)
 
-    def confirmar(self):
-        """Ejecuta el comando peligroso que estaba esperando confirmación."""
-        if not self._pendiente:
+    def revision_pendiente(self):
+        pendiente = self._pendiente
+        if pendiente is None:
+            return None
+        detalle = f"Carpeta: {self.directorio}\n\n{pendiente['comando']}"
+        return RevisionOrden(pendiente["clave"], "terminal", "Comando de terminal", detalle,
+                             pendiente["creado"] + self.VALIDEZ_CONFIRMACION)
+
+    def _retirar_pendiente(self, esperada):
+        with self._bloqueo_pendiente:
+            if esperada and esperada != self.revision_pendiente():
+                return None
+            pendiente, self._pendiente = self._pendiente, None
+            return pendiente
+
+    def confirmar(self, esperada=None):
+        """Confirma el pendiente, respetando la política de seguridad actual."""
+        pendiente = self._retirar_pendiente(esperada)
+        if not pendiente:
             return "No hay ningún comando pendiente de confirmación."
 
-        if time.time() - self._pendiente["creado"] > self.VALIDEZ_CONFIRMACION:
-            self._pendiente = None
+        if time.time() - pendiente["creado"] > self.VALIDEZ_CONFIRMACION:
             return "Pasó demasiado tiempo desde que lo pediste. Descarté el comando por seguridad."
 
-        pendiente = self._pendiente
-        self._pendiente = None  # se consume: nunca se ejecuta dos veces
-        return self._ejecutar_real(pendiente["comando"], pendiente["timeout"])
+        _, mensaje = self.ejecutar(
+            pendiente["comando"], timeout=pendiente["timeout"], forzar=True)
+        return mensaje
 
-    def cancelar(self):
+    def cancelar(self, esperada=None):
         """Descarta el comando pendiente."""
-        if not self._pendiente:
+        pendiente = self._retirar_pendiente(esperada)
+        if not pendiente:
             return "No hay ningún comando pendiente."
-        comando = self._pendiente["comando"]
-        self._pendiente = None
+        comando = pendiente["comando"]
         return f"Cancelado. No ejecuté: {comando}"
 
     def hay_pendiente(self):
-        if not self._pendiente:
-            return False
-        if time.time() - self._pendiente["creado"] > self.VALIDEZ_CONFIRMACION:
-            self._pendiente = None
-            return False
-        return True
+        with self._bloqueo_pendiente:
+            if self._pendiente and time.time() - self._pendiente["creado"] > self.VALIDEZ_CONFIRMACION:
+                self._pendiente = None
+            return self._pendiente is not None
 
     def _ejecutar_real(self, comando, timeout=None):
         """Lanza el comando de verdad y devuelve su salida ya formateada."""
@@ -271,7 +361,8 @@ class TerminalAgent:
     def cambiar_directorio(self, ruta):
         """Cambia el directorio de trabajo del agente."""
         try:
-            destino = os.path.abspath(os.path.expanduser(ruta.strip().strip('"')))
+            ruta_limpia = os.path.expanduser(ruta.strip().strip('"'))
+            destino = os.path.abspath(os.path.join(self.directorio, ruta_limpia))
             if not os.path.isdir(destino):
                 return f"La carpeta '{ruta}' no existe."
             self.directorio = destino

@@ -187,12 +187,18 @@ class NativeUI:
             return f"No pude {descripcion.rstrip('a')}r esa ventana: {e}"
 
     def minimizar_ventana(self, consulta):
+        if not self.disponible:
+            return "El control de ventanas no está disponible (falta pywin32)."
         return self._accion_sobre_ventana(consulta, win32con.SW_MINIMIZE, "minimizada")
 
     def maximizar_ventana(self, consulta):
+        if not self.disponible:
+            return "El control de ventanas no está disponible (falta pywin32)."
         return self._accion_sobre_ventana(consulta, win32con.SW_MAXIMIZE, "maximizada")
 
     def restaurar_ventana(self, consulta):
+        if not self.disponible:
+            return "El control de ventanas no está disponible (falta pywin32)."
         return self._accion_sobre_ventana(consulta, win32con.SW_RESTORE, "restaurada")
 
     def cerrar_ventana(self, consulta):
@@ -260,11 +266,10 @@ class NativeUI:
         alto_util = alto_pantalla - 48
 
         resultado_izq = self.mover_ventana(consulta_izquierda, 0, 0, mitad, alto_util)
-        resultado_der = self.mover_ventana(consulta_derecha, mitad, 0, mitad, alto_util)
-
-        if "No encontré" in resultado_izq:
+        if not resultado_izq.startswith("Ventana '"):
             return resultado_izq
-        if "No encontré" in resultado_der:
+        resultado_der = self.mover_ventana(consulta_derecha, mitad, 0, mitad, alto_util)
+        if not resultado_der.startswith("Ventana '"):
             return resultado_der
         return "Pantalla dividida: las dos ventanas están lado a lado."
 

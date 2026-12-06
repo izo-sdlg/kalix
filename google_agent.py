@@ -4,12 +4,15 @@ import os.path
 import webbrowser  # <--- NUEVA LÍNEA: Para abrir pestañas del navegador
 from email.message import EmailMessage
 
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 
 import kalix_console  # noqa: F401
+from kalix_paths import data_path
 
 # Permisos requeridos.
 # FASE 3.4: se añadieron los de Gmail para la mensajería unificada.
@@ -28,9 +31,9 @@ class GoogleAgent:
     Maneja autenticación OAuth 2.0 y operaciones con Google Calendar,
     Google Drive y Gmail.
     """
-    def __init__(self, creds_file="credentials.json", token_file="token.json"):
-        self.creds_file = creds_file
-        self.token_file = token_file
+    def __init__(self, creds_file=None, token_file=None):
+        self.creds_file = creds_file if creds_file is not None else data_path("credentials.json")
+        self.token_file = token_file if token_file is not None else data_path("token.json")
         self.creds = None
         self.calendar_service = None
         self.drive_service = None
@@ -213,7 +216,10 @@ class GoogleAgent:
                 # Formatear la fecha/hora de forma legible
                 try:
                     dt = datetime.datetime.fromisoformat(start.replace('Z', '+00:00'))
-                    hora_fmt = dt.strftime("%A %d a las %I:%M %p")
+                    if 'dateTime' in event['start']:
+                        hora_fmt = dt.astimezone().strftime("%A %d a las %I:%M %p")
+                    else:
+                        hora_fmt = dt.strftime("%A %d") + ", todo el día"
                 except (ValueError, AttributeError):
                     # except desnudo, no: se tragaba también el Ctrl+C y el
                     # SystemExit del apagado de KALIX.
@@ -278,7 +284,8 @@ class GoogleAgent:
 
         try:
             # Query en sintaxis de Google Drive API
-            q_str = f"name contains '{query_name}' and trashed = false"
+            nombre_escapado = query_name.replace("\\", "\\\\").replace("'", "\\'")
+            q_str = f"name contains '{nombre_escapado}' and trashed = false"
             
             results = self.drive_service.files().list(
                 q=q_str,
@@ -328,6 +335,40 @@ class GoogleAgent:
             return remitente.split("<")[1].rstrip(">")
         return remitente
 
+    def _remitente_y_asunto(self, detalle):
+        remitente = self._limpiar_remitente(self._extraer_cabecera(detalle, "From"))
+        asunto = self._extraer_cabecera(detalle, "Subject")
+        return remitente or "Remitente desconocido", asunto or "(sin asunto)"
+
+    def correos_recientes(self, max_results=5):
+        """Cabeceras de INBOX en el orden de Gmail. None indica que falta autorización."""
+        if not self.gmail_service or self.requiere_autorizacion:
+            return None
+        # Cada hilo necesita su propio transporte HTTP. El de voz puede estar en uso.
+        try:
+            with build("gmail", "v1", credentials=self.creds) as servicio:
+                mensajes = servicio.users().messages()
+                pagina = mensajes.list(userId="me", labelIds=["INBOX"], maxResults=max_results).execute()
+                filas = []
+                for referencia in pagina.get("messages", []):
+                    try:
+                        detalle = mensajes.get(userId="me", id=referencia["id"], format="metadata",
+                                               metadataHeaders=["From", "Subject"]).execute()
+                    except HttpError as exc:
+                        if exc.resp.status == 404:  # Eliminado desde que se obtuvo la lista.
+                            continue
+                        raise
+                    filas.append(self._remitente_y_asunto(detalle))
+                return filas
+        except RefreshError as exc:
+            if exc.retryable:
+                raise
+            return None
+        except HttpError as exc:
+            if exc.resp.status == 401:
+                return None
+            raise
+
     def leer_correos_no_leidos(self, max_results=5):
         """
         Devuelve un resumen de los correos sin leer de la bandeja principal.
@@ -340,7 +381,7 @@ class GoogleAgent:
         try:
             resultado = self.gmail_service.users().messages().list(
                 userId="me",
-                q="is:unread category:primary",
+                q="in:inbox is:unread category:primary",
                 maxResults=max_results,
             ).execute()
 
@@ -348,7 +389,9 @@ class GoogleAgent:
             if not mensajes:
                 return "No tienes correos sin leer en tu bandeja principal."
 
-            lineas = [f"Tienes {len(mensajes)} correos sin leer:"]
+            cantidad = len(mensajes)
+            etiqueta = "correo" if cantidad == 1 else "correos"
+            lineas = [f"Te muestro {cantidad} {etiqueta} sin leer de tu bandeja principal:"]
             for referencia in mensajes:
                 detalle = self.gmail_service.users().messages().get(
                     userId="me",
@@ -357,9 +400,11 @@ class GoogleAgent:
                     metadataHeaders=["From", "Subject"],
                 ).execute()
 
-                remitente = self._limpiar_remitente(self._extraer_cabecera(detalle, "From"))
-                asunto = self._extraer_cabecera(detalle, "Subject") or "(sin asunto)"
+                remitente, asunto = self._remitente_y_asunto(detalle)
                 lineas.append(f"• De {remitente}: {asunto}")
+
+            if resultado.get("nextPageToken"):
+                lineas.append("Hay más correos sin leer; este es un resumen.")
 
             return "\n".join(lineas)
 
@@ -389,8 +434,7 @@ class GoogleAgent:
                     metadataHeaders=["From", "Subject", "Date"],
                 ).execute()
 
-                remitente = self._limpiar_remitente(self._extraer_cabecera(detalle, "From"))
-                asunto = self._extraer_cabecera(detalle, "Subject") or "(sin asunto)"
+                remitente, asunto = self._remitente_y_asunto(detalle)
                 lineas.append(f"• De {remitente}: {asunto}")
 
             return "\n".join(lineas)

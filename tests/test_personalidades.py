@@ -47,11 +47,13 @@ class RouterSinRed(LLMRouter):
         self.client_gemini = None
         self.default_model = "gemini-2.5-flash"
         self.memory = None  # _enriquecer_con_memoria lo tolera y sigue
-        self.openrouter_key = "sk-falsa"
-        self.openrouter_model = "anthropic/claude-3.5-sonnet"
+        self.openai_key = "sk-falsa"
+        self.openai_model = "gpt-6-luna"
         self.ollama_model = "phi3:latest"
         self.ollama_url = "http://localhost:11434"
-        self._historial_openrouter = []
+        self._historial_openai = []
+        import threading
+        self._openai_lock = threading.RLock()
         self.ultimo_proveedor = None
         self._limitados_hasta = {}
         self.personalidad_nombre, self.personalidad = self._cargar_personalidad()
@@ -236,7 +238,7 @@ class TestRouterLaLee:
 
 
 class TestLlegaAlProveedor:
-    def test_openrouter_manda_la_elegida_como_mensaje_system(self, monkeypatch):
+    def test_openai_manda_la_elegida_como_mensaje_system(self, monkeypatch):
         router = RouterSinRed(ConfigFalsa(personalidad="tecnica"))
         capturado = {}
 
@@ -245,18 +247,16 @@ class TestLlegaAlProveedor:
 
             @staticmethod
             def json():
-                return {"choices": [{"message": {"content": "ok"}}]}
+                return {"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]}
 
         def post_falso(url, headers=None, json=None, timeout=None):
             capturado.update(json)
             return RespuestaFalsa()
 
         monkeypatch.setattr("llm_router.requests.post", post_falso)
-        router.query_openrouter("hola")
+        router.query_openai("hola")
 
-        system = capturado["messages"][0]
-        assert system["role"] == "system"
-        assert system["content"] == personalidades.construir("tecnica")
+        assert capturado["instructions"] == personalidades.construir("tecnica")
 
     def test_ollama_manda_la_elegida_en_el_campo_system(self, monkeypatch):
         router = RouterSinRed(ConfigFalsa(personalidad="cercana"))
@@ -289,7 +289,7 @@ class TestQuienContestoDeVerdad:
     """
 
     #: La máquina del Arquitecto: Gemini de nube y Ollama en local, sin
-    #: clave de OpenRouter. Es la combinación en la que el respaldo pasa
+    #: clave de OpenAI. Es la combinación en la que el respaldo pasa
     #: de un modelo grande a uno pequeño de golpe.
     COMO_LA_MAQUINA_REAL = {"gemini", "ollama"}
 

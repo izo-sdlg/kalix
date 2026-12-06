@@ -71,11 +71,11 @@ class TestQueDice:
 
     def test_de_nube_a_nube_no_menciona_la_personalidad(self, kalix):
         """
-        OpenRouter sirve modelos grandes: el tono se respeta igual. Meter
+        OpenAI sirve modelos grandes: el tono se respeta igual. Meter
         aquí la advertencia de "se notará menos" sería mentir.
         """
-        aviso = kalix._aviso_de_cerebro("gemini", "openrouter")
-        assert "OpenRouter" in aviso
+        aviso = kalix._aviso_de_cerebro("gemini", "openai")
+        assert "OpenAI" in aviso
         assert "personalidad" not in aviso
 
 
@@ -97,6 +97,6 @@ class TestLaVuelta:
         assert kalix._aviso_de_cerebro("gemini", "gemini") == ""
 
     def test_un_respaldo_distinto_si_vuelve_a_avisar(self, kalix):
-        """Caer a OpenRouter y luego a local son dos noticias distintas."""
-        assert kalix._aviso_de_cerebro("gemini", "openrouter")
+        """Caer a OpenAI y luego a local son dos noticias distintas."""
+        assert kalix._aviso_de_cerebro("gemini", "openai")
         assert kalix._aviso_de_cerebro("gemini", "ollama")

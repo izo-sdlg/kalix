@@ -108,6 +108,29 @@ class TestPuertaDelPensando:
 
 
 class TestElTurnoCaduca:
+    def test_listen_ya_callo_pero_la_pregunta_invalida_el_turno_anterior(self, kalix):
+        from voice_engine import TextoEscuchado
+        with kalix._pensando_con_ia() as turno:
+            kalix.voice.is_speaking = False
+            comando = kalix.encolar(TextoEscuchado("quién fue Marie Curie", interrumpio=True))
+            assert comando is not None
+            assert not kalix._turno_vigente(turno)
+
+    def test_el_corte_ya_ejecutado_por_listen_no_acaba_como_comando(self, kalix):
+        from voice_engine import TextoEscuchado
+        kalix.voice.is_speaking = False
+        antes = kalix._turno
+        assert kalix.encolar(TextoEscuchado("para", interrumpio=True)) is None
+        assert kalix._turno > antes
+        assert kalix._cola.qsize() == 0
+
+    def test_el_texto_manual_no_hereda_metadatos_del_microfono(self, kalix):
+        from voice_engine import TextoEscuchado
+        kalix.pensando = True
+        antes = kalix._turno
+        assert kalix.encolar(TextoEscuchado("qué hora es", interrumpio=True), origen="texto") is not None
+        assert kalix._turno == antes
+
     """
     Una respuesta que llega tarde ya no interesa.
 

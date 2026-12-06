@@ -461,7 +461,7 @@ def avisos_previos(voz):
 # ======================================================================
 # FC — FALSOS COMANDOS
 # ======================================================================
-def modo_falsos(args, voz, escucha):
+def modo_falsos(args, voz, escucha, esperar_inicio=True):
     frases = FRASES_LARGAS[:args.frases]
 
     print("=" * 68)
@@ -473,12 +473,15 @@ def modo_falsos(args, voz, escucha):
     print("  micrófono en los próximos minutos será, por definición, KALIX")
     print("  oyéndose a sí mismo.")
     print()
-    input("  Enter cuando estés listo (y luego, silencio)... ")
+    if esperar_inicio:
+        input("  Enter cuando estés listo (y luego, silencio)... ")
     print()
 
     tramos = []
     try:
         for numero, frase in enumerate(frases, 1):
+            if getattr(args, "cancelado", False):
+                break
             print(f"  [{numero}/{len(frases)}] hablando "
                   f"({len(frase)} caracteres)...", end=" ", flush=True)
 
@@ -570,9 +573,11 @@ def resumen_falsos(tramos):
 # ======================================================================
 # TIE / TBI — INTERRUPCIÓN
 # ======================================================================
-def modo_interrupcion(args, voz, escucha, juez=igual_para_kalix):
+def modo_interrupcion(args, voz, escucha, juez=igual_para_kalix,
+                      esperar_inicio=True, al_guiar=None):
     print("=" * 68)
-    print("TIE / TBI — INTERRUMPIRLE MIENTRAS HABLA")
+    print("PREGUNTAS EN GRACIA" if getattr(args, "en_gracia", False)
+          else "TIE / TBI — INTERRUMPIRLE MIENTRAS HABLA")
     print("=" * 68)
     print(f"{args.intentos} rondas. En cada una KALIX empieza a hablar y, a")
     print("los pocos segundos, te pido que le cortes con una frase.")
@@ -580,14 +585,15 @@ def modo_interrupcion(args, voz, escucha, juez=igual_para_kalix):
     print("  Dilo como se lo dirías de verdad: mismo sitio, mismo tono,")
     print("  sin gritar. Gritar mide otra cosa.")
     print()
-    input("  Enter cuando estés listo... ")
+    if esperar_inicio:
+        input("  Enter cuando estés listo... ")
     print()
 
     # Orden fijo por defecto para poder comparar dos sesiones frase a
     # frase. Con --semilla se baraja: hace falta para separar "la ronda 2
     # es lenta" de "esa frase concreta es lenta", que con el orden fijo son
     # indistinguibles.
-    guion = list(INTENTOS_DE_CORTE)
+    guion = list(getattr(args, "guion_interrupcion", None) or INTENTOS_DE_CORTE)
     if args.semilla is not None:
         random.Random(args.semilla).shuffle(guion)
         print(f"  (orden barajado con semilla {args.semilla})\n")
@@ -595,9 +601,14 @@ def modo_interrupcion(args, voz, escucha, juez=igual_para_kalix):
     rondas = []
     try:
         for numero in range(1, args.intentos + 1):
+            if getattr(args, "cancelado", False):
+                break
             tipo, orden = guion[(numero - 1) % len(guion)]
+            opciones = {"al_guiar": al_guiar} if al_guiar is not None else {}
+            if getattr(args, "en_gracia", False):
+                opciones["en_gracia"] = True
             rondas.append(_una_ronda(numero, args.intentos, tipo, orden,
-                                     voz, escucha, juez))
+                                     voz, escucha, juez, **opciones))
     except KeyboardInterrupt:
         print("\n  (cortado)\n")
         voz.stop_audio()
@@ -605,7 +616,8 @@ def modo_interrupcion(args, voz, escucha, juez=igual_para_kalix):
     return rondas
 
 
-def _una_ronda(numero, total, tipo, orden, voz, escucha, juez=igual_para_kalix):
+def _una_ronda(numero, total, tipo, orden, voz, escucha, juez=igual_para_kalix,
+               al_guiar=None, en_gracia=False):
     """
     Una interrupción: KALIX arranca, tú le cortas, se mira si funcionó.
 
@@ -615,21 +627,33 @@ def _una_ronda(numero, total, tipo, orden, voz, escucha, juez=igual_para_kalix):
     corte funcionó, y no hace falta que esta herramienta corte nada.
     """
     print(f"  [{numero}/{total}] KALIX habla...", end=" ", flush=True)
+    if al_guiar:
+        al_guiar("hablando", numero, total, orden)
 
     hilo = threading.Thread(target=voz.speak_blocking,
-                            args=(FRASE_PARA_CORTAR,), daemon=True)
+                            args=("La respuesta acaba aquí. Cuando termine, espera el aviso para hablar."
+                                  if en_gracia else FRASE_PARA_CORTAR,), daemon=True)
     hilo.start()
 
     # A esperar a que suene DE VERDAD: entre el encargo y el primer
     # sonido está la generación del MP3, que depende de la red.
     plazo = time.time() + 20
-    while not voz.is_speaking and time.time() < plazo:
+    while not getattr(voz, "is_playing", voz.is_speaking) and time.time() < plazo:
+        if not hilo.is_alive():
+            break
         time.sleep(0.05)
-    time.sleep(SEGUNDOS_ANTES_DE_CORTAR)
+    if en_gracia:
+        hilo.join(timeout=20.)
+        if hilo.is_alive():
+            raise RuntimeError("La voz no terminó para medir gracia")
+    else:
+        time.sleep(SEGUNDOS_ANTES_DE_CORTAR)
 
     print(f"\n      >>> AHORA, dile:  «{orden}»")
     t_peticion = time.time()
     cortes_antes = voz._corte_id
+    if al_guiar:
+        al_guiar("pedir", numero, total, orden)
 
     # ¿Estaba el micrófono libre justo cuando se te pidió que hablaras? Si
     # no, le hablaste a un KALIX que no podía atenderte, y el retraso no es
@@ -656,7 +680,14 @@ def _una_ronda(numero, total, tipo, orden, voz, escucha, juez=igual_para_kalix):
     # Lo que llegó desde que se pidió el corte. La captura aparece un
     # pelo DESPUÉS del corte -listen() calla primero y devuelve
     # después-, así que se mira con margen.
-    capturas = escucha.entre(t_peticion, t_fin + 2.0)
+    limite_texto = t_fin + (12.0 if en_gracia or getattr(voz, "stt_duplex_crudo_experimental", False) else 2.0)
+    capturas = escucha.entre(t_peticion, limite_texto)
+    if (getattr(voz, "stt_duplex_crudo_experimental", False) and corto) or en_gracia:
+        # El corte precede a la relectura: no confundir su retorno pendiente
+        # con una orden perdida ni iniciar otra ronda sobre esa lectura.
+        while not capturas and time.time() < limite_texto:
+            time.sleep(.05)
+            capturas = escucha.entre(t_peticion, limite_texto)
     oido = capturas[0] if capturas else None
     bien_transcrito = bool(oido and juez(oido.texto, orden))
     latencia = (oido.t - t_peticion) if oido else None
@@ -669,7 +700,9 @@ def _una_ronda(numero, total, tipo, orden, voz, escucha, juez=igual_para_kalix):
     tardo_en_entenderte = ((oido.t - t_empezo_a_oir)
                            if t_empezo_a_oir is not None else None)
 
-    if not corto:
+    if en_gracia:
+        print("      atendió" if bien_transcrito else f"      oyó {oido.texto!r}" if oido else "      no llegó texto")
+    elif not corto:
         print("      NO CORTÓ" + (f"  (aunque oyó {oido.texto!r})"
                                   if oido else ""))
     elif bien_transcrito:
@@ -690,6 +723,8 @@ def _una_ronda(numero, total, tipo, orden, voz, escucha, juez=igual_para_kalix):
               f"cuando te lo pedí")
     print()
 
+    if al_guiar:
+        al_guiar("terminado", numero, total, orden)
     return {
         "tipo": tipo,
         "orden": orden,
@@ -700,6 +735,8 @@ def _una_ronda(numero, total, tipo, orden, voz, escucha, juez=igual_para_kalix):
         "oirte": tardo_en_oirte,
         "entenderte": tardo_en_entenderte,
         "ocupado_desde": ocupado_desde,
+        "en_gracia": en_gracia,
+        "latencia_corte": (getattr(voz, "ultimo_corte_sonda", t_fin) - t_peticion) if corto else None,
     }
 
 
@@ -707,6 +744,10 @@ def resumen_interrupcion(rondas, con_segunda_pasada=True):
     if not rondas:
         print("No se midió nada.")
         return None
+    if all(r.get("en_gracia") for r in rondas):
+        correctas = sum(bool(r["bien"]) for r in rondas)
+        print(f"Preguntas después de voz: {correctas}/{len(rondas)} textos correctos")
+        return {"en_gracia": True, "correctas": correctas, "intentos": len(rondas)}
 
     print("-" * 68)
     print(f"{'tipo':8} {'lo que dijiste':20} {'cortó':>6} {'bien':>6}   qué oyó")
@@ -751,7 +792,7 @@ def resumen_interrupcion(rondas, con_segunda_pasada=True):
 
     latencias = [r["latencia"] for r in rondas if r["latencia"] is not None]
     if latencias:
-        print(f"     tardó en callarse:  {sum(latencias)/len(latencias):.1f} s "
+        print(f"     texto devuelto en: {sum(latencias)/len(latencias):.1f} s "
               f"de media (incluye tu tiempo de reacción)")
 
     # Partido en dos, que es donde se ve el problema. "En oírte" es la

@@ -9,9 +9,12 @@ import re
 import uuid  # <--- NUEVO: Para generar nombres de archivo únicos
 import threading # NUEVO: Para evitar colisiones de voz
 import glob      # NUEVO: Para encontrar archivos basura
+from concurrent.futures import CancelledError
 
 import wake_word  # FASE 8.5: palabra de activación en local
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
+from kalix_paths import data_path
+from voz_local import DANIELA
 
 
 # =====================================================================
@@ -98,7 +101,41 @@ def _duracion_de(audio):
         return 0.0
 
 
+class TextoEscuchado(str):
+    """Texto compatible con str que conserva si la captura interrumpió voz.
+
+    listen calla antes de devolver. Sin esta evidencia, el despachador ve
+    is_speaking=False y puede olvidar invalidar la respuesta anterior.
+    """
+    def __new__(cls, texto, interrumpio=False):
+        instancia = super().__new__(cls, texto)
+        instancia.interrumpio = bool(interrumpio)
+        return instancia
+
+
+class TranscripcionWhisper(str):
+    def __new__(cls, texto, confianza=None):
+        instancia = super().__new__(cls, texto)
+        instancia.confianza = confianza
+        return instancia
+
+
 class VoiceEngine:
+    # El producto conserva pygame. Las sondas pueden inyectar una salida
+    # duplex que comparte reloj y referencia con el micrófono.
+    salida_audio = None
+    al_interrumpir_palabra = None
+    aviso_de_voz = None
+    voz_respaldo_activa = False
+
+    def _salida_de_audio(self):
+        return self.salida_audio if self.salida_audio is not None else pygame.mixer.music
+
+    TIMEOUT_RECONOCIMIENTO = 10.0
+    TTS_ESPERA_INICIAL = 1.25
+    TTS_ESPERA_ENTRE_BLOQUES = 2.0
+    TTS_PAUSA_TRAS_FALLO = 120.0
+    _tts_reintentar_desde = 0.0
     # Filtro anti-eco: mientras KALIX habla, el micrófono capta el audio de
     # sus propios parlantes. Estas constantes controlan qué tan agresivo es
     # el filtro para no confundir ese eco con un comando nuevo, sin dejar de
@@ -165,6 +202,7 @@ class VoiceEngine:
     # Catálogo de voces neuronales en español (Microsoft Edge TTS).
     # Se usa como respaldo offline del listado en vivo de listar_voces().
     VOCES_ES = [
+        DANIELA,
         "es-MX-DaliaNeural",     # México, femenina (por defecto)
         "es-MX-JorgeNeural",     # México, masculina
         "es-ES-ElviraNeural",    # España, femenina
@@ -191,7 +229,7 @@ class VoiceEngine:
         estar quemados en el código.
         """
         # 🧹 BARRIDO DE INICIO: Borra cualquier archivo MP3 huérfano de sesiones anteriores
-        for archivo in glob.glob("kalix_temp_*.mp3"):
+        for archivo in glob.glob(data_path("kalix_temp_*.mp3")):
             try: os.remove(archivo)
             except OSError: pass
 
@@ -206,6 +244,8 @@ class VoiceEngine:
         self.current_audio_file = ""
 
         self.recognizer = sr.Recognizer()
+        self.recognizer.operation_timeout = self.TIMEOUT_RECONOCIMIENTO
+        self._escucha_cancelada = threading.Event()
         self.microphone = sr.Microphone()
 
         # FASE 8.4: reconocimiento en local. El modelo se carga la primera
@@ -215,6 +255,8 @@ class VoiceEngine:
         self.whisper_computo = "int8"
         self._whisper = None
         self._whisper_lock = threading.Lock()
+        self._whisper_config_lock = threading.Lock()
+        self._whisper_generacion = 0
         self._whisper_roto = False  # si falla una vez, no se reintenta en bucle
 
         # FASE 8.5: puerta de la palabra de activación. Apagada por defecto:
@@ -222,12 +264,15 @@ class VoiceEngine:
         # usuario, no una actualización.
         self.palabra_clave_activa = False
         self._detector_palabra = None
+        self._palabra_por_texto = False
+        self._palabra_hasta = 0.0
 
         # Aplicamos las preferencias del usuario (si las hay)
         if config is not None:
             self.aplicar_config(config)
 
         self.is_speaking = False
+        self.is_playing = False  # solo True entre play() y el fin de reproducción
         self.last_speech_text = ""
         self.speech_start_time = 0
         self.speech_end_time = 0
@@ -263,6 +308,14 @@ class VoiceEngine:
         
         # 🔒 EL CANDADO: Evita que dos voces se superpongan
         self._audio_lock = threading.Lock()
+        self._tts_state_lock = threading.Lock()
+        self._tts_future = None
+        self._cerrado = False
+
+        from audio_duplex_config import opciones_para_producto
+        opciones_duplex = opciones_para_producto(config)
+        if opciones_duplex:
+            self.activar_duplex_experimental(**opciones_duplex)
 
         # FIX #14: antes, cada speak_blocking() llamaba asyncio.run(...), que crea
         # Y DESTRUYE un event loop nuevo en cada frase. Es costoso y puede chocar con
@@ -270,8 +323,19 @@ class VoiceEngine:
         # para siempre en su propio hilo daemon, y le mandamos las corutinas con
         # run_coroutine_threadsafe() -- se reutiliza en cada llamada.
         self._tts_loop = asyncio.new_event_loop()
-        self._tts_loop_thread = threading.Thread(target=self._tts_loop.run_forever, daemon=True)
+        self._tts_loop_thread = threading.Thread(target=self._ejecutar_loop_tts, daemon=True)
         self._tts_loop_thread.start()
+        if self.habilitada and self.voz_neuronal == DANIELA:
+            threading.Thread(target=self._preparar_daniela, daemon=True).start()
+
+    @staticmethod
+    def _preparar_daniela():
+        from voz_local import preparar_daniela
+
+        try:
+            preparar_daniela()
+        except Exception as error:
+            print(f"[VOZ] No pude preparar Daniela ({type(error).__name__}).")
 
     # ==========================================================
     # ⚙️ CONFIGURACIÓN EN CALIENTE (FASE 3)
@@ -313,16 +377,43 @@ class VoiceEngine:
             modelo = config.get("Voice", "whisper_modelo") or "small"
             computo = config.get("Voice", "whisper_computo") or "int8"
 
-            if (modelo, computo) != (self.whisper_modelo, self.whisper_computo):
-                self._whisper = None
-                self._whisper_roto = False
-            self.motor_stt = motor
-            self.whisper_modelo = modelo
-            self.whisper_computo = computo
+            # Este lock solo protege preferencias/publicación, nunca la
+            # descarga: guardar ajustes no espera a que termine la carga.
+            with self._whisper_config_lock:
+                if (modelo, computo) != (self.whisper_modelo, self.whisper_computo):
+                    self._whisper_generacion += 1
+                    self._whisper = None
+                    self._whisper_roto = False
+                self.motor_stt = motor
+                self.whisper_modelo = modelo
+                self.whisper_computo = computo
 
             self._aplicar_palabra_clave(config)
         except Exception as e:
             print(f"[VOICE ENGINE] ⚠️ No pude aplicar la configuración de voz: {e}")
+
+    def activar_duplex_experimental(self, biblioteca, stt_pareado=True, directorio_registro=None):
+        """Activación antes de escuchar; un dueño para salida, STT y orbe."""
+        import sys
+        from pathlib import Path
+        if self.salida_audio is not None:
+            raise RuntimeError("Ya hay un dueño duplex de audio")
+        sys.path.insert(0, str(Path(biblioteca).resolve()))
+        from audio_duplex_aislado import AudioDuplexAislado
+        from audio_duplex_experimental import FuenteDuplex
+        opciones = {"indice_microfono": self.mic_index}
+        if directorio_registro is not None:
+            if Path(directorio_registro).exists():
+                raise ValueError("La carpeta de audio ya existe")
+            opciones["directorio_registro"] = directorio_registro
+        motor = AudioDuplexAislado(**opciones)
+        self.salida_audio = motor
+        self.microphone = FuenteDuplex(motor)
+        self.stt_duplex_crudo_experimental = bool(stt_pareado)
+        self.UMBRAL_MULTIPLICADOR_HABLANDO = 1.
+        self.SEGUNDOS_DE_FRASE_HABLANDO = self.SEGUNDOS_DE_FRASE_NORMAL
+        pygame.mixer.quit()
+        print("[VOZ] Anti-eco continuo: audio aislado, entrada residual y STT pareado.")
 
     def seleccionar_microfono(self, indice):
         """
@@ -330,6 +421,12 @@ class VoiceEngine:
         Si el índice ya no existe (desconectaste el micro), se vuelve al default
         en vez de dejar a KALIX sordo.
         """
+        if self.salida_audio is not None:
+            solicitado = None if indice is None or indice < 0 else indice
+            if solicitado != self.mic_index:
+                print("[VOZ] Con AEC experimental, el nuevo micrófono se aplicará al reiniciar.")
+                return False
+            return True
         try:
             if indice is None or indice < 0:
                 self.microphone = sr.Microphone()
@@ -518,15 +615,20 @@ class VoiceEngine:
             plazo = time.time() + (espera_maxima
                                    if espera_maxima is not None
                                    else self.SEGUNDOS_ESPERANDO_A_SONAR)
-            while not self.is_speaking and time.time() < plazo:
+            while not self.is_playing and hilo.is_alive() and time.time() < plazo:
                 time.sleep(0.05)
 
-            while self.is_speaking:
+            while self.is_playing:
                 try:
                     trozo = fuente.stream.read(fuente.CHUNK)
                 except Exception:
                     break
+                if not self.is_playing:
+                    break  # el último read pudo cruzar el fin de la frase
                 niveles.append(audioop.rms(trozo, ancho))
+
+            if not niveles and hilo.is_alive():
+                self.stop_audio()
 
             hilo.join(timeout=5)
 
@@ -604,56 +706,87 @@ class VoiceEngine:
         entero = int(valor)
         return f"+{entero}%" if entero >= 0 else f"{entero}%"
 
-    def _nuevo_communicate(self, text, por_palabra=True):
+    def _nuevo_communicate(self, text, opciones_voz=None):
         """
         Crea el generador de voz. `boundary="WordBoundary"` es lo que hace que
         el servicio nos mande un evento por CADA PALABRA en vez de uno por
         frase (que es el valor por defecto). Sin eso no hay karaoke posible.
         """
-        opciones = dict(
-            rate=self._formato_porcentaje(self.tts_rate),
-            volume=self._formato_porcentaje(self.tts_volume),
-        )
-        if por_palabra:
-            opciones["boundary"] = "WordBoundary"
-        return edge_tts.Communicate(text, self.voz_neuronal, **opciones)
+        voz, rate, volume = opciones_voz or (
+            self.voz_neuronal, self.tts_rate, self.tts_volume)
+        return edge_tts.Communicate(
+            text, voz, rate=self._formato_porcentaje(rate),
+            volume=self._formato_porcentaje(volume), boundary="WordBoundary")
 
-    async def _generate_audio(self, text, filepath):
-        """
-        Genera el MP3 y, de paso, se queda con el momento exacto en que suena
-        cada palabra. Devuelve [{texto, inicio_ms, duracion_ms}, ...].
+    async def _generate_audio(self, text, filepath, opciones_voz=None):
+        """Genera el audio y sus marcas de palabra, con respaldo local rápido."""
+        from voz_local import generar_audio_local, generar_daniela
 
-        Se usa stream() en vez de save() porque save() tira los metadatos:
-        escribe solo el audio. Aquí escribimos nosotros los trozos de audio y
-        vamos apuntando los WordBoundary que llegan intercalados.
+        voz, rate, volume = opciones_voz or (self.voz_neuronal, self.tts_rate, self.tts_volume)
+        if voz == DANIELA:
+            try:
+                await self._generar_archivo_local(generar_daniela, text, filepath, rate, volume)
+            except Exception as error:
+                print(f"[VOZ] Daniela no está disponible ({type(error).__name__}).")
+            else:
+                self.voz_respaldo_activa = False
+                return []
+        elif time.monotonic() >= self._tts_reintentar_desde:
+            try:
+                palabras = await self._generar_voz_neuronal(text, filepath, opciones_voz)
+            except Exception:
+                self._tts_reintentar_desde = time.monotonic() + self.TTS_PAUSA_TRAS_FALLO
+            else:
+                self.voz_respaldo_activa = False
+                return palabras
 
-        Si algo falla en el camino, se cae a la generación de siempre: KALIX
-        habla igual, solo se queda sin karaoke.
-        """
-        palabras = []
+        nombre = await self._generar_archivo_local(generar_audio_local, text, filepath, rate, volume)
+        if not self.voz_respaldo_activa:
+            self._avisar_voz(f"[VOZ] Usando voz de respaldo: {nombre} (voz local de Windows).")
+        self.voz_respaldo_activa = True
+        return []
+
+    @staticmethod
+    async def _generar_archivo_local(generar, text, filepath, rate, volume):
+        tarea = asyncio.create_task(asyncio.to_thread(
+            generar, text, filepath, rate, volume))
         try:
-            communicate = self._nuevo_communicate(text, por_palabra=True)
-            with open(filepath, "wb") as salida:
+            return await asyncio.shield(tarea)
+        except asyncio.CancelledError:
+            # El hilo COM debe cerrar el archivo antes de retirarlo.
+            try:
+                await tarea
+            finally:
+                try:
+                    os.remove(filepath)
+                except OSError:
+                    pass
+            raise
+    async def _generar_voz_neuronal(self, text, filepath, opciones_voz):
+        palabras = []
+        reloj = asyncio.get_running_loop()
+        communicate = self._nuevo_communicate(text, opciones_voz=opciones_voz)
+        with open(filepath, "wb") as salida:
+            async with asyncio.timeout(self.TTS_ESPERA_INICIAL) as plazo:
                 async for trozo in communicate.stream():
                     tipo = trozo.get("type")
                     if tipo == "audio" and trozo.get("data"):
                         salida.write(trozo["data"])
+                        plazo.reschedule(reloj.time() + self.TTS_ESPERA_ENTRE_BLOQUES)
                     elif tipo == "WordBoundary":
-                        # El servicio cuenta en unidades de 100 ns.
                         palabras.append({
                             "texto": trozo.get("text", ""),
                             "inicio_ms": float(trozo.get("offset", 0)) / 10000.0,
                             "duracion_ms": float(trozo.get("duration", 0)) / 10000.0,
                         })
-            if os.path.getsize(filepath) > 0:
-                return palabras
-            raise ValueError("el servicio no devolvió audio")
-        except Exception as e:
-            print(f"[VOZ] ⚠️ Sin tiempos por palabra ({e}); genero el audio a la antigua.")
+            if not salida.tell():
+                raise ValueError("el servicio no devolvió audio")
+        return palabras
 
-        communicate = self._nuevo_communicate(text, por_palabra=False)
-        await communicate.save(filepath)
-        return []
+    def _avisar_voz(self, mensaje):
+        print(mensaje)
+        if self.aviso_de_voz is not None:
+            self.aviso_de_voz(mensaje)
 
     def _limpiar_texto(self, texto):
         texto = texto.lower()
@@ -827,6 +960,11 @@ class VoiceEngine:
         if escuchado.lower().strip(" .,;:¿?¡!") in FRASES_DE_CORTE:
             return False
 
+        llamada, _ = wake_word.separar_llamada_kalix(escuchado)
+        if llamada:
+            escuchado = wake_word.normalizar_nombre_para_eco(escuchado)
+            guion = wake_word.normalizar_nombre_para_eco(guion)
+
         oidas = self._limpiar_texto(escuchado).split()
         dichas = self._limpiar_texto(guion).split()
         if not oidas or not dichas:
@@ -839,14 +977,18 @@ class VoiceEngine:
         comunes = sum(1 for palabra in oidas if palabra in vocabulario)
         return (comunes / len(oidas)) >= contencion_minima
 
-    def speak_blocking(self, text):
+    def probar_voz(self, texto, voz, rate, volume):
+        """Reproduce una muestra con opciones locales, sin cambiar preferencias."""
+        self.speak_blocking(texto, opciones_voz=(voz, rate, volume), prueba=True)
+
+    def speak_blocking(self, text, *, opciones_voz=None, prueba=False):
         """Convierte texto a voz bloqueando el hilo con archivos únicos y seguros."""
         if not text: return
 
         # FASE 3: respeta el interruptor "Habilitar respuesta por voz" del Panel
         # de Control. Antes esta preferencia se guardaba pero no la leía nadie,
         # así que KALIX seguía hablando aunque la desactivaras.
-        if not self.habilitada:
+        if not prueba and not self.habilitada:
             return
 
 
@@ -876,19 +1018,28 @@ class VoiceEngine:
         # Al usar el candado, si otro hilo intenta hacer hablar a KALIX,
         # tendrá que esperar en fila a que termine el actual.
         with self._audio_lock:
-            if self._corte_id != corte_al_encargar:
+            if self._cerrado or self._corte_id != corte_al_encargar:
                 return  # nos cortaron mientras esperábamos turno
 
             self.is_speaking = True
             self.speech_start_time = time.time()
             self.last_speech_text = text
-            self.current_audio_file = f"kalix_temp_{uuid.uuid4().hex}.mp3"
+            self.current_audio_file = data_path(f"kalix_temp_{uuid.uuid4().hex}.mp3")
             sono_desde = None  # se rellena cuando el audio arranca de verdad
+            future = None
+            opciones_voz = opciones_voz or (
+                self.voz_neuronal, self.tts_rate, self.tts_volume)
 
             try:
-                future = asyncio.run_coroutine_threadsafe(
-                    self._generate_audio(text, self.current_audio_file), self._tts_loop
-                )
+                # Registrar el Future es atómico frente a callar/apagar.
+                # Un corte anterior al registro tampoco deja un encargo vivo.
+                with self._tts_state_lock:
+                    if self._cerrado or self._corte_id != corte_al_encargar:
+                        return
+                    future = asyncio.run_coroutine_threadsafe(
+                        self._generate_audio(text, self.current_audio_file,
+                                             opciones_voz=opciones_voz), self._tts_loop)
+                    self._tts_future = future
                 palabras = future.result()  # bloquea este hilo hasta que el audio esté generado
 
                 if self._corte_id != corte_al_encargar:
@@ -897,24 +1048,35 @@ class VoiceEngine:
                     # que el usuario ya nos interrumpiera.
                     return
 
-                # La interfaz lee esto para encender el texto al ritmo de la voz.
-                # El id se incrementa AL FINAL, y hace de bandera: cuando cambia,
-                # el resto de los datos ya está completo.
-                self.palabras = palabras or []
-                self.speech_id += 1
+                with self._tts_state_lock:
+                    if self._cerrado or self._corte_id != corte_al_encargar:
+                        return
+                    # El corte y el comienzo de reproducción no se cruzan.
+                    salida = self._salida_de_audio()
+                    if self.salida_audio is None and (opciones_voz[0] == DANIELA or self.voz_respaldo_activa):
+                        salida.load(self.current_audio_file, "wav")
+                    else:
+                        salida.load(self.current_audio_file)
+                    salida.play()
+                    sono_desde = time.time()
+                    self.palabras = palabras or []
+                    self.speech_id += 1
+                    self.is_playing = True
 
-                pygame.mixer.music.load(self.current_audio_file)
-                pygame.mixer.music.play()
-                sono_desde = time.time()
-
-                while pygame.mixer.music.get_busy() and self.is_speaking:
+                while self._salida_de_audio().get_busy() and self.is_speaking:
                     pygame.time.Clock().tick(10)
 
+            except CancelledError:
+                pass  # una interrupción o apagado es un resultado esperado
             except Exception as e:
-                print(f"[ERROR DE AUDIO]: {e}")
+                self._avisar_voz(f"[ERROR DE AUDIO]: {type(e).__name__}: {e}")
 
             finally:
+                with self._tts_state_lock:
+                    if self._tts_future is future:
+                        self._tts_future = None
                 self.is_speaking = False
+                self.is_playing = False
                 self.speech_end_time = time.time()
                 # Ventana de gracia proporcional a lo que SONÓ: una respuesta
                 # larga deja más reverberación en el ambiente que una frase
@@ -938,8 +1100,13 @@ class VoiceEngine:
                                            self.speech_end_time,
                                            self._ventana_gracia)
 
-                try: pygame.mixer.music.unload()
+                try: self._salida_de_audio().unload()
                 except (AttributeError, pygame.error): pass
+                except Exception as error:
+                    # El apagado puede cerrar el dueño IPC antes de que
+                    # este hilo termine. Aun así debe borrar el MP3 temporal.
+                    if not self._cerrado:
+                        print(f"[VOZ] Error al liberar audio: {error}")
 
                 # Le damos a Windows 0.1s para soltar el archivo completamente
                 time.sleep(0.1)
@@ -957,16 +1124,43 @@ class VoiceEngine:
         if not self.is_speaking:
             return -1
         try:
-            posicion = pygame.mixer.music.get_pos()
+            posicion = self._salida_de_audio().get_pos()
         except Exception:
             return -1
         return posicion if posicion >= 0 else -1
 
+    def _ejecutar_loop_tts(self):
+        """El dueño del loop cancela y recoge tareas antes de cerrarlo."""
+        asyncio.set_event_loop(self._tts_loop)
+        try:
+            self._tts_loop.run_forever()
+        finally:
+            pendientes = asyncio.all_tasks(self._tts_loop)
+            for tarea in pendientes:
+                tarea.cancel()
+            if pendientes:
+                self._tts_loop.run_until_complete(
+                    asyncio.gather(*pendientes, return_exceptions=True))
+            self._tts_loop.close()
+
     def shutdown(self):
         """Detiene el event loop persistente de TTS de forma limpia (llamar al apagar KALIX)."""
-        if self._tts_loop.is_running():
-            self._tts_loop.call_soon_threadsafe(self._tts_loop.stop)
+        with self._tts_state_lock:
+            self._cerrado = True
+        self.cancelar_escucha()
+        self.stop_audio()
+        if not self._tts_loop.is_closed():
+            # También funciona si el hilo todavía no entró en run_forever().
+            try:
+                self._tts_loop.call_soon_threadsafe(self._tts_loop.stop)
+            except RuntimeError:
+                pass  # el dueño pudo terminar y cerrar el loop entretanto
         self._tts_loop_thread.join(timeout=2)
+        if self.salida_audio is not None:
+            try:
+                self.salida_audio.close()
+            except Exception as error:
+                print(f"[VOZ] Error al cerrar salida de audio: {error}")
 
         # Soltar el dispositivo de salida. Sin esto, un reinicio de KALIX
         # (que no es un proceso nuevo) se encuentra el mixer ya tomado.
@@ -978,7 +1172,7 @@ class VoiceEngine:
         # Los MP3 que quedaran a medio camino. El barrido del arranque los
         # cazaría igual, pero solo si el próximo KALIX arranca desde esta
         # misma carpeta, y eso no está garantizado.
-        for archivo in glob.glob("kalix_temp_*.mp3"):
+        for archivo in glob.glob(data_path("kalix_temp_*.mp3")):
             try:
                 os.remove(archivo)
             except OSError:
@@ -994,22 +1188,25 @@ class VoiceEngine:
         """
         # Lo primero, y pase lo que pase con el mixer: es la señal que mira
         # speak_blocking() para no reproducir una frase ya cortada.
-        self._corte_id += 1
-        self.is_speaking = False
-        self.speech_end_time = time.time()
+        with self._tts_state_lock:
+            self._corte_id += 1
+            self.is_speaking = False
+            self.is_playing = False
+            self.speech_end_time = time.time()
+            if self._tts_future is not None:
+                self._tts_future.cancel()
 
         try:
-            if pygame.mixer.music.get_busy():
-                pygame.mixer.music.stop()
-        except pygame.error:
+            self._salida_de_audio().stop()
+        except Exception:
             # El mixer puede no estar inicializado (o ya cerrado, durante el
             # apagado). No es motivo para dejar a KALIX sin poder callarse.
-            return
+            pass
 
         # Soltamos el archivo si se interrumpe
         try:
-            pygame.mixer.music.unload()
-        except AttributeError:
+            self._salida_de_audio().unload()
+        except Exception:
             pass
 
     # ==========================================================
@@ -1046,27 +1243,34 @@ class VoiceEngine:
         Google no hay por qué pagar ese precio. Devuelve None si no se
         puede, y quien llame se apaña con el motor de respaldo.
         """
-        if self._whisper is not None:
-            return self._whisper
-
         with self._whisper_lock:
-            if self._whisper is not None:  # otro hilo llegó primero
-                return self._whisper
-            try:
-                from faster_whisper import WhisperModel
-                print(f"[VOZ] 🧠 Cargando Whisper '{self.whisper_modelo}' "
-                      f"({self.whisper_computo})...")
-                self._whisper = WhisperModel(
-                    self.whisper_modelo,
-                    device="cpu",
-                    compute_type=self.whisper_computo,
-                )
+            while True:
+                with self._whisper_config_lock:
+                    if self._whisper is not None:
+                        return self._whisper
+                    modelo, computo = self.whisper_modelo, self.whisper_computo
+                    generacion = self._whisper_generacion
+                try:
+                    from faster_whisper import WhisperModel
+                    print(f"[VOZ] 🧠 Cargando Whisper '{modelo}' ({computo})...")
+                    cargado = WhisperModel(modelo, device="cpu", compute_type=computo)
+                except Exception as e:
+                    with self._whisper_config_lock:
+                        if generacion != self._whisper_generacion:
+                            continue  # tampoco publicar el fallo de ajustes viejos
+                        self._whisper_roto = True
+                    respaldo = ("La puerta Hey Kalix necesita Whisper local; revisa los ajustes."
+                                if getattr(self, "_palabra_por_texto", False)
+                                else "Sigo con el motor de Google.")
+                    print(f"[VOZ] ⚠️ No pude cargar Whisper ({e}). {respaldo}")
+                    return None
+                with self._whisper_config_lock:
+                    if generacion != self._whisper_generacion:
+                        cargado = None  # libera el modelo obsoleto antes de cargar otro
+                        continue  # se guardaron otros ajustes durante la carga
+                    self._whisper = cargado
                 print("[VOZ] ✅ Whisper listo. El audio ya no sale de este equipo.")
-            except Exception as e:
-                print(f"[VOZ] ⚠️ No pude cargar Whisper ({e}). "
-                      f"Sigo con el motor de Google.")
-                self._whisper_roto = True
-        return self._whisper
+                return cargado
 
     #: Whisper puntúa y escribe con mayúsculas: devuelve "¿Qué hora es?"
     #: donde Google devolvía "qué hora es". Para las intenciones de tipo
@@ -1152,8 +1356,13 @@ class VoiceEngine:
             # libre: 0 de 12 frases largas correctas.
             **({"hotwords": hotwords} if hotwords else {}),
         )
-        return self.normalizar_transcripcion(
-            " ".join(s.text for s in segmentos))
+        segmentos = list(segmentos)
+        pesos = [max(1, len(getattr(s, "tokens", []))) for s in segmentos]
+        probabilidades = [getattr(s, "avg_logprob", None) for s in segmentos]
+        confianza = (sum(p*v for p,v in zip(pesos, probabilidades))/sum(pesos)
+                     if pesos and all(v is not None for v in probabilidades) else None)
+        return TranscripcionWhisper(self.normalizar_transcripcion(
+            " ".join(s.text for s in segmentos)), confianza)
 
     def _transcribir_con_whisper(self, audio):
         """
@@ -1178,8 +1387,21 @@ class VoiceEngine:
             muestras = np.frombuffer(crudo, dtype=np.int16).astype(np.float32) / 32768.0
 
             texto = self._pasada_whisper(modelo, muestras)
+            audio._kalix_texto_primario = texto
+            # Comparar los audios con la lectura sin sesgo: las hotwords
+            # pueden subir la probabilidad de una orden por su prior.
+            audio._kalix_confianza = getattr(texto, "confianza", None)
 
-            if self._merece_segunda_pasada(texto):
+            # La lectura sin sesgo conserva la evidencia de eco. No convertir
+            # un fragmento del guion en «para/cancela» por las hotwords antes
+            # de que listen pueda filtrarlo. El contexto viaja con ESTA
+            # captura, nunca en una variable compartida entre escuchas.
+            sonando, en_gracia = getattr(audio, "_kalix_contexto_eco", ([], []))
+            guion = " ".join(sonando or en_gracia)
+            minimo = (self.CONTENCION_ECO_HABLANDO if sonando
+                      else self.CONTENCION_ECO_GRACIA)
+            eco_primario = bool(guion and self._es_eco(texto, guion, minimo))
+            if not eco_primario and self._merece_segunda_pasada(texto):
                 # El mismo audio, releído con el vocabulario delante.
                 segundo = self._pasada_whisper(
                     modelo, muestras, hotwords=self.hotwords_ordenes)
@@ -1217,28 +1439,15 @@ class VoiceEngine:
     # 👂 PALABRA DE ACTIVACIÓN (FASE 8.5)
     # ==========================================================
     def _aplicar_palabra_clave(self, config):
+        """Conversación abierta por decisión del usuario del 11/10/2026.
+
+        Una configuración antigua con palabra activa no debe reinstalarla.
+        Los detectores acústicos quedan solo para sondas explícitas.
         """
-        Monta o desmonta la puerta según el Panel de Control.
-
-        El detector se crea aquí pero su modelo se carga en la primera
-        escucha, igual que Whisper: pulsar Guardar no debe congelar la
-        ventana de ajustes mientras se descarga un modelo.
-        """
-        activa = bool(config.get("Voice", "palabra_clave_activa"))
-        modelo = config.get("Voice", "palabra_clave_modelo") or "hey_jarvis"
-        umbral = float(config.get("Voice", "palabra_clave_umbral") or 0.5)
-        umbral_vad = float(config.get("Voice", "palabra_clave_vad") or 0.5)
-
-        self.palabra_clave_activa = activa
-        if not activa:
-            self._detector_palabra = None
-            return
-
-        actual = self._detector_palabra
-        if (actual is None or actual.modelo != modelo
-                or actual.umbral != umbral or actual.umbral_vad != umbral_vad):
-            self._detector_palabra = wake_word.DetectorPalabraClave(
-                modelo=modelo, umbral=umbral, umbral_vad=umbral_vad)
+        self.palabra_clave_activa = False
+        self._detector_palabra = None
+        self._palabra_por_texto = False
+        self._palabra_hasta = 0.0
 
 
     def _esperar_palabra_clave(self, source, limite_segundos=1.0):
@@ -1251,7 +1460,8 @@ class VoiceEngine:
 
         Devuelve True si se puede pasar al reconocimiento.
         """
-        if not self.palabra_clave_activa:
+        if (not self.palabra_clave_activa
+                or getattr(self, "_palabra_por_texto", False)):
             return True
 
         detector = self._detector_palabra
@@ -1259,21 +1469,73 @@ class VoiceEngine:
             return True  # sin detector no hay puerta; mejor eso que sordo
 
         fin = time.time() + limite_segundos
-        while time.time() < fin:
+        import audioop
+        tasa = source.SAMPLE_RATE
+        ancho = source.SAMPLE_WIDTH
+        nativas = max(1, round(wake_word.MUESTRAS_POR_FOTOGRAMA
+                              * tasa / wake_word.FRECUENCIA_MUESTREO))
+        estado_conversion = None
+        pendiente = bytearray()
+        pendiente_residual = bytearray()
+        leer_pareado = getattr(source.stream, "read_pareado_para_palabra", None)
+        detectar_pareado = getattr(detector, "escuchar_pareado", None)
+        pareado = callable(leer_pareado) and callable(detectar_pareado)
+        if callable(detectar_pareado) and (not pareado or tasa != 16000 or ancho != 2):
+            raise ValueError("Detector pareado requiere dueño duplex mono int16 a 16000 Hz")
+        bytes_fotograma = wake_word.MUESTRAS_POR_FOTOGRAMA * 2
+        while time.time() < fin and not self._escucha_cancelada.is_set():
             try:
-                fotograma = source.stream.read(wake_word.MUESTRAS_POR_FOTOGRAMA)
+                leer_palabra = getattr(source.stream, "read_para_palabra_clave", source.stream.read)
+                if pareado:
+                    crudo, residual = leer_pareado(nativas)
+                else:
+                    crudo = leer_palabra(nativas)
+                if ancho != 2:
+                    crudo = audioop.lin2lin(crudo, ancho, 2)
+                if tasa != wake_word.FRECUENCIA_MUESTREO:
+                    crudo, estado_conversion = audioop.ratecv(
+                        crudo, 2, 1, tasa, wake_word.FRECUENCIA_MUESTREO,
+                        estado_conversion)
+                pendiente.extend(crudo)
             except Exception:
                 return True  # si no se puede leer, no se bloquea la escucha
 
-            if detector.escuchar(fotograma):
-                detector.reiniciar()
-                # Si estaba hablando, decir la palabra es pedirle que calle.
-                if self.is_speaking:
-                    self.stop_audio()
-                print("[PALABRA CLAVE] 🟢 Despierto.")
-                return True
+            if pareado:
+                if len(crudo) != len(residual):
+                    raise ValueError("Palabra: canales no alineados")
+                pendiente_residual.extend(residual)
+
+            while len(pendiente) >= bytes_fotograma:
+                fotograma = bytes(pendiente[:bytes_fotograma])
+                del pendiente[:bytes_fotograma]
+                if pareado:
+                    residual = bytes(pendiente_residual[:bytes_fotograma])
+                    del pendiente_residual[:bytes_fotograma]
+                    reconocido = detectar_pareado(fotograma, residual)
+                else:
+                    reconocido = detector.escuchar(fotograma)
+                if reconocido:
+                    detector.reiniciar()
+                    # Si estaba hablando, decir la palabra es pedirle que calle.
+                    if self.is_speaking:
+                        source._kalix_desperto_interrumpiendo = True
+                        callback = self.al_interrumpir_palabra
+                        if callable(callback):
+                            try:
+                                callback()
+                            except Exception:
+                                pass
+                        if self.is_speaking:
+                            self.stop_audio()
+                    print("[PALABRA CLAVE] 🟢 Despierto.")
+                    return True
 
         return False
+
+    def cancelar_escucha(self):
+        """Impide nuevas capturas y descarta la operación que esté terminando."""
+        self._escucha_cancelada.set()
+        self._palabra_hasta = 0.0
 
     def listen(self, continuous=False):
         """
@@ -1284,11 +1546,15 @@ class VoiceEngine:
         contra el guion que está diciendo, y si no es su propio eco, se le
         manda callar en el acto y la orden sale hacia la cola.
         """
+        if self._escucha_cancelada.is_set():
+            return ""
         with self.microphone as source:
-            # La puerta va antes de todo: si no ha sonado la palabra, no se
-            # graba ni se transcribe nada.
+            source._kalix_desperto_interrumpiendo = False
+            # Los modelos acústicos vigilan antes de STT. Hey Kalix se
+            # comprueba después de transcribir esta misma captura en local.
             if not self._esperar_palabra_clave(source):
                 return ""
+            desperto_interrumpiendo = source._kalix_desperto_interrumpiendo
             # Recalibrar aquí solo tiene sentido en modo suelto, y solo si
             # el usuario no fijó su propio número: adjust_for_ambient_noise()
             # escribe el umbral sin mirar si el ajuste dinámico está apagado,
@@ -1340,13 +1606,23 @@ class VoiceEngine:
                     self.recognizer.energy_threshold = umbral_normal
 
             try:
+                if self._escucha_cancelada.is_set():
+                    return ""
+                audio._kalix_contexto_eco = self._lo_que_sonaba(
+                    inicio_captura, fin_captura)
+                if getattr(self, "stt_duplex_crudo_experimental", False):
+                    obtener_crudo = getattr(source.stream, "crudo_de_captura", None)
+                    crudo = obtener_crudo(audio.frame_data) if obtener_crudo else None
+                    if crudo is not None:
+                        audio._kalix_crudo_duplex = sr.AudioData(
+                            crudo, audio.sample_rate, audio.sample_width)
                 texto = self._transcribir(audio)
             except sr.UnknownValueError:
                 return ""
             except Exception:
                 return ""
 
-        if not texto or not texto.strip():
+        if self._escucha_cancelada.is_set() or not texto or not texto.strip():
             return ""
 
         # ==========================================
@@ -1388,4 +1664,36 @@ class VoiceEngine:
             # un bucle, no habría silencios.
             self._olvidar_sospechas()
 
-        return texto.lower()
+        # Variante de laboratorio: la puerta y la primera lectura siguen
+        # siendo residuales. Solo tras superar eco/fusible y cortar la voz
+        # se releen las mismas muestras crudas, sin mezclar otra captura.
+        crudo_duplex = getattr(audio, "_kalix_crudo_duplex", None)
+        if crudo_duplex is not None:
+            crudo_duplex._kalix_contexto_eco = (sonando, en_gracia)
+            try:
+                texto_crudo = self._transcribir(crudo_duplex)
+            except Exception:
+                return ""
+            if self._escucha_cancelada.is_set():
+                return ""
+            guion = " ".join(sonando or en_gracia)
+            minimo = self.CONTENCION_ECO_HABLANDO if sonando else self.CONTENCION_ECO_GRACIA
+            descartado = not texto_crudo or bool(guion and self._es_eco(texto_crudo, guion, minimo))
+            confianza_residual = getattr(audio, "_kalix_confianza", None)
+            confianza_crudo = getattr(crudo_duplex, "_kalix_confianza", None)
+            elegir_crudo = (confianza_residual is not None and confianza_crudo is not None
+                            and confianza_crudo > confianza_residual)
+            registrar = getattr(self, "registrar_stt_duplex", None)
+            if registrar is not None:
+                registrar({"residual": texto, "crudo": texto_crudo,
+                           "descartado": bool(descartado), "interrumpio": bool(sonando),
+                           "confianza_residual": confianza_residual,
+                           "confianza_crudo": confianza_crudo,
+                           "elegido": "crudo" if elegir_crudo else "residual",
+                           "en_gracia": bool(en_gracia),
+                           "t": time.time()})
+            if descartado:
+                return ""
+            if elegir_crudo:
+                texto = texto_crudo
+        return TextoEscuchado(texto.lower(), interrumpio=bool(sonando) or desperto_interrumpiendo)

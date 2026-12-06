@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import types
+import numpy as np
 from pathlib import Path
 
 import pytest
@@ -56,8 +57,8 @@ def resultado(manos):
 class CamaraFalsa:
     """Una CamaraCompartida de mentira que se deja interrogar."""
 
-    def __init__(self, marco="fotograma"):
-        self.marco = marco
+    def __init__(self, marco=None):
+        self.marco = np.zeros((8, 8, 3), dtype=np.uint8) if marco is None else marco
         self.suscritos = []
         self.bajas = []
 
@@ -145,6 +146,31 @@ def bucle_de_prueba():
 
 
 class TestCicloDeVida:
+    def test_no_anuncia_activacion_si_falla_la_primera_inferencia(self):
+        class DetectorRoto(DetectorFalso):
+            def recognize_for_video(self, imagen, ms):
+                raise RuntimeError("inferencia rota")
+        camara = CamaraFalsa()
+        b = BucleDeGestos(camara, lambda i: None, crear_detector=DetectorRoto)
+        b._a_imagen = lambda marco: marco
+        with pytest.raises(RuntimeError, match="inferencia rota"):
+            b.arrancar()
+        b.parar()
+        assert camara.bajas == ["gestos"]
+
+    def test_notifica_estado_sin_repetirlo_por_fotograma(self):
+        estados = []
+        b = BucleDeGestos(CamaraFalsa(), lambda i: None,
+                          interprete=InterpreteDeGestos(exigir_candado=True),
+                          crear_detector=DetectorFalso, al_estado=estados.append, fps=100)
+        b._a_imagen = lambda marco: marco
+        b.arrancar()
+        try:
+            assert esperar_hasta(lambda: estados == ["esperando_llave"])
+        finally:
+            b.parar()
+        assert estados == ["esperando_llave", "apagado"]
+
     def test_se_suscribe_a_la_camara_con_sus_fps(self, bucle_de_prueba):
         b = bucle_de_prueba()
         b.arrancar()
@@ -203,7 +229,7 @@ class TestCicloDeVida:
                           crear_detector=explota)
         with pytest.raises(RuntimeError, match="no está el .task"):
             b.arrancar()
-        assert esperar_hasta(lambda: "gestos" in camara.bajas)
+        assert camara.suscritos == []  # no hubo alta: no se quita otra suscripción
 
     def test_arrancar_no_vuelve_antes_de_que_haya_camara(self, bucle_de_prueba):
         """Si vuelve diciendo que sí, la suscripción ya tiene que existir."""
@@ -259,7 +285,8 @@ class TestEmision:
     def test_sin_fotograma_no_se_llama_al_detector(self, bucle_de_prueba):
         b = bucle_de_prueba()
         b.camara.marco = None
-        b.arrancar()
+        with pytest.raises(RuntimeError, match="no estuvieron listos"):
+            b.arrancar(espera=0.05)
         try:
             time.sleep(0.2)
             assert b._detector.llamadas == 0

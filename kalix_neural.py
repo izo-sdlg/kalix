@@ -1,6 +1,7 @@
 import contextlib
 import os
 import re
+import sys
 import json
 import queue
 import threading
@@ -11,8 +12,8 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 # Importamos los módulos originales
 from voice_engine import VoiceEngine
-from llm_router import (LLMRouter, LimiteExcedido, SinConexion,
-                        SinCredenciales)
+from llm_router import (CanceladoPorUsuario, CuotaOpenAI, LLMRouter,
+                        LimiteExcedido, SinConexion, SinCredenciales)
 from system_controller import SystemController
 from dev_agent import DevAgent
 from file_reader import FileReader
@@ -34,6 +35,7 @@ from config_manager import ConfigManager # <--- FASE 6.6: Carpeta de descargas c
 # --- Módulos nuevos (Fases 3, 5 y 7) ---
 from comms_manager import CommsManager        # <--- FASE 3.4: Mensajería unificada
 from student_mode import StudentMode          # <--- FASE 3.5: Suite académica
+from kalix_lectura import es_error_archivo, es_error_visual
 from task_simplifier import TaskSimplifier    # <--- FASE 5.3: Simplificación de tareas
 from terminal_agent import TerminalAgent      # <--- FASE 7.2: Consola controlada
 from native_ui import NativeUI                # <--- FASE 7.2: Control de ventanas
@@ -60,9 +62,8 @@ PATRON_ENVIO = re.compile(
 # cuerpo del mensaje con sus mayúsculas y sus nombres propios intactos.
 PATRON_ENVIO_ORIGINAL = re.compile(PATRON_ENVIO.pattern, re.IGNORECASE)
 
-# El control de ventanas es un solo comando con seis verbos. El orden
-# importa poco aquí, pero el prefijo más largo debe poder distinguirse:
-# todos terminan en "la ventana de", así que no se solapan entre sí.
+# El control de ventanas admite "de" y la contracción "del".
+# El manejador recorta primero el prefijo más largo para conservar el objetivo.
 COMANDOS_ARCHIVO = (
     "lee el archivo", "resumen del archivo", "abre el archivo",
     "analiza el archivo",
@@ -75,6 +76,12 @@ PREFIJOS_VENTANA = {
     "maximiza la ventana de": "maximizar_ventana",
     "restaura la ventana de": "restaurar_ventana",
     "cierra la ventana de": "cerrar_ventana",
+    "enfoca la ventana del": "enfocar_ventana",
+    "cambia a la ventana del": "enfocar_ventana",
+    "minimiza la ventana del": "minimizar_ventana",
+    "maximiza la ventana del": "maximizar_ventana",
+    "restaura la ventana del": "restaurar_ventana",
+    "cierra la ventana del": "cerrar_ventana",
 }
 
 #: Frases que cortan lo que esté sonando o esperando. Se atienden fuera de
@@ -150,6 +157,49 @@ def quitar_palabras(texto, palabras):
     return re.sub(r'\s+', ' ', re.sub(patron, ' ', texto)).strip()
 
 
+def limpiar_busqueda_spotify(texto):
+    """Extrae la canción, artista o búsqueda real de una orden para Spotify."""
+    if not texto:
+        return ""
+    limpio = texto.strip().strip("¿?¡!.,;:")
+    limpio = re.sub(
+        r'^(?:reproduce|reproducir|ponme|pon|poner|escucha|escuchar|'
+        r'b[uú]scame|busca|buscar)\b\s*',
+        '',
+        limpio,
+        flags=re.IGNORECASE,
+    )
+    limpio = re.sub(
+        r'\b(?:en\s+spotify|de\s+spotify|por\s+spotify|desde\s+spotify|'
+        r'con\s+spotify|spotify)\b',
+        ' ',
+        limpio,
+        flags=re.IGNORECASE,
+    )
+    limpio = re.sub(r'\s+', ' ', limpio).strip(" ,.;:¿?¡!\"'")
+    limpio = re.sub(
+        r'^(?:(?:la|una|el|un)\s+)?(?:canci[oó]n|tema|pista|track)\s+'
+        r'(?:llamad[ao]|titulad[ao])\s+(?=\S)',
+        '',
+        limpio,
+        flags=re.IGNORECASE,
+    )
+    limpio = re.sub(
+        r'^(?:la|una|el|un)\s+(?:canci[oó]n|tema|pista|track)\s+'
+        r'(?:de\s+)?(?=\S)',
+        '',
+        limpio,
+        flags=re.IGNORECASE,
+    )
+    limpio = re.sub(
+        r'^(?:llamad[ao]|titulad[ao])\s+(?=\S)',
+        '',
+        limpio,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r'\s+', ' ', limpio).strip(" ,.;:¿?¡!\"'")
+
+
 def quitar_etiqueta_de_consola(texto):
     """
     Deja solo lo que hay que decir: fuera la etiqueta y las flechas.
@@ -180,9 +230,13 @@ class Comando:
     origen: str = "voz"
     identificador: str = field(default="")
     estado: str = Estado.ENCOLADO
+    tarea_id: int | None = None
+    resultado_pendiente: bool = False
+    decision: tuple | None = None
 
 
 class NeuralThread(QThread):
+    _bloqueo_confirmacion = threading.RLock()
     terminal_signal = pyqtSignal(str)
     widget_signal = pyqtSignal(str, str, str, int)
     progress_signal = pyqtSignal(str, int)  # (título del widget, porcentaje 0-100)
@@ -192,13 +246,21 @@ class NeuralThread(QThread):
     #: Un gesto reconocido, por su id de intención. Existe porque el bucle
     #: de gestos corre en su propio hilo y los manejadores tocan la interfaz:
     #: la señal es lo que devuelve la ejecución al hilo de Qt.
-    gesto_signal = pyqtSignal(str)
+    gesto_signal = pyqtSignal(str, int)
+    puntero_gestos_signal = pyqtSignal(object, int)
+    estado_gestos_signal = pyqtSignal(str)
+    #: (estado, detalle) -- estado de IA para animaciones: "inactivo" | "pensando" | "trabajando"
+    ia_estado_signal = pyqtSignal(str, str)
+    tarea_resultado_signal = pyqtSignal(int, bool, str)
+    apagado_signal = pyqtSignal()
 
     def __init__(self):
         super().__init__()
         self.config = ConfigManager()  # se crea primero: los demás módulos leen de él
 
         self.voice = VoiceEngine(config=self.config)  # FASE 3: voz configurable
+        self.voice.aviso_de_voz = self.terminal_signal.emit
+        self.voice.al_interrumpir_palabra = self.cancelar_en_curso
         self.brain = LLMRouter(config=self.config)  # lee IA/memory_top_k
         #: Qué cerebro de respaldo está contestando en lugar del que se
         #: pidió, o None si responde el titular. Es lo que evita repetir
@@ -249,8 +311,12 @@ class NeuralThread(QThread):
         # bucle se monta la primera vez que se enciende, así que si nunca se
         # usa, MediaPipe ni se importa.
         self.gestos_activos = False
+        self._sesion_gestos = 0
         self.bucle_gestos = None
         self.gesto_signal.connect(self._ejecutar_gesto)
+        self.puntero_gestos_signal.connect(self._mover_puntero_gestos)
+        self._puntero_gestos_activo = True
+        self._resto_puntero_gestos = (0., 0.)
 
         # Cola de confirmación para acciones irreversibles (apagar, borrar,
         # enviar mensajes). Guarda una función a ejecutar solo si el usuario
@@ -308,7 +374,7 @@ class NeuralThread(QThread):
         if not texto or not texto.strip():
             return False
 
-        minusculas = texto.lower().strip()
+        minusculas = self._sin_nombre(texto).lower().strip()
         if self._es_apagado_de_emergencia(minusculas):
             return True
         if normalizar_intencion(minusculas).strip(" .,;:¿?¡!") in _CANCELAR_NORM:
@@ -360,7 +426,7 @@ class NeuralThread(QThread):
         y se migra en orden de ejecución. Así lo migrado siempre precede
         a lo que queda, y el comportamiento no cambia por el camino.
         """
-        return Registro([
+        registro = Registro([
             # --- Confirmación y cancelación (lo primero de todo) ---
             Intencion(
                 id="confirmar_envio",
@@ -613,7 +679,7 @@ class NeuralThread(QThread):
                 id="enviar_correo",
                 prioridad=2510,
                 handler=self._h_enviar_correo,
-                condicion=lambda t: PATRON_ENVIO.search(t) is not None,
+                condicion=lambda t: PATRON_ENVIO.match(t) is not None,
                 descripcion="Prepara un correo o mensaje para revisión antes de enviarlo.",
             ),
             Intencion(
@@ -1023,6 +1089,7 @@ class NeuralThread(QThread):
                 prioridad=3190,
                 handler=self._h_busca_en_internet,
                 frases=["busca en internet", "busca en google", "búscame"],
+                excluye=["en spotify", "de spotify", "por spotify"],
                 descripcion="Busca en la web y abre los resultados.",
             ),
             Intencion(
@@ -1276,6 +1343,46 @@ class NeuralThread(QThread):
                 descripcion="Reproduce una búsqueda en YouTube.",
             ),
         ])
+        prefijos_especiales = {
+            "enviar_correo": ["manda", "envía"] + [
+                f"escribe {articulo}{canal}"
+                for articulo in ("", "un ")
+                for canal in ("correo", "email", "whatsapp", "mensaje")],
+            "agendar_macro": [f"{verbo} {articulo}macro"
+                              for verbo in ("agenda", "agendar", "agéndame")
+                              for articulo in ("", "la ", "una ")],
+            "ver_macros": ["ver macros", "ver las macros", "ver mis macros",
+                           "qué macros", "mis macros"],
+            "eliminar_macro": [f"{verbo} {articulo}macro"
+                               for verbo in ("elimina", "eliminar", "cancela", "cancelar")
+                               for articulo in ("", "la ")],
+            "luces_rgb": ["luces rgb", "luz rgb", "iluminación rgb", "color rgb"] + [
+                f"{verbo} {objetivo}"
+                for verbo in ("enciende", "apaga", "prende", "pon", "cambia")
+                for objetivo in ("las luces rgb", "luces rgb", "la luz rgb", "luz rgb",
+                                 "la iluminación rgb", "iluminación rgb", "el color rgb",
+                                 "color rgb", "el color de las luces rgb")],
+            "retroarch": ["retroarch", "estado de retroarch", "cómo está retroarch"] + [
+                f"{verbo} {objetivo}"
+                for verbo in ("pausa", "reanuda", "reinicia", "resetea")
+                for objetivo in ("retroarch", "el retroarch", "el juego en retroarch",
+                                 "el juego de retroarch")] + [
+                f"{verbo} el estado {preposicion} retroarch"
+                for verbo in ("guarda", "carga")
+                for preposicion in ("de", "en")] + [
+                "avance rápido en retroarch", "avance rápido de retroarch",
+                "activa el avance rápido en retroarch", "activa el avance rápido de retroarch"],
+            "spotify": ["spotify", "reproduce", "reproducir", "pon", "ponme",
+                        "poner", "escucha", "escuchar", "busca", "búscame",
+                        "buscar"],
+            "youtube": ["youtube", "reproduce", "pon", "busca"],
+            "nueva_pestana": ["nueva pestaña", "cerrar ventana", "cierra esta ventana",
+                              "cerrar pestaña", "escritorio", "muestra el escritorio"],
+        }
+        for intencion in registro:
+            if not intencion.solo_gesto:
+                intencion.prefijos_orden = prefijos_especiales.get(intencion.id, intencion.frases)
+        return registro
 
     # ------------------------------------------------------------
     # Manejadores: confirmación y cancelación
@@ -1283,30 +1390,76 @@ class NeuralThread(QThread):
     def _h_confirmar_envio(self, texto, texto_lower):
         self._responder(f"[KALIX]: {self.comms.confirmar_envio()}")
 
-    def _h_confirmar_comando(self, texto, texto_lower):
-        self._responder(f"[KALIX]: {self.terminal.confirmar()}")
+    def confirmaciones_para_isla(self):
+        from kalix_confirmaciones import RevisionOrden
+        revisiones = [self.comms.revision_pendiente(), self.terminal.revision_pendiente()]
+        pendiente = self._confirmacion_pendiente
+        if pendiente is not None:
+            limite = int(self.config.get("Automation", "confirm_timeout") or 60)
+            revisiones.append(RevisionOrden(pendiente["clave"], "accion", "Acción de Kalix",
+                                            pendiente["descripcion"], pendiente["creado"] + limite))
+        ahora = time.time()
+        return tuple(revision for revision in revisiones if revision and ahora <= revision.vence)
+
+    def decidir_desde_isla(self, revision, aceptar):
+        verbo = "Confirmar" if aceptar else "Descartar"
+        return self.encolar(f"{verbo} · {revision.titulo}", origen="isla", decision=(revision, aceptar))
+
+    def _resolver_revision(self, revision, aceptar):
+        # Se comprueba en el trabajador, una vez atendidas las órdenes previas.
+        # Dos solicitudes idénticas siguen teniendo claves diferentes.
+        if revision not in self.confirmaciones_para_isla():
+            self._responder("[KALIX]: Esa solicitud caducó, cambió o ya fue atendida.")
+            return False
+        if revision.tipo == "terminal":
+            if aceptar:
+                self._h_confirmar_comando("", "", revision)
+            else:
+                self._responder(f"[KALIX]: {self.terminal.cancelar(revision)}")
+        elif revision.tipo == "envio":
+            resolver = self.comms.confirmar_envio if aceptar else self.comms.cancelar_envio
+            self._responder(f"[KALIX]: {resolver(revision)}")
+        elif aceptar:
+            self._confirmar(revision)
+        else:
+            self._cancelar_confirmacion(revision)
+        return True
+
+    def _h_confirmar_comando(self, texto, texto_lower, esperada=None):
+        self.terminal.actualizar_nivel_seguridad(
+            self.config.get("System", "security_level") or "normal")
+        self._responder(f"[KALIX]: {self.terminal.confirmar(esperada)}")
 
     def _h_confirmar(self, texto, texto_lower):
         if self.terminal.hay_pendiente():
-            self._responder(f"[KALIX]: {self.terminal.confirmar()}")
+            self._h_confirmar_comando(texto, texto_lower)
         elif self.comms.hay_borrador_pendiente():
             self._responder(f"[KALIX]: {self.comms.confirmar_envio()}")
         else:
             self._confirmar()
 
     def _h_cancelar(self, texto, texto_lower):
-        if self.terminal.hay_pendiente():
-            self._responder(f"[KALIX]: {self.terminal.cancelar()}")
-        elif self.comms.hay_borrador_pendiente():
-            self._responder(f"[KALIX]: {self.comms.cancelar_envio()}")
-        elif self._confirmacion_pendiente:
-            self._cancelar_confirmacion()
-        else:
-            # Nada pendiente de confirmar: entonces "cancela" se refiere a
-            # lo que haya en la cola. Llegar aquí significa que la cola
-            # estaba vacía cuando se dijo, así que se avisa y ya.
-            self.cancelar_en_curso()
-            self._responder("[KALIX]: No había nada pendiente que cancelar.")
+        pendientes = self._descartar_pendientes()
+        self.cancelar_en_curso()
+        self._responder("[KALIX]: Cancelado. No ejecuté las acciones pendientes." if pendientes
+                        else "[KALIX]: No había nada pendiente que cancelar.")
+
+    def _descartar_pendientes(self):
+        """Desarma los tres gestores, también en el corte rápido y el freno."""
+        descartados = []
+        with self._bloqueo_confirmacion:
+            if getattr(self, "_confirmacion_pendiente", None):
+                self._confirmacion_pendiente = None
+                descartados.append("la confirmación pendiente")
+        terminal = getattr(self, "terminal", None)
+        if terminal is not None and terminal.hay_pendiente():
+            terminal.cancelar()
+            descartados.append("el comando de terminal pendiente")
+        comms = getattr(self, "comms", None)
+        if comms is not None and comms.hay_borrador_pendiente():
+            comms.cancelar_envio()
+            descartados.append("el envío pendiente")
+        return descartados
 
     # ------------------------------------------------------------
     # Manejadores: energía, sesión y estado del equipo
@@ -1417,6 +1570,7 @@ class NeuralThread(QThread):
                    if estado == "ok" else mensaje)
         self._responder(f"[KALIX (Terminal)]:\n{mensaje}", dictado,
                         widget=("Terminal", f"{estado}: {comando[:40]}", icono, 5000))
+        return estado == "ok"
 
     def _h_historial_de_comandos(self, texto, texto_lower):
         self.terminal_signal.emit(f"[KALIX]:\n{self.terminal.ver_historial()}")
@@ -1432,7 +1586,8 @@ class NeuralThread(QThread):
             f"Tienes {cuantas} ventanas abiertas. Te las listo en pantalla.")
 
     def _h_control_de_ventana(self, texto, texto_lower):
-        for prefijo, nombre_metodo in PREFIJOS_VENTANA.items():
+        for prefijo, nombre_metodo in sorted(
+                PREFIJOS_VENTANA.items(), key=lambda par: len(par[0]), reverse=True):
             if texto_lower.startswith(prefijo):
                 objetivo = texto_lower[len(prefijo):].strip()
                 # "la ventana del navegador" -> el que tenga por defecto
@@ -1539,14 +1694,45 @@ class NeuralThread(QThread):
         """
         Quita del texto original el prefijo que lo disparó.
 
-        Se busca sobre texto_lower (para no fallar por acentos ni mayúsculas)
-        pero se recorta sobre texto, que es el que conserva el contenido tal
-        como lo dijo el usuario.
+        Normaliza el texto y los prefijos para comparar tildes y mayúsculas,
+        pero recorta sobre el original para conservar el contenido dictado.
         """
-        for prefijo in prefijos:
-            if texto_lower.startswith(prefijo):
-                return texto[len(prefijo):].strip()
+        limpio = normalizar_intencion(texto)
+        for prefijo in sorted(prefijos, key=len, reverse=True):
+            normal = normalizar_intencion(prefijo)
+            if limpio.startswith(normal):
+                for fin in range(1, len(texto) + 1):
+                    if normalizar_intencion(texto[:fin]) == normal:
+                        if fin == len(texto) or texto[fin].isspace() or texto[fin] in ',.:;¿?¡!':
+                            return texto[fin:].strip()
+                        # Una tilde descompuesta no termina la palabra: avanza
+                        # hasta incluirla antes de comprobar el separador.
+                        if normalizar_intencion(texto[:fin + 1]) == normal:
+                            continue
+                        break
         return texto if por_defecto is None else por_defecto
+
+    def _sin_nombre(self, texto):
+        # Las herramientas de medición consultan un núcleo creado con
+        # __new__, sin configuración ni hardware. __dict__ evita acceder
+        # a un atributo ausente de ese QObject todavía sin inicializar.
+        config = self.__dict__.get("config")
+        nombre = str((config.get("Voice", "wake_word") if config is not None else None)
+                     or "kalix").strip()
+        # También se aplica a entradas escritas; VoiceEngine ya recorta
+        # la llamada oral una vez validado el anti-eco.
+        from wake_word import separar_llamada_kalix
+        llamada, resto = separar_llamada_kalix(texto.strip())
+        if not llamada:
+            resto = self._recortar_prefijo(texto.strip().lstrip("¿¡"), texto.lower(), [nombre])
+        resto = resto.lstrip(" \t.,;:")
+        for _ in range(3):
+            nuevo = self._recortar_prefijo(resto, resto.lower(),
+                ["por favor", "porfa", "puedes", "podrías", "quiero que", "te pido que"])
+            if nuevo == resto:
+                break
+            resto = nuevo.lstrip(" \t.,;:")
+        return resto
 
     def _h_activa_el_modo_estudiante(self, texto, texto_lower):
         mensaje = (self.estudiante.desactivar() if "desactiva" in texto_lower
@@ -1596,12 +1782,8 @@ class NeuralThread(QThread):
         )
 
     def _h_resuelve_paso_a_paso(self, texto, texto_lower):
-        problema = texto
-        for basura in ["resuelve paso a paso", "resuélvelo paso a paso",
-                       "resuelve este ejercicio"]:
-            if basura in texto_lower:
-                problema = texto_lower.split(basura, 1)[1].strip()
-                break
+        problema = self._recortar_prefijo(texto, texto_lower,
+            ["resuelve paso a paso", "resuélvelo paso a paso", "resuelve este ejercicio"])
         self._trabajo_academico(
             "Resolviendo",
             lambda: self.estudiante.resolver_paso_a_paso(problema))
@@ -1628,12 +1810,9 @@ class NeuralThread(QThread):
         )
 
     def _h_genera_una_cita(self, texto, texto_lower):
-        datos = texto
-        for basura in ["genera una cita de", "genera una cita", "cita en apa de",
-                       "cita en apa", "hazme una cita de", "hazme una cita"]:
-            if basura in texto_lower:
-                datos = texto_lower.split(basura, 1)[1].strip()
-                break
+        datos = self._recortar_prefijo(texto, texto_lower,
+            ["genera una cita de", "genera una cita", "cita en apa de",
+             "cita en apa", "hazme una cita de", "hazme una cita"])
         self._trabajo_academico(
             "Cita", lambda: self.estudiante.generar_cita(datos))
 
@@ -1641,21 +1820,17 @@ class NeuralThread(QThread):
     # Manejadores: simplificación de tareas
     # ------------------------------------------------------------
     def _h_simplifica_la_tarea(self, texto, texto_lower):
-        tarea = texto
-        for basura in ["simplifica la tarea de", "simplifica la tarea",
+        tarea = self._recortar_prefijo(texto, texto_lower, ["simplifica la tarea de", "simplifica la tarea",
                        "ayúdame a organizar", "ayudame a organizar",
                        "divide la tarea de", "divide la tarea",
                        "descompón la tarea de", "descompon la tarea de",
                        "por dónde empiezo con", "por donde empiezo con",
-                       "por dónde empiezo", "por donde empiezo"]:
-            if basura in texto_lower:
-                tarea = texto_lower.split(basura, 1)[1].strip()
-                break
+                       "por dónde empiezo", "por donde empiezo"])
 
         self.widget_signal.emit("Tareas", "Dividiendo en pasos...", "🧩", 0)
 
-        def descomponer():
-            exito, mensaje = self.simplificador.iniciar_guia(tarea)
+        def mostrar(resultado):
+            exito, mensaje = resultado
             self.terminal_signal.emit(f"[KALIX (Tareas)]: {mensaje}")
             if exito:
                 self.terminal_signal.emit(self.simplificador.ver_todos_los_pasos())
@@ -1665,7 +1840,7 @@ class NeuralThread(QThread):
                         "✅" if exito else "⚠️", 5000),
                 bloqueante=True)
 
-        threading.Thread(target=descomponer, daemon=True).start()
+        self._trabajo_en_turno(lambda: self.simplificador.iniciar_guia(tarea), mostrar)
 
     def _h_simplificador_en_curso(self, texto, texto_lower):
         t = texto_lower
@@ -1816,9 +1991,10 @@ class NeuralThread(QThread):
 
     def _h_luces_rgb(self, texto, texto_lower):
         self.widget_signal.emit("RGB", "Ajustando iluminación...", "🎨", 4000)
-        if "apaga" in texto_lower:
+        orden = normalizar_intencion(texto_lower).strip()
+        if orden.startswith("apaga "):
             respuesta = self.rgb.apagar()
-        elif "enciende" in texto_lower:
+        elif orden.startswith("enciende "):
             respuesta = self.rgb.encender()
         else:
             color_pedido = next(
@@ -1872,19 +2048,20 @@ class NeuralThread(QThread):
         self._responder(f"[KALIX]: {respuesta}")
 
     def _h_retroarch(self, texto, texto_lower):
-        t = texto_lower
-        if "pausa" in t or "reanuda" in t:
+        t = normalizar_intencion(texto_lower).strip()
+        if re.match(r"^retroarch\b", t):
+            t = t[len("retroarch"):].lstrip(" ,:;")
+        if re.match(r"^(pausa|reanuda)\b", t):
             respuesta = self.retroarch.pausar()
-        elif "reinicia" in t or "resetea" in t:
+        elif re.match(r"^(reinicia|resetea)\b", t):
             respuesta = self.retroarch.reiniciar()
-        elif "guarda el estado" in t:
+        elif t.startswith("guarda el estado"):
             respuesta = self.retroarch.guardar_estado()
-        elif "carga el estado" in t:
+        elif t.startswith("carga el estado"):
             respuesta = self.retroarch.cargar_estado()
-        elif "avance rápido" in t or "avance rapido" in t:
+        elif t.startswith(("avance rapido", "activa el avance rapido")):
             respuesta = self.retroarch.avance_rapido()
-        elif ("estado de retroarch" in t or "cómo está retroarch" in t
-                or "como esta retroarch" in t):
+        elif t.startswith(("estado de retroarch", "como esta retroarch")):
             respuesta = self.retroarch.obtener_estado()
         else:
             respuesta = ("No entendí qué acción de RetroArch quieres. Puedo "
@@ -1982,9 +2159,8 @@ class NeuralThread(QThread):
         """
         El interruptor. Viene apagado y hay que pedirlo a propósito.
 
-        En la Fase 2 esto es lo único que separa a KALIX de obedecer a
-        cualquier mano que pase por delante de la cámara. El interruptor de
-        hombre muerto -sostener la palma con la otra mano- es la Fase 3.
+        El interruptor enciende el seguimiento. Para ejecutar una acción
+        hace falta además sostener una palma como llave y mostrar otra mano.
         """
         apagar = "desactiva" in texto_lower or "apaga" in texto_lower
         if self.gestos_activos or apagar:
@@ -1999,22 +2175,108 @@ class NeuralThread(QThread):
         except Exception as e:
             self._responder(f">>> [ERROR GESTOS] No pude encenderlos: {e}",
                             "No pude encender el control por gestos.")
-            return
+            return False
         self._responder(
-            texto_voz="Control por gestos activado. Cierra el puño para pararme.",
-            widget=("Gestos", "Pellizco = clic · Puño = parar · Desliza = pestaña",
+            texto_voz="Gestos activados. Mantén una palma abierta como llave. Con la otra mano, usa el índice para mover el puntero, pellizca para hacer clic o desliza la palma abierta para cambiar de pestaña. Cierra el puño de esa mano para apagar los gestos.",
+            widget=("Gestos", "Palma quieta = llave · Otra mano = acciones · Comandos de manos en el HUD",
                     "🖐️", 6000))
 
     def _arrancar_gestos(self):
-        """Monta el bucle si hace falta y lo enciende."""
+        """Enciende un bucle propio de esta sesión de gestos."""
         from gestos_camara import BucleDeGestos
-        if self.bucle_gestos is None:
-            self.bucle_gestos = BucleDeGestos(
-                camara=self.vision.camara,
-                al_emitir=self.gesto_signal.emit,
-                fps=15)
-        self.bucle_gestos.arrancar()
+        from gestos_engine import InterpreteDeGestos
+        if self.bucle_gestos is not None and getattr(self.bucle_gestos, "activo", False):
+            if self.gestos_activos:
+                return
+            raise RuntimeError("El bucle de gestos todavía se está deteniendo.")
+        self._sesion_gestos = getattr(self, "_sesion_gestos", 0) + 1
+        sesion = self._sesion_gestos
+        self._resto_puntero_gestos = (0., 0.)
+        self._ultimo_gesto_ejecutado = None
+        sensibilidad = self.config.get("Gestos", "sensibilidad_puntero") or 30
+        # Cada activación tiene sus propios callbacks y su intérprete. Un
+        # aviso Qt o fallo tardío del bucle anterior no pertenece a esta.
+        self.bucle_gestos = BucleDeGestos(
+            camara=self.vision.camara,
+            al_emitir=lambda intencion: self.gesto_signal.emit(intencion, sesion),
+            al_fallar=lambda error: self._fallo_de_gestos(error, sesion),
+            al_estado=lambda estado: self._estado_de_gestos(estado, sesion),
+            al_puntero=lambda delta, t, revision: self.puntero_gestos_signal.emit(
+                (delta, t, revision), sesion),
+            interprete=InterpreteDeGestos(
+                exigir_candado=True,
+                puntero_continuo=True,
+                sensibilidad_puntero=max(.1, min(1., float(sensibilidad) / 100))),
+            fps=15)
+        try:
+            self.bucle_gestos.arrancar()
+            if self.bucle_gestos.error:
+                raise RuntimeError(self.bucle_gestos.error)
+            if sesion != self._sesion_gestos:
+                raise RuntimeError("La activación de gestos fue cancelada.")
+        except Exception:
+            if sesion == self._sesion_gestos:
+                self.gestos_activos = False
+                self._sesion_gestos += 1
+                self.estado_gestos_signal.emit("apagado")
+            raise
         self.gestos_activos = True
+        self.estado_gestos_signal.emit(self.bucle_gestos.interprete.diagnostico["estado"])
+
+    def cambiar_sensibilidad_gestos(self, valor):
+        self._resto_puntero_gestos = (0., 0.)
+        if self.bucle_gestos is not None:
+            self.bucle_gestos.cambiar_sensibilidad_puntero(float(valor) / 100)
+
+    def vista_de_gestos(self, visible):
+        bucle = getattr(self, "bucle_gestos", None)
+        if bucle is None:
+            return None
+        vista = bucle.tomar_vista(visible and self.gestos_activos)
+        if vista is not None:
+            if time.perf_counter() - vista["t"] > .75:
+                return None
+            vista["ultima_accion"] = getattr(self, "_ultimo_gesto_ejecutado", None)
+        return vista
+
+    def _mover_puntero_gestos(self, muestra, sesion):
+        """Movimiento breve en Qt; descarta muestras antiguas y sin permiso actual."""
+        if (not self.gestos_activos or sesion != self._sesion_gestos
+                or not getattr(self, "_puntero_gestos_activo", True)):
+            return
+        delta, t, revision = muestra
+        bucle = self.bucle_gestos
+        estado = bucle.interprete.diagnostico if bucle is not None else {}
+        if (not estado.get("habilitado") or estado.get("puntero") is None
+                or revision != bucle._revision_modo
+                or not 0 <= time.perf_counter() - t <= .20):
+            self._resto_puntero_gestos = (0., 0.)
+            return
+        from PyQt6.QtGui import QCursor, QGuiApplication
+        from gestos_puntero import destino_en_pantallas
+        pantallas = [(r.x(), r.y(), r.width(), r.height())
+                     for p in QGuiApplication.screens() for r in (p.geometry(),)]
+        if not pantallas:
+            return
+        pos = QCursor.pos()
+        resto = getattr(self, "_resto_puntero_gestos", (0., 0.))
+        x, y = destino_en_pantallas((pos.x() + resto[0], pos.y() + resto[1]), delta, pantallas)
+        ix, iy = round(x), round(y)
+        self._resto_puntero_gestos = (x - ix, y - iy)
+        QCursor.setPos(ix, iy)
+
+    def _estado_de_gestos(self, estado, sesion):
+        if sesion == getattr(self, "_sesion_gestos", None):
+            self.estado_gestos_signal.emit(estado)
+
+    def _fallo_de_gestos(self, error, sesion=None):
+        """Desarma la entrada si el bucle pierde la cámara tras activarse."""
+        if sesion is not None and sesion != getattr(self, "_sesion_gestos", None):
+            return
+        self.gestos_activos = False
+        self._sesion_gestos = getattr(self, "_sesion_gestos", 0) + 1
+        self.estado_gestos_signal.emit("apagado")
+        self.terminal_signal.emit(f">>> [ERROR GESTOS] Control desactivado: {error}")
 
     def _parar_gestos(self):
         """
@@ -2024,13 +2286,15 @@ class NeuralThread(QThread):
         freno de emergencia, que no puede permitirse comprobar estados.
         """
         self.gestos_activos = False
+        self._sesion_gestos = getattr(self, "_sesion_gestos", 0) + 1
+        self.estado_gestos_signal.emit("apagado")
         if self.bucle_gestos is not None:
             try:
                 self.bucle_gestos.parar()
             except Exception:
                 pass
 
-    def _ejecutar_gesto(self, id_intencion):
+    def _ejecutar_gesto(self, id_intencion, sesion=None):
         """
         Punto de entrada de un gesto, ya en el hilo de la interfaz.
 
@@ -2041,6 +2305,12 @@ class NeuralThread(QThread):
         Se busca por id, que es para lo que existe Registro.por_id().
         """
         if not self.gestos_activos:
+            return
+        if sesion is None or sesion != getattr(self, "_sesion_gestos", None):
+            return
+        if (self.bucle_gestos is not None
+                and not self.bucle_gestos.interprete.diagnostico.get("habilitado", False)):
+            # Una señal encolada antes de retirar la llave no conserva permiso.
             return
         intencion = self.registro.por_id(id_intencion)
         if intencion is None:
@@ -2053,7 +2323,13 @@ class NeuralThread(QThread):
             # camino de la voz. Un gesto no tiene texto: se le pasa su
             # propio id, que es lo más honesto que hay y sirve para el log.
             intencion.handler(id_intencion, id_intencion)
+            nombres = {"gesto_clic": "Clic enviado", "gesto_parar": "Gestos apagados",
+                       "gesto_colocar_ventana": "Atajo enviado: ventana al otro monitor",
+                       "gesto_pestana_siguiente": "Atajo enviado: siguiente pestaña",
+                       "gesto_pestana_anterior": "Atajo enviado: pestaña anterior"}
+            self._ultimo_gesto_ejecutado = nombres.get(id_intencion, id_intencion)
         except Exception as e:
+            self._ultimo_gesto_ejecutado = f"Falló: {id_intencion}"
             self._responder(f">>> [ERROR] El gesto '{intencion.id}' falló: {e}",
                             "Algo falló al ejecutar ese gesto.")
 
@@ -2125,7 +2401,7 @@ class NeuralThread(QThread):
                 prompt = (texto if len(texto_lower.split()) > 4
                           else "Describe de forma concisa qué estás viendo en "
                                "esta imagen.")
-                with self._pensando_con_ia() as turno:
+                with self._pensando_con_ia(modo="pensando", detalle="Analizando pantalla...") as turno:
                     respuesta = self.brain.query_vision(prompt=prompt,
                                                         image_path=ruta_imagen)
                 self.vision.clean_vision()
@@ -2135,6 +2411,8 @@ class NeuralThread(QThread):
             else:
                 self._responder("[KALIX]: No pude capturar la pantalla.")
         except Exception as e:
+            if self._es_error_tipo(e, CanceladoPorUsuario):
+                return
             self.terminal_signal.emit(f">>> [ERROR VISIÓN]: {str(e)}")
             self._responder(texto_voz=self._excusa_de_ia(e))
 
@@ -2152,7 +2430,7 @@ class NeuralThread(QThread):
 
         try:
             texto_extraido = self.vision.read_screen(screen_idx)
-            if "No detecté" in texto_extraido or "Error" in texto_extraido:
+            if es_error_visual(texto_extraido):
                 self._responder(
                     f">>> [OCR]: {texto_extraido}",
                     "No logré encontrar texto legible en la pantalla.")
@@ -2165,12 +2443,14 @@ class NeuralThread(QThread):
                 "He extraído este texto de mi pantalla usando OCR. Resúmelo de "
                 "forma conversacional y dímelo de manera natural. Si es código "
                 f"o muy largo, dame solo el contexto general:\n\n{texto_extraido}")
-            with self._pensando_con_ia() as turno:
+            with self._pensando_con_ia(modo="pensando", detalle="Resumiendo texto...") as turno:
                 respuesta = self.brain.generate(prompt=prompt)
             if not self._turno_vigente(turno):
                 return
             self._responder(f"[KALIX (OCR)]: {respuesta}")
         except Exception as e:
+            if self._es_error_tipo(e, CanceladoPorUsuario):
+                return
             self.terminal_signal.emit(f">>> [ERROR OCR]: {str(e)}")
             self._responder(texto_voz=self._excusa_de_ia(e))
 
@@ -2193,12 +2473,23 @@ class NeuralThread(QThread):
         self._responder(f"[KALIX (Drive)]: {self.google.search_drive_files(consulta)}")
 
     def _h_busca_en_internet(self, texto, texto_lower):
+        quiere_resumen, tema_limpio = self._separar_resumen_busqueda(texto, texto_lower)
         consulta = quitar_palabras(
-            texto_lower, ["busca en internet", "busca en google", "búscame",
-                          "buscame", "por favor"])
+            tema_limpio.lower(), ["busca en internet", "busca en google", "busca en mi navegador",
+                                  "busca en el navegador", "búscame", "buscame", "por favor"])
+        if not consulta:
+            return
         self.widget_signal.emit("Búsqueda Web", f"Buscando: {consulta}...",
                                 "🌐", 5000)
-        self._responder(f"[KALIX]: {self.manos.buscar_en_internet(consulta)}")
+        aviso_web = self.manos.buscar_en_internet(consulta)
+        if not quiere_resumen:
+            self._responder(f"[KALIX]: {aviso_web}")
+            return
+        self._responder(
+            f">>> [BÚSQUEDA] 🌐 {aviso_web}",
+            f"Abriendo el navegador y preparando un resumen sobre {consulta}.",
+            widget=("Resumen Web", f"Resumiendo: {consulta}...", "🌐", 0))
+        self._resumir_busqueda_web(consulta)
 
     def _h_navega_a(self, texto, texto_lower):
         # Se recorta sobre el texto ORIGINAL: los IDs de una URL distinguen
@@ -2214,12 +2505,9 @@ class NeuralThread(QThread):
     # Manejadores: memoria a largo plazo
     # ------------------------------------------------------------
     def _h_recuerda_que(self, texto, texto_lower):
-        if "recuerda que " in texto_lower:
-            dato = texto_lower.split("recuerda que ", 1)[1]
-        else:
-            dato = texto_lower.split("guarda que ", 1)[1]
+        dato = self._recortar_prefijo(texto, texto_lower, ["recuerda que", "guarda que"])
 
-        exito, motivo = self.brain.memory.remember(dato.capitalize())
+        exito, motivo = self.brain.memory.remember(dato)
         if exito:
             self.widget_signal.emit("Hipocampo", "Recuerdo inyectado.", "🧠", 4000)
             self._responder(
@@ -2246,9 +2534,152 @@ class NeuralThread(QThread):
             self._responder(texto_voz=self._excusa_de_ia(e))
 
     # ------------------------------------------------------------
-    # Manejadores: agente de desarrollo
+    # Manejadores: agente de desarrollo y tareas agénticas (agy CLI)
     # ------------------------------------------------------------
+    @staticmethod
+    def _es_error_tipo(error, clase):
+        return isinstance(clase, type) and issubclass(clase, BaseException) and isinstance(error, clase)
+
+    @staticmethod
+    def _ruta_escritorio_real():
+        """Devuelve la ruta real del Escritorio en Windows (contemplando OneDrive)."""
+        perfil = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+        candidatos = [
+            os.path.join(perfil, "OneDrive", "Desktop"),
+            os.path.join(perfil, "OneDrive", "Escritorio"),
+            os.path.join(perfil, "Desktop"),
+            os.path.join(perfil, "Escritorio"),
+        ]
+        for ruta in candidatos:
+            if os.path.isdir(ruta):
+                return ruta
+        return os.path.join(perfil, "Desktop")
+
+    @staticmethod
+    def _separar_resumen_busqueda(texto, texto_lower):
+        """Detecta si una orden de búsqueda pide además un resumen hablado."""
+        patron = re.compile(
+            r'\s+(?:y\s+)?(?:hazme\s+un\s+resumen(?:\s+del\s+tema)?|dame\s+un\s+resumen(?:\s+del\s+tema)?|'
+            r'res[uú]melo|res[uú]meme(?:lo)?|resume\s+el\s+tema)\s*$',
+            re.IGNORECASE,
+        )
+        m = patron.search(texto)
+        if not m:
+            return False, texto
+        return True, texto[:m.start()].strip(" ,.;:")
+
+    @staticmethod
+    def _es_peticion_agente(texto_lower):
+        """
+        Detecta peticiones que implican crear archivos reales, documentos Office
+        (Word/Excel/PowerPoint) o programas ejecutables, para enviarlas a `agy`.
+        """
+        normal = normalizar_intencion(texto_lower)
+        verbos = ("genera", "crea", "hazme", "haz ", "elabora", "arma ", "redacta y guarda",
+                  "programa ", "escribe un programa", "construye ")
+        if not any(v in normal for v in verbos):
+            return False
+        objetivos = (
+            "documento word", "archivo word", "en word", ".docx", "docx",
+            "archivo excel", "hoja de calculo", ".xlsx", "xlsx",
+            "presentacion powerpoint", ".pptx", "pptx",
+            "documento pdf", "archivo pdf", ".pdf",
+            "script en python", "programa que", "programa en python",
+            "codigo en python", "guardalo en mi escritorio", "guarda en mi escritorio",
+            "guardalo en el escritorio", "en mi escritorio", "en el escritorio",
+        )
+        return any(obj in normal for obj in objetivos)
+
+    def _usa_cerebro_cli_agente(self):
+        """¿Está disponible Antigravity CLI y el usuario opera en modo CLI?"""
+        proveedor = (self.config.get("IA", "provider") or "gemini_cli").lower()
+        if proveedor not in ("gemini_cli", "agy_cli"):
+            return False
+        disponible = getattr(self.brain, "proveedor_disponible", None)
+        return bool(callable(disponible) and disponible("agy_cli"))
+
+    def _resumir_busqueda_web(self, consulta):
+        prompt = (
+            f"Busca información actualizada en la web sobre: '{consulta}'. "
+            "Haz un resumen claro, directo y natural de los puntos principales "
+            "en un párrafo breve listo para ser leído en voz alta, sin Markdown ni listas."
+        )
+        try:
+            proveedor = self.config.get("IA", "provider") or "gemini_cli"
+            with self._pensando_con_ia(modo="pensando", detalle=f"Resumiendo {consulta[:32]}") as turno:
+                respuesta = self.brain.generate(
+                    prompt=prompt,
+                    provider=proveedor,
+                    con_respaldo=bool(self.config.get("IA", "auto_fallback")),
+                )
+            if not self._turno_vigente(turno):
+                return False
+            self._responder(
+                f"[KALIX (Resumen Web)]: {respuesta}",
+                widget=("Resumen Web", "Resumen listo.", "✅", 5000))
+            return True
+        except Exception as e:
+            if self._es_error_tipo(e, CanceladoPorUsuario):
+                return False
+            self.terminal_signal.emit(f">>> [ERROR RESUMEN WEB]: {e}")
+            self._responder(texto_voz=self._excusa_de_ia(e))
+            return False
+
+    def _ejecutar_con_agente(self, texto, texto_lower):
+        """Ejecuta una tarea real en segundo plano usando Antigravity CLI (`agy`)."""
+        normal = normalizar_intencion(texto_lower)
+        en_escritorio = any(k in normal for k in ("escritorio", "desktop"))
+        cwd = self._ruta_escritorio_real() if en_escritorio else None
+        python_exe = sys.executable if not getattr(sys, "frozen", False) else "python"
+
+        instrucciones_extra = [
+            f"Directorio de trabajo actual: {cwd or 'workspace dedicado de KALIX'}.",
+            "Si necesitas crear un documento Word (.docx), usa Python con la librería python-docx "
+            f"(puedes ejecutar \"{python_exe}\"), guarda el archivo directamente en el directorio actual "
+            "y elimina cualquier script temporal al terminar.",
+            "Si necesitas crear y ejecutar un script de Python, hazlo en el directorio actual y verifica que funcione.",
+            "Al finalizar, responde en una o dos frases cortas, en texto plano sin Markdown ni asteriscos, "
+            "confirmando qué hiciste y el nombre del archivo creado si aplica.",
+        ]
+        prompt_agente = f"{texto.strip()}\n\n" + "\n".join(instrucciones_extra)
+
+        self._responder(
+            ">>> [AGENTE IA] 🤖 Trabajando en segundo plano con Antigravity...",
+            "Dame un momento, estoy trabajando en eso.",
+            widget=("Agente IA", "Preparando entorno...", "🤖", 0))
+
+        def _al_progresar(step_type, etiqueta):
+            self._emitir_estado_ia("trabajando", etiqueta)
+            self.widget_signal.emit("Agente IA", etiqueta, "🤖", 0)
+
+        try:
+            with self._pensando_con_ia(modo="trabajando", detalle="Iniciando agente...") as turno:
+                respuesta = self.brain.ejecutar_tarea_agente(
+                    prompt=prompt_agente,
+                    cwd=cwd,
+                    mode="auto",
+                    on_progreso=_al_progresar,
+                )
+            if not self._turno_vigente(turno):
+                self.terminal_signal.emit(">>> [AGENTE IA] 🗑️ Descartado: lo cancelaste.")
+                return False
+            self._responder(
+                f"[KALIX (Agente)]: {respuesta}",
+                widget=("Agente IA", "Tarea completada.", "✅", 5000))
+            return True
+        except Exception as e:
+            if self._es_error_tipo(e, CanceladoPorUsuario):
+                self.widget_signal.emit("Agente IA", "Cancelado.", "🛑", 3000)
+                return False
+            self.terminal_signal.emit(f">>> [ERROR AGENTE IA]: {e}")
+            self.widget_signal.emit("Agente IA", f"Error: {e}", "❌", 6000)
+            self._responder(texto_voz=self._excusa_de_ia(e))
+            return False
+
     def _h_programa_un(self, texto, texto_lower):
+        if self._usa_cerebro_cli_agente():
+            return self._ejecutar_con_agente(texto, texto_lower)
+
         self._responder(
             ">>> [DEV_AGENT] 🟢 Activando modo de desarrollo autónomo...",
             "Activando agente de desarrollo.",
@@ -2257,8 +2688,8 @@ class NeuralThread(QThread):
             prompt = (f"Actúa como un desarrollador experto en Python. {texto}. "
                       f"Devuélveme ÚNICAMENTE el código en Python, sin markdown "
                       f"extra, solo el bloque ```python ... ```")
-            with self._pensando_con_ia() as turno:
-                respuesta = self.brain.generate(prompt=prompt, provider="gemini")
+            with self._pensando_con_ia(modo="trabajando", detalle="Generando código...") as turno:
+                respuesta = self.brain.generate(prompt=prompt)
             if not self._turno_vigente(turno):
                 self.terminal_signal.emit(
                     ">>> [DEV_AGENT] 🗑️ Descartado: lo cancelaste.")
@@ -2286,6 +2717,8 @@ class NeuralThread(QThread):
                     "El script falló al ejecutarse.",
                     widget=("DevAgent", "El script falló al ejecutarse.", "❌", 6000))
         except Exception as e:
+            if self._es_error_tipo(e, CanceladoPorUsuario):
+                return
             self.terminal_signal.emit(f">>> [ERROR DEV]: {str(e)}")
             self.widget_signal.emit("DevAgent", f"Error: {e}", "❌", 6000)
 
@@ -2293,19 +2726,16 @@ class NeuralThread(QThread):
     # Manejadores: archivos
     # ------------------------------------------------------------
     def _h_crea_un_archivo(self, texto, texto_lower):
-        resto = texto_lower
-        for basura in ["crea un archivo llamado", "crea una nota llamada",
+        resto = self._recortar_prefijo(texto, texto_lower, ["crea un archivo llamado", "crea una nota llamada",
                        "crea el archivo llamado", "crea un archivo",
-                       "crea una nota", "crea el archivo"]:
-            resto = resto.replace(basura, "")
-        resto = resto.strip()
+                       "crea una nota", "crea el archivo"])
 
-        if " con el contenido " in resto:
-            nombre, contenido = resto.split(" con el contenido ", 1)
-        elif " que diga " in resto:
-            nombre, contenido = resto.split(" que diga ", 1)
-        else:
-            nombre, contenido = resto, ""
+        nombre, contenido = resto, ""
+        for separador in [" con el contenido ", " que diga "]:
+            indice = resto.lower().find(separador)
+            if indice >= 0:
+                nombre, contenido = resto[:indice], resto[indice + len(separador):]
+                break
 
         self._responder(
             f"[KALIX]: {self.file_controller.crear_archivo(nombre.strip(), contenido.strip())}")
@@ -2345,34 +2775,40 @@ class NeuralThread(QThread):
             list(COMANDOS_ARCHIVO) + ["llamado", "descargas", "documentos",
                                       "escritorio", "por favor", "kalix"])
         if not objetivo:
-            return
+            return False
 
         if abrir:
             ruta = self.file_reader.find_file(objetivo)
             if ruta:
                 os.startfile(ruta)
+                return True
             else:
                 self._responder(f"[KALIX]: No encontré ningún archivo "
                                 f"llamado '{objetivo}'.")
-            return
+            return False
 
         contenido = self.file_reader.extract_text(objetivo)
-        if "Error" in contenido:
+        if es_error_archivo(contenido):
             self._responder(f"[KALIX]: {contenido}",
                             "No pude leer ese archivo.")
-            return
+            return False
 
         # provider=None: se usa el que tenga puesto el usuario. Forzar Ollama
         # aquí dejaba la función muerta en cualquier equipo sin Ollama
         # levantado, aunque Gemini estuviera perfectamente configurado.
         try:
-            with self._pensando_con_ia():
+            with self._pensando_con_ia() as turno:
                 respuesta = self.brain.generate(prompt=f"Resume:\n{contenido}")
         except Exception as e:
+            if not self._turno_vigente(turno):
+                return False
             self.terminal_signal.emit(f">>> [ERROR RESUMEN]: {e}")
             self._responder(texto_voz=self._excusa_de_ia(e))
-            return
-        self._responder(f"[KALIX]: {respuesta}")
+            return False
+        if self._turno_vigente(turno):
+            self._responder(f"[KALIX]: {respuesta}")
+            return True
+        return False
 
     # ------------------------------------------------------------
     # Manejadores: inventario
@@ -2441,12 +2877,9 @@ class NeuralThread(QThread):
     # ------------------------------------------------------------
     def _h_escribe(self, texto, texto_lower):
         self.terminal_signal.emit(">>> [SISTEMA] ⌨️ Usando teclado virtual...")
-        if "escribe " in texto_lower:
-            a_escribir = texto_lower.split("escribe ", 1)[1]
-        else:
-            a_escribir = texto_lower.split("redacta ", 1)[1]
+        a_escribir = self._recortar_prefijo(texto, texto_lower, ["escribe", "redacta"])
         self._responder(
-            f"[KALIX]: {self.manos.escribir_texto(a_escribir.strip().capitalize())}")
+            f"[KALIX]: {self.manos.escribir_texto(a_escribir)}")
 
     def _h_presiona(self, texto, texto_lower):
         self.terminal_signal.emit(">>> [SISTEMA] ⌨️ Ejecutando pulsación...")
@@ -2476,7 +2909,8 @@ class NeuralThread(QThread):
             f"[KALIX (IoT)]: {self.iot.control_device(dispositivo, estado)}")
 
     def _h_modo_cine(self, texto, texto_lower):
-        escena = ("cine" if "cine" in texto_lower or "película" in texto_lower
+        normal = normalizar_intencion(texto_lower)
+        escena = ("cine" if "cine" in normal or "pelicula" in normal
                   else "buenos días")
         self.terminal_signal.emit(
             f">>> [SISTEMA] 🎬 Activando Macro IoT: {escena.upper()}...")
@@ -2509,20 +2943,20 @@ class NeuralThread(QThread):
         programa = quitar_palabras(
             texto_lower, ["abrir", "abre", "inicia", "el", "la", "los", "las"])
         if not programa:
-            return
+            return False
 
         # abrir_url() en vez de os.system("start ..."): abre en el navegador
         # predeterminado del usuario y no lanza una consola de por medio.
         if "youtube" in programa:
-            self.manos.abrir_url("https://www.youtube.com")
-            respuesta = "Abriendo YouTube"
+            respuesta = self.manos.abrir_url("https://www.youtube.com")
         elif "google" in programa:
-            self.manos.abrir_url("https://www.google.com")
-            respuesta = "Abriendo Google"
+            respuesta = self.manos.abrir_url("https://www.google.com")
         else:
             respuesta = self.manos.abrir_programa(programa)
 
         self._responder(f"[KALIX]: {respuesta}")
+        return not str(respuesta).startswith(("No encontré", "No pude", "[Error del Sistema]:",
+                                             "Error al abrir la URL:"))
 
     # ------------------------------------------------------------
     # Manejadores: descargas
@@ -2590,6 +3024,7 @@ class NeuralThread(QThread):
         self.widget_signal.emit("Descarga", respuesta,
                                 "✅" if exito else "❌", 6000)
         self._responder(f"[KALIX]: {respuesta}")
+        return exito
 
     def _h_descarga_el_audio(self, texto, texto_lower):
         consulta = self._consulta_multimedia(texto, texto_lower, [
@@ -2614,6 +3049,7 @@ class NeuralThread(QThread):
         self.widget_signal.emit("Descarga", respuesta,
                                 "✅" if exito else "❌", 6000)
         self._responder(f"[KALIX]: {respuesta}")
+        return exito
 
     def _h_convierte_el_archivo(self, texto, texto_lower):
         resto = quitar_palabras(texto_lower, ["convierte el archivo"])
@@ -2632,8 +3068,11 @@ class NeuralThread(QThread):
         self._responder(f"[KALIX]: {respuesta}")
 
     def _h_spotify(self, texto, texto_lower):
-        busqueda = quitar_palabras(
-            texto_lower, ["reproduce", "pon", "en spotify", "spotify"])
+        busqueda = limpiar_busqueda_spotify(texto)
+        if not busqueda:
+            self.widget_signal.emit("Spotify", "Abriendo Spotify...", "🎵", 4000)
+            self._responder(f"[KALIX]: {self.manos.abrir_programa('spotify')}")
+            return
         self.widget_signal.emit("Spotify", f"Buscando: {busqueda}...", "🎵", 6000)
         self._responder(f"[KALIX]: {self.manos.reproducir_en_spotify(busqueda)}")
 
@@ -2725,11 +3164,13 @@ class NeuralThread(QThread):
                 self._responder(f"[KALIX]: No pude completar la acción: {e}")
             return
 
-        self._confirmacion_pendiente = {
-            "descripcion": descripcion,
-            "accion": accion,
-            "creado": time.time(),
-        }
+        with self._bloqueo_confirmacion:
+            self._confirmacion_pendiente = {
+                "clave": object(),
+                "descripcion": descripcion,
+                "accion": accion,
+                "creado": time.time(),
+            }
         self._responder(
             f">>> [CONFIRMACIÓN] ⚠️ {descripcion}\n"
             "Di 'confirmar' para continuar, o 'cancelar' para descartarlo.",
@@ -2746,14 +3187,22 @@ class NeuralThread(QThread):
             return False
         return True
 
-    def _confirmar(self):
+    def _retirar_confirmacion(self, esperada):
+        with self._bloqueo_confirmacion:
+            if not self._confirmacion_vigente():
+                return None
+            pendiente = self._confirmacion_pendiente
+            if esperada and pendiente["clave"] is not esperada.clave:
+                return None
+            self._confirmacion_pendiente = None
+            return pendiente
+
+    def _confirmar(self, esperada=None):
         """Ejecuta la acción pendiente."""
-        if not self._confirmacion_vigente():
+        pendiente = self._retirar_confirmacion(esperada)
+        if not pendiente:
             self._responder("[KALIX]: No hay nada pendiente de confirmar.")
             return
-
-        pendiente = self._confirmacion_pendiente
-        self._confirmacion_pendiente = None  # se consume: nunca se ejecuta dos veces
 
         self.terminal_signal.emit(f">>> [SISTEMA] ✅ Confirmado: {pendiente['descripcion']}")
         try:
@@ -2763,13 +3212,13 @@ class NeuralThread(QThread):
         except Exception as e:
             self._responder(f"[KALIX]: No pude completar la acción: {e}")
 
-    def _cancelar_confirmacion(self):
+    def _cancelar_confirmacion(self, esperada=None):
         """Descarta la acción pendiente."""
-        if not self._confirmacion_pendiente:
+        pendiente = self._retirar_confirmacion(esperada)
+        if not pendiente:
             self._responder("[KALIX]: No hay nada pendiente que cancelar.")
             return
-        descripcion = self._confirmacion_pendiente["descripcion"]
-        self._confirmacion_pendiente = None
+        descripcion = pendiente["descripcion"]
         self._responder("[KALIX]: Cancelado. No hice nada.", "Cancelado. No hice nada.")
         self.terminal_signal.emit(f">>> [SISTEMA] 🚫 Descartado: {descripcion}")
 
@@ -2826,7 +3275,7 @@ class NeuralThread(QThread):
 
                 if hubo_cambio and not primera_pasada:
                     texto = self.vision.read_screen(1)
-                    if texto and not texto.startswith("Error") and "No detecté" not in texto:
+                    if texto and not es_error_visual(texto):
                         # Solo el principio: leer una pantalla entera en voz
                         # alta es interminable y el usuario pierde el hilo.
                         fragmento = texto.strip()[:400]
@@ -2850,7 +3299,7 @@ class NeuralThread(QThread):
     # ============================================================
     # 📥 COLA DE COMANDOS (FASE 8.3)
     # ============================================================
-    def encolar(self, texto, origen="voz"):
+    def encolar(self, texto, origen="voz", *, decision=None):
         """
         Punto de entrada de todo lo que pide el usuario.
 
@@ -2863,7 +3312,8 @@ class NeuralThread(QThread):
         if not texto or len(texto.strip()) <= 2:
             return None
 
-        if self._es_corte(texto):
+        interrumpio = origen == "voz" and bool(getattr(texto, "interrumpio", False))
+        if self._es_corte(texto, estaba_hablando=interrumpio):
             self.cancelar_en_curso()
             return None
 
@@ -2885,7 +3335,7 @@ class NeuralThread(QThread):
         # Hablando hay eco propio que filtrar y el filtro anti-eco ya sabe
         # separar la voz del usuario; callado no hay nada que filtrar, y por
         # eso hace falta la puerta.
-        hablando = bool(getattr(self.voice, "is_speaking", False))
+        hablando = bool(getattr(self.voice, "is_speaking", False)) or interrumpio
         if self.pensando and origen == "voz" and not hablando:
             self.terminal_signal.emit(
                 f">>> [PENSANDO] 🔇 Ignoré «{texto.strip()}»: estoy esperando "
@@ -2911,13 +3361,13 @@ class NeuralThread(QThread):
             self._invalidar_turno()
 
         self._comandos_creados += 1
-        comando = Comando(texto=texto, origen=origen,
+        comando = Comando(texto=texto, origen=origen, decision=decision,
                           identificador=f"cmd{self._comandos_creados}")
         self._anunciar(comando, Estado.ENCOLADO)
         self._cola.put(comando)
         return comando
 
-    def _es_corte(self, texto):
+    def _es_corte(self, texto, estaba_hablando=False):
         """
         ¿Es un "cállate" y hay algo que callar?
 
@@ -2928,21 +3378,16 @@ class NeuralThread(QThread):
         """
         # Sin tildes a los dos lados: "callate" y "cállate" son la misma
         # orden, y el transcriptor entrega una u otra según le dé.
-        limpio = normalizar_intencion(texto).strip(" \t\n.,;:¿?¡!")
+        limpio = normalizar_intencion(self._sin_nombre(texto)).strip(" \t\n.,;:¿?¡!")
 
         # "kalix, cancela" tiene que valer igual que "cancela". El nombre se
         # quita en procesar_comando, pero el corte se decide ANTES de llegar
         # ahí: a propósito, porque si entrara en la cola esperaría detrás del
         # comando lento que precisamente se quiere cortar.
-        nombre = normalizar_intencion(
-            str(self.config.get("Voice", "wake_word") or "kalix"))
-        if nombre and limpio.startswith(nombre + " "):
-            limpio = limpio[len(nombre) + 1:].lstrip()
-
         if limpio not in _CANCELAR_NORM:
             return False
 
-        return bool(self._cola.qsize()
+        return bool(estaba_hablando or self._cola.qsize()
                     or self._comando_en_curso
                     or self.pensando
                     or getattr(self.voice, "is_speaking", False))
@@ -2973,24 +3418,32 @@ class NeuralThread(QThread):
         """Existe para poder montar el estado en los tests."""
         self._pensando_turno = self._turno if valor else None
 
+    def _emitir_estado_ia(self, estado, detalle=""):
+        """Emite el estado de pensamiento/trabajo hacia la ventana y animaciones."""
+        senal = getattr(self, "ia_estado_signal", None)
+        if senal is not None and hasattr(senal, "emit"):
+            try:
+                senal.emit(estado, detalle or "")
+            except Exception:
+                pass
+
     def _invalidar_turno(self):
         """
-        Da por caducado lo que la IA esté cocinando ahora mismo.
-
-        No mata la petición -no se puede interrumpir una llamada HTTP desde
-        otro hilo-, pero cuando vuelva, quien la pidió verá que su turno ya
-        pasó y tirará la respuesta en vez de decirla. Para el usuario el
-        efecto es el mismo: KALIX deja de hablar de Nikola Tesla.
-
-        Aquí se avisa, y solo aquí. Antes lo decían dos sitios: uno al
-        cancelar y otro cuando la respuesta llegaba tarde, así que el
-        segundo aparecía en la consola después de la pregunta siguiente y
-        parecía referirse a ella.
+        Da por caducado lo que la IA esté cocinando ahora mismo y aborta
+        cualquier subproceso CLI activo (gemini / agy).
         """
         if self.pensando:
             self.terminal_signal.emit(
                 ">>> [IA] 🗑️ Descarto lo que estaba preparando.")
         self._turno += 1
+        brain = getattr(self, "brain", None)
+        cancelar = getattr(brain, "cancelar_activo", None) if brain is not None else None
+        if callable(cancelar):
+            try:
+                cancelar()
+            except Exception:
+                pass
+        self._emitir_estado_ia("inactivo", "")
         return self._turno
 
     def _turno_vigente(self, turno):
@@ -2998,15 +3451,16 @@ class NeuralThread(QThread):
         return turno == self._turno
 
     @contextlib.contextmanager
-    def _pensando_con_ia(self):
+    def _pensando_con_ia(self, modo="pensando", detalle=""):
         """
-        Marca el rato en que KALIX espera a la IA.
-
-        Devuelve el número de turno, para que quien lo use pueda comprobar
-        al volver si su respuesta sigue interesando.
+        Marca el rato en que KALIX espera a la IA y notifica el estado visual
+        (`pensando` o `trabajando`) para que las animaciones reaccionen.
         """
         turno = self._turno
         self._pensando_turno = turno
+        emitir = getattr(self, "_emitir_estado_ia", None)
+        if callable(emitir):
+            emitir(modo, detalle)
         try:
             yield turno
         finally:
@@ -3015,6 +3469,8 @@ class NeuralThread(QThread):
             # la pregunta NUEVA sigue esperando a la IA.
             if self._pensando_turno == turno:
                 self._pensando_turno = None
+                if callable(emitir):
+                    emitir("inactivo", "")
 
     def cancelar_en_curso(self):
         """
@@ -3025,6 +3481,7 @@ class NeuralThread(QThread):
         diciendo y tirar lo que venía detrás, que es lo que el usuario
         quiere cuando dice "para".
         """
+        self._descartar_pendientes()
         descartados = 0
         while True:
             try:
@@ -3033,6 +3490,8 @@ class NeuralThread(QThread):
                 break
             if comando is not None:
                 self._anunciar(comando, Estado.CANCELADO)
+                if comando.tarea_id is not None:
+                    self.tarea_resultado_signal.emit(comando.tarea_id, False, "Cancelada antes de ejecutar")
                 descartados += 1
             self._cola.task_done()
 
@@ -3064,7 +3523,7 @@ class NeuralThread(QThread):
 
         Devuelve una lista de lo que se detuvo, para poder decirlo.
         """
-        detenido = []
+        detenido = self._descartar_pendientes()
 
         descartados = self.cancelar_en_curso()
         if descartados:
@@ -3079,6 +3538,11 @@ class NeuralThread(QThread):
         except Exception:
             pass
 
+        try:
+            if self.motor_macros.cancelar_reproduccion():
+                detenido.append("la reproducción de macro")
+        except Exception:
+            pass
         try:
             if getattr(self.motor_macros, "grabando", False):
                 self.motor_macros.detener_escucha()
@@ -3102,13 +3566,6 @@ class NeuralThread(QThread):
             self.lector_continuo_activo = False
             detenido.append("el lector continuo")
 
-        # Una acción irreversible a medio confirmar también se descarta: el
-        # freno significa "no hagas nada más", y eso incluye lo que estaba a
-        # una palabra de ejecutarse.
-        if self._confirmacion_pendiente:
-            self._confirmacion_pendiente = None
-            detenido.append("la confirmación pendiente")
-
         resumen = ("Detuve " + ", ".join(detenido) + "."
                    if detenido else "No había nada en marcha.")
         self.terminal_signal.emit(f">>> [FRENO] 🛑 {resumen}")
@@ -3129,11 +3586,24 @@ class NeuralThread(QThread):
             self._comando_en_curso = comando
             self._anunciar(comando, Estado.EJECUTANDO)
             try:
-                self.procesar_comando(comando.texto, origen=comando.origen)
-                self._anunciar(comando, Estado.TERMINADO)
+                if comando.decision is not None:
+                    exito = self._resolver_revision(*comando.decision)
+                    detalle = "Decisión atendida" if exito else "Solicitud no vigente"
+                elif comando.tarea_id is not None and comando.texto.lower().startswith(("macro:", "macro ")):
+                    nombre = comando.texto[6:].strip()
+                    exito, detalle = self.motor_macros.ejecutar_macro(nombre, esperar=True)
+                else:
+                    exito = self.procesar_comando(comando.texto, origen=comando.origen) is not False
+                    detalle = "Ejecutada" if exito else "Falló la ejecución"
+                if not comando.resultado_pendiente:
+                    self._anunciar(comando, Estado.TERMINADO if exito else Estado.FALLIDO)
+                    if comando.tarea_id is not None:
+                        self.tarea_resultado_signal.emit(comando.tarea_id, exito, detalle)
             except Exception as e:
                 self._anunciar(comando, Estado.FALLIDO)
                 self.terminal_signal.emit(f">>> [ERROR KERNEL]: {e}")
+                if comando.tarea_id is not None:
+                    self.tarea_resultado_signal.emit(comando.tarea_id, False, str(e))
             finally:
                 self._comando_en_curso = None
                 self._cola.task_done()
@@ -3203,9 +3673,14 @@ class NeuralThread(QThread):
         fallos_seguidos = 0
         while self.running:
             try:
-                self.encolar(self.voice.listen(continuous=True), origen="voz")
+                texto = self.voice.listen(continuous=True)
+                if not self.running:
+                    break
+                self.encolar(texto, origen="voz")
                 fallos_seguidos = 0
             except Exception as e:
+                if not self.running:
+                    break
                 # Abrir el micrófono puede fallar por causas ajenas a KALIX:
                 # desconectar el USB, que Windows lo reasigne, que otra app
                 # lo tome en exclusiva. listen() protege lo de dentro, pero
@@ -3221,6 +3696,42 @@ class NeuralThread(QThread):
                         texto_voz="Perdí el micrófono. Sigo intentándolo.")
                 # Sin pausa esto sería un bucle de errores a toda velocidad.
                 time.sleep(min(fallos_seguidos, 5))
+    def _trabajo_en_turno(self, funcion, al_terminar):
+        """Reserva el turno antes de lanzar el hilo y descarta resultados tardíos."""
+        turno = self._turno
+        self._pensando_turno = turno
+        comando = self._comando_en_curso
+        tarea_id = getattr(comando, "tarea_id", None)
+        if comando is not None:
+            comando.resultado_pendiente = True
+
+        def ejecutar():
+            exito, detalle = False, "Cancelada durante la ejecución"
+            try:
+                resultado = funcion()
+                if self._turno_vigente(turno):
+                    mostrado = al_terminar(resultado)
+                    resultado_fallido = (isinstance(resultado, tuple) and resultado
+                                         and resultado[0] is False)
+                    exito = mostrado is not False and not resultado_fallido
+                    detalle = "Ejecutada" if exito else str(resultado)
+            except Exception as e:
+                detalle = str(e)
+                if self._turno_vigente(turno):
+                    self._responder(f"[KALIX]: No pude completar la tarea: {e}")
+            finally:
+                if self._pensando_turno == turno:
+                    self._pensando_turno = None
+                if comando is not None:
+                    estado = (Estado.CANCELADO if not self._turno_vigente(turno)
+                              else Estado.TERMINADO if exito else Estado.FALLIDO)
+                    self._anunciar(comando, estado)
+                if tarea_id is not None:
+                    self.tarea_resultado_signal.emit(tarea_id, exito, detalle)
+        hilo = threading.Thread(target=ejecutar, daemon=True)
+        hilo.start()
+        return hilo
+
     def _trabajo_academico(self, etiqueta, funcion):
         """
         Ejecuta una tarea del modo estudiante en segundo plano.
@@ -3230,17 +3741,21 @@ class NeuralThread(QThread):
         self.widget_signal.emit("Modo Estudiante", f"{etiqueta}...", "🎓", 0)
         self.terminal_signal.emit(f">>> [ESTUDIANTE] {etiqueta}...")
 
-        def ejecutar():
-            try:
-                resultado = funcion()
-            except Exception as e:
-                resultado = f"No pude completar la tarea académica: {e}"
+        def mostrar(resultado):
+            fallo = (str(resultado).startswith(("No pude procesar la petición académica:",
+                                               "No me diste ningún material."))
+                     or resultado in ("No tengo el lector de archivos disponible.",
+                                      "No tengo el córtex visual disponible.",
+                                      "No logré leer texto en la pantalla.")
+                     or (isinstance(resultado, str) and es_error_archivo(resultado)))
             self._responder(
                 f"[KALIX (Estudiante)]:\n{resultado}",
-                widget=("Modo Estudiante", f"{etiqueta} listo", "✅", 5000),
+                widget=("Modo Estudiante", f"{etiqueta} {'falló' if fallo else 'listo'}",
+                        "⚠️" if fallo else "✅", 5000),
                 bloqueante=True)
+            return not fallo
 
-        threading.Thread(target=ejecutar, daemon=True).start()
+        return self._trabajo_en_turno(funcion, mostrar)
 
     def procesar_comando(self, texto, origen="voz"):
         """
@@ -3255,19 +3770,19 @@ class NeuralThread(QThread):
         -la compuerta del modo silencio, la normalización del texto y el
         apagado de emergencia- y la salida por defecto hacia la IA.
         """
+        texto = self._sin_nombre(texto)
         texto_lower = texto.lower().strip()
+        normal = normalizar_intencion(texto_lower)
         self.ultima_intencion = None
 
         if origen == "voz":
             if self.modo_silencio:
-                if any(f in texto_lower for f in ["kalix despierta", "vuelve a escuchar",
-                                                  "actívate", "reanudar escucha"]):
+                if re.match(r"^(?:despierta|vuelve a escuchar|activate|reanudar escucha)\b", normal):
                     self.modo_silencio = False
                     self._responder(">>> [KALIX]: 🟢 Sistema reactivado.",
                                     "Sistemas en línea, te escucho.")
                 return
-            if any(f in texto_lower for f in ["deja de escuchar", "modo silencio",
-                                              "suspender escucha", "vete a dormir"]):
+            if re.match(r"^(?:deja de escuchar|modo silencio|suspender escucha|vete a dormir)\b", normal):
                 self.modo_silencio = True
                 self._responder(">>> [KALIX]: 🔴 Modo Silencio ACTIVADO.",
                                 "Micrófono silenciado.")
@@ -3279,48 +3794,28 @@ class NeuralThread(QThread):
         # El nombre sale del Panel de Control ("Voz / Palabra clave"): estaba
         # quemado como "kalix", así que quien lo cambiara en los ajustes
         # seguía teniendo que decir "kalix" para que se le ignorara.
-        nombre = str(self.config.get("Voice", "wake_word") or "kalix").lower().strip()
-        if nombre and texto_lower.startswith(nombre + " "):
-            texto_lower = texto_lower[len(nombre) + 1:].lstrip()
-
         # --- Apagado de emergencia ---
         # No pasa por el registro a propósito: tiene que funcionar aunque la
-        # tabla esté mal, y mata el proceso en vez de devolver una respuesta.
+        # tabla esté mal. La ventana recibe el cierre en el hilo de Qt.
         if self._es_apagado_de_emergencia(texto_lower):
-            # Bloqueante y no en un hilo: si no, os._exit() mata el proceso
-            # antes de que dé tiempo a decir nada.
+            self.freno_de_emergencia()
+            # El aviso termina antes de solicitar el cierre de la ventana.
             self._responder(
                 ">>> [SISTEMA] ⚠️ Iniciando secuencia de apagado...",
                 "Desconectando sistemas centrales. Hasta luego, Arquitecto.",
                 bloqueante=True)
-            # Se libera el hardware antes de morir. os._exit() no ejecuta
-            # nada de lo que hay después -ni atexit, ni destructores, ni el
-            # _liberar_recursos() de la ventana-, así que lo que no se
-            # suelte aquí a mano no se suelta.
-            #
-            # Antes solo se paraba la cámara. Faltaba el motor de voz, y con
-            # él quedaban el dispositivo de audio tomado y los MP3
-            # temporales de la respuesta a medias tirados en la carpeta.
-            self.centinela_activo = False
-            self.lector_continuo_activo = False
-            try:
-                self.autopilot.detener()
-            except Exception:
-                pass
-            self._parar_gestos()   # antes que la cámara: es uno de sus consumidores
-            self.vision.stop_camera()
-            try:
-                self.voice.shutdown()   # mixer, hilo del TTS y temporales
-            except Exception:
-                pass
-            os._exit(0)
+            # El cierre común cancela y espera la limpieza de los motores
+            # del núcleo, de la ventana y del HUD antes de salir del proceso.
+            self.running = False
+            self.apagado_signal.emit()
+            return True
 
         # --- Despacho ---
         intencion = self.registro.resolver(texto_lower, origen=origen)
         if intencion:
             self.ultima_intencion = intencion.id
             try:
-                intencion.handler(texto, texto_lower)
+                resultado = intencion.handler(texto, texto_lower)
             except Exception as e:
                 # Un manejador que revienta no puede llevarse por delante el
                 # hilo de escucha: sin esto, un fallo en una sola intención
@@ -3328,10 +3823,11 @@ class NeuralThread(QThread):
                 self._responder(
                     f">>> [ERROR] La intención '{intencion.id}' falló: {e}",
                     "Algo falló al ejecutar ese comando.")
-            return
+                return False
+            return resultado is not False
 
         # --- Salida por defecto: nadie la reclamó, va a la IA ---
-        self._chat_con_ia(texto)
+        return self._chat_con_ia(texto)
 
     #: Órdenes que matan el proceso. Sin tildes: es la forma normalizada
     #: con la que se comparan, porque el transcriptor entrega "apagate"
@@ -3366,8 +3862,10 @@ class NeuralThread(QThread):
     #: no le dice nada a nadie; lo que importa no es la marca sino que es
     #: el de casa y rinde menos.
     CEREBROS_EN_VOZ = {
+        "gemini_cli": "Gemini",
+        "agy_cli": "Antigravity",
         "gemini": "Gemini",
-        "openrouter": "OpenRouter",
+        "openai": "OpenAI",
         "ollama": "el cerebro local",
     }
 
@@ -3401,6 +3899,11 @@ class NeuralThread(QThread):
             return ""  # ya se avisó de este mismo salto
         self._cerebro_degradado = respondio
 
+        if getattr(self.brain, "motivo_enrutamiento", "") == "tarea sencilla":
+            self._cerebro_degradado = None
+            return ""
+        if getattr(self.brain, "motivo_enrutamiento", "") == "cuota de OpenAI":
+            return "OpenAI informó falta de saldo o un límite de facturación; te responde el cerebro de respaldo."
         nombre_pedido = self.CEREBROS_EN_VOZ.get(pedido, pedido)
         nombre_real = self.CEREBROS_EN_VOZ.get(respondio, respondio)
 
@@ -3419,87 +3922,80 @@ class NeuralThread(QThread):
         """
         Conversación libre: lo que ninguna intención reclama.
 
-        FASE 1.2: no se fuerza Gemini. Se usa el proveedor elegido en el
-        Panel de Control, con respaldo automático a los demás si falla.
+        En modo CLI despacha preguntas rápidas a `gemini_cli`, tareas de
+        archivos/Word/código a `agy_cli` y búsquedas en navegador con resumen
+        en paralelo.
         """
-        proveedor = self.config.get("IA", "provider") or "gemini"
-        # La personalidad se nombra aquí, en cada respuesta, y no solo
-        # al arrancar: es lo que permite comprobar de un vistazo si el
-        # cambio hecho en el Panel llegó de verdad al proceso que está
-        # hablando, en vez de deducirlo del tono -que es justo lo que
-        # no se puede juzgar a ojo.
+        texto_lower = texto.lower().strip()
+        if "busca en mi navegador" in texto_lower or "busca en el navegador" in texto_lower:
+            handler_web = getattr(self, "_h_busca_en_internet", None)
+            if callable(handler_web):
+                return handler_web(texto, texto_lower)
+
+        usa_agente = getattr(self, "_usa_cerebro_cli_agente", None)
+        es_agente = getattr(self, "_es_peticion_agente", None)
+        if callable(usa_agente) and callable(es_agente) and usa_agente() and es_agente(texto_lower):
+            return self._ejecutar_con_agente(texto, texto_lower)
+
+        proveedor = self.config.get("IA", "provider") or "gemini_cli"
         personalidad = getattr(self.brain, "personalidad_nombre", "?")
         self.terminal_signal.emit(
             f">>> [SISTEMA] Procesando con IA ({proveedor} | {personalidad})...")
         try:
-            with self._pensando_con_ia() as turno:
+            modo_visual = "trabajando" if proveedor == "agy_cli" else "pensando"
+            with self._pensando_con_ia(modo=modo_visual, detalle="Consultando IA...") as turno:
                 respuesta = self.brain.generate(
                     prompt=texto,
                     provider=proveedor,
                     con_respaldo=bool(self.config.get("IA", "auto_fallback")),
                 )
 
-            # Entre que se pidió y que llegó pueden haber pasado varios
-            # segundos, y en ese rato el usuario ha podido cortar o pedir
-            # otra cosa. Si su turno ya pasó, la respuesta no se dice ni se
-            # escribe: llegó tarde y ya no le interesa a nadie.
-            #
-            # Y se va en silencio. Avisar aquí ponía el mensaje en la
-            # consola DESPUÉS de la pregunta siguiente, como si hablara de
-            # ella. El aviso ya se dio al cortar, que es cuando el usuario
-            # lo esperaba.
             if not self._turno_vigente(turno):
                 print(f"[KALIX] Respuesta del turno {turno} descartada "
                       f"(llegó tarde).")
-                return
+                return False
 
-            # Quién contestó DE VERDAD. Si Gemini agota su cuota diaria,
-            # la cadena de respaldo entrega la pregunta a Ollama y la
-            # respuesta llega igual: sin error y, hasta ahora, sin aviso.
-            # Se acababa juzgando a un modelo por lo que escribió otro
-            # mucho más pequeño, que además obedece la personalidad a
-            # medias.
             respondio = getattr(self.brain, "ultimo_proveedor", None)
             aviso = self._aviso_de_cerebro(proveedor, respondio)
             if aviso:
                 self.terminal_signal.emit(f">>> [SISTEMA] ⚠️ {aviso}")
 
-            # Ya no se limpia el markdown aquí: de eso se encarga el motor
-            # de voz, que es quien sabe qué se lee mal. Lo que se escribe en
-            # la consola conserva el formato tal cual llegó.
             limpio = respuesta
             self._responder(f"[KALIX]: {respuesta}",
                             texto_voz=f"{aviso} {respuesta}" if aviso else None)
 
-            # FASE 5.1: el turno se archiva en la memoria vectorial para que
-            # KALIX recuerde de qué se habló en sesiones anteriores. En un
-            # hilo aparte: generar el embedding tarda y no debe retrasar la
-            # respuesta hablada.
             if self.config.get("IA", "save_history"):
                 threading.Thread(
-                    target=self.brain.memory.guardar_conversacion,
+                    target=self._guardar_conversacion_si_permitida,
                     args=(texto, limpio),
                     daemon=True
                 ).start()
+            return True
         except Exception as e:
-            # Antes esto solo se escribía en la consola. Si el usuario está
-            # en la otra punta de la habitación -que es el caso de uso de un
-            # asistente por voz- lo único que percibía era que KALIX se
-            # quedaba callado, sin saber si le había oído mal o si estaba
-            # pensando. Ahora se dice en alto qué pasó.
-            self.terminal_signal.emit(f">>> [ERROR KERNEL]: {str(e)}")
-            self._responder(texto_voz=self._excusa_de_ia(e))
+            es_tipo = getattr(self, "_es_error_tipo", None)
+            cancel_cls = globals().get("CanceladoPorUsuario")
+            if callable(es_tipo) and cancel_cls is not None and es_tipo(e, cancel_cls):
+                return False
+            if self._turno_vigente(turno):
+                self.terminal_signal.emit(f">>> [ERROR KERNEL]: {str(e)}")
+                self._responder(texto_voz=self._excusa_de_ia(e))
+            return False
+
+    def _guardar_conversacion_si_permitida(self, texto, respuesta):
+        # La preferencia puede cambiar después de encolar la persistencia.
+        if self.running and self.config.get("IA", "save_history"):
+            self.brain.memory.guardar_conversacion(texto, respuesta)
 
     #: Qué se dice cuando la IA no puede contestar. Un mensaje por causa:
     #: "no tengo conexión" y "se acabó la cuota" piden cosas distintas del
     #: usuario, y con un único "algo falló" no hay forma de saber cuál es.
     def _excusa_de_ia(self, error):
-        if isinstance(error, SinConexion):
+        if self._es_error_tipo(error, SinConexion):
             return "No tengo conexión con la IA ahora mismo."
-        if isinstance(error, SinCredenciales):
-            return ("No hay ningún proveedor de IA configurado. Revisa la "
-                    "clave en el Panel de Control.")
-        if isinstance(error, LimiteExcedido):
+        if self._es_error_tipo(error, SinCredenciales):
+            return ("No hay ningún proveedor de IA configurado. Revisa el "
+                    "cerebro o inicia sesión en tu CLI desde Preferencias.")
+        if self._es_error_tipo(error, LimiteExcedido) or self._es_error_tipo(error, CuotaOpenAI):
             return "La cuota de la IA está agotada. Inténtalo en un rato."
         return "No pude contestar a eso."
 
@@ -3522,41 +4018,33 @@ class NeuralThread(QThread):
         """
         self.terminal_signal.emit(f"\n>>> [RELOJ BIOLÓGICO] ⏱️ HORA ALCANZADA: {descripcion}")
         
-        def procesar_inyeccion():
-            comando_lower = comando.lower().strip()
-            
-            # --- CORRECCIÓN: Ahora entiende la sintaxis "macro:nombre" de tu DB ---
-            if comando_lower.startswith("macro:"):
-                nombre_macro = comando_lower.replace("macro:", "").strip()
-                resultado = self.db.cargar_macro(nombre_macro)
-                
-                if resultado:
-                    eventos = json.loads(resultado[0])
-                    self.terminal_signal.emit(f"[KALIX]: Iniciando secuencia motriz autónoma '{nombre_macro}'...")
-                    self.motor_macros._reproducir(eventos) 
-                else:
-                    self.terminal_signal.emit(f"[KALIX]: ⚠️ Macro '{nombre_macro}' no encontrada.")
-            
-            # Lógica 2: Si el scheduler manda un comando normal (ej: "abre spotify")
-            else:
-                self.terminal_signal.emit(">>> [SISTEMA] Redirigiendo comando autónomo al núcleo lógico...")
-                try:
-                    # Sin provider: el que tenga puesto el usuario. Estaba
-                    # clavado en Gemini, así que una tarea programada fallaba
-                    # de madrugada en un equipo configurado con Ollama.
-                    respuesta = self.brain.generate(prompt=comando_lower)
-                    # Bloqueante: procesar_inyeccion ya corre en su propio hilo.
-                    self._responder(f"[KALIX]: {respuesta}", bloqueante=True)
-                except Exception as e:
-                    self.terminal_signal.emit(f">>> [ERROR KERNEL]: Fallo en tarea programada: {str(e)}")
-                    
-        threading.Thread(target=procesar_inyeccion, daemon=True).start()
+        self._comandos_creados += 1
+        peticion = Comando(texto=comando.strip(), origen="programado",
+                          identificador=f"cmd{self._comandos_creados}", tarea_id=tarea_id)
+        self._anunciar(peticion, Estado.ENCOLADO)
+        self._cola.put(peticion)
 
     def stop(self):
         self.running = False
         self.centinela_activo = False  # Para matar el hilo de la cámara
         self.lector_continuo_activo = False
+        if getattr(self, "bucle_gestos", None) is not None:
+            self._parar_gestos()
+        self._invalidar_turno()
+        self._descartar_pendientes()
+        for atributo, metodo in (("autopilot", "detener"), ("motor_macros", "cancelar_reproduccion")):
+            motor = getattr(self, atributo, None)
+            if motor is not None:
+                try:
+                    getattr(motor, metodo)()
+                    if atributo == "motor_macros":
+                        motor.esperar_liberacion(timeout=0.5)
+                except Exception as e:
+                    self.terminal_signal.emit(f">>> [CIERRE] No pude detener {atributo}: {e}")
+        cancelar = getattr(self.voice, "cancelar_escucha", None)
+        if cancelar is not None:
+            cancelar()
         # El trabajador está bloqueado en cola.get(); sin este centinela se
         # quedaría ahí para siempre y wait() no volvería nunca.
         self._cola.put(None)
-        self.wait()
+        return self.wait(2000)

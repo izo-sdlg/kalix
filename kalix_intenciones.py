@@ -121,6 +121,7 @@ class Intencion:
     solo_voz: bool = False
     solo_gesto: bool = False
     descripcion: str = ""
+    prefijos_orden: list = field(default_factory=list)
 
     MODOS = ("contiene", "empieza", "exacto", "todas")
 
@@ -169,6 +170,15 @@ class Intencion:
             return False
 
         normalizado = normalizar(texto)
+
+        # Las intenciones de la aplicación exigen una petición al inicio.
+        # Una orden citada dentro de una pregunta o de un argumento no
+        # autoriza a ejecutarla, aunque coincida con una frase de disparo.
+        if self.prefijos_orden:
+            inicio = normalizado.lstrip(" \t\n¿¡")
+            if not any(re.match(r"^" + re.escape(normalizar(p).rstrip()) + r"(?:\b|$)", inicio)
+                       for p in self.prefijos_orden):
+                return False
 
         if self.frases and not self._casan_las_frases(normalizado):
             return False

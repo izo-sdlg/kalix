@@ -53,6 +53,12 @@ from kalix_overlay import KalixOverlay  # noqa: E402
 def app():
     """Una sola QApplication para toda la sesión: Qt no admite dos."""
     aplicacion = QApplication.instance() or QApplication(sys.argv)
+    # El sandbox de Windows no enumera las fuentes instaladas para Qt offscreen.
+    from PyQt6.QtGui import QFontDatabase
+    for nombre in ("segoeui.ttf", "seguisb.ttf"):
+        ruta_fuente = Path("C:/Windows/Fonts") / nombre
+        if ruta_fuente.is_file():
+            QFontDatabase.addApplicationFont(str(ruta_fuente))
     yield aplicacion
 
 
@@ -65,6 +71,8 @@ def config_aislada(tmp_path, monkeypatch):
     kalix_config.json real del usuario.
     """
     destino = tmp_path / "kalix_config.json"
+    import kalix_paths
+    monkeypatch.setattr(kalix_paths, "data_root", lambda: tmp_path)
     original = ConfigManager.__init__
 
     def init_aislado(self, config_file="kalix_config.json"):
@@ -79,6 +87,7 @@ class NucleoFalso:
 
     def __init__(self):
         self.modo_silencio = False
+        self.gestos_activos = False
         self.comandos = []
         self.estudiante = types.SimpleNamespace(activo=False)
         self.voice = types.SimpleNamespace(
@@ -91,9 +100,12 @@ class NucleoFalso:
     def procesar_comando_manual(self, texto):
         self.comandos.append(texto)
 
+    def cambiar_sensibilidad_gestos(self, valor):
+        self.sensibilidad_gestos = valor
+
 
 @pytest.fixture
-def ventana(app, config_aislada, monkeypatch):
+def ventana(app, config_aislada, monkeypatch, request):
     """
     Una KalixWindow real, con los arranques de hardware desactivados.
 
@@ -103,6 +115,9 @@ def ventana(app, config_aislada, monkeypatch):
     construye de verdad, que es lo que se quiere probar.
     """
     import kalix_window
+
+    # Estas pruebas de widgets no necesitan consultar el registro de Windows.
+    monkeypatch.setattr(kalix_window.KalixWindow, "check_autostart", lambda self: False)
 
     for metodo in ("_start_heartbeat", "_start_network_scanner",
                    "_start_scheduler", "_arrancar_atajo_de_emergencia"):
@@ -121,10 +136,23 @@ def ventana(app, config_aislada, monkeypatch):
                         lambda *a, **k: types.SimpleNamespace(grabando=False),
                         raising=True)
 
-    w = kalix_window.KalixWindow()
+    w = kalix_window.KalixWindow(modo_isla=getattr(request, "param", False))
     yield w
-    w.overlay.close()
-    w.deleteLater()
+    # No dejar animaciones y ventanas huérfanas para el siguiente processEvents.
+    from PyQt6 import sip
+    from PyQt6.QtCore import QAbstractAnimation, QTimer
+    for animacion in w.findChildren(QAbstractAnimation):
+        animacion.stop()
+    for temporizador in w.findChildren(QTimer):
+        temporizador.stop()
+    w.espacio.cerrar()
+    if w.modo_isla and w.isla is not None:
+        w.isla.finalizar()
+        sip.delete(w.isla)
+    else:
+        sip.delete(w.mascota)
+        sip.delete(w.overlay)
+    sip.delete(w)
 
 
 @pytest.fixture
@@ -269,6 +297,109 @@ class TestMicrofonoSincronizado:
 # ==========================================================
 # 🛑 FRENO DE EMERGENCIA REMONTABLE
 # ==========================================================
+class TestIndicadorGestos:
+    def test_sensibilidad_del_panel_aplica_y_se_conserva(self, ventana):
+        menu = ventana.overlay.menu_gestos
+        assert menu.sensibilidad.value() == 30
+        menu.sensibilidad.setValue(20)
+        assert ventana.neural.sensibilidad_gestos == 20
+        menu._guardar()
+        assert ventana.config.get("Gestos", "sensibilidad_puntero") == 20
+
+    @pytest.mark.parametrize("diseno", [0, 1, 2])
+    def test_disenos_muestran_camara_sin_solapar_diagnostico(self, ventana, app, diseno):
+        import numpy as np
+        menu = ventana.overlay.menu_gestos
+        menu.diseno.setCurrentIndex(diseno)
+        menu.set_estado("armado")
+        menu.mostrar()
+        app.processEvents()
+        menu.set_vista({"rgb": np.zeros((480, 640, 3), np.uint8),
+                        "manos": ["Llave: Palma abierta · 90%", "Actora: V de victoria · 85%"],
+                        "diagnostico": {"habilitado": True, "pose": "Victory", "pose_veces": 2}},
+                       "Atajo enviado: ventana al otro monitor")
+        app.processEvents()
+        assert not menu.camara.pixmap().isNull()
+        assert menu.deteccion.y() > menu.camara.geometry().bottom()
+        assert menu.ultima_accion.y() > menu.deteccion.geometry().bottom()
+        menu.set_estado("apagado")
+        assert menu._rgb is None
+        assert menu.camara.pixmap().isNull()
+
+    def test_menu_se_abre_al_activar_se_puede_reabrir_y_no_se_repite_al_armar(self, ventana):
+        hud = ventana.overlay
+        assert not hud.menu_gestos.isVisible()
+        hud.set_estado_gestos("esperando_llave")
+        assert hud.menu_gestos.isVisible()
+        hud.menu_gestos.hide()
+        hud.set_estado_gestos("armado")
+        hud._aplicar_paleta()
+        assert not hud.menu_gestos.isVisible()
+        hud.fila_guia_gestos.pulsada.emit()
+        assert hud.menu_gestos.isVisible()
+        hud.set_estado_gestos("apagado")
+        assert not hud.menu_gestos.isVisible()
+
+    def test_comandos_disponibles_sin_selector_de_modo(self, ventana):
+        menu = ventana.overlay.menu_gestos
+        assert not hasattr(menu, "modo")
+        assert not hasattr(menu, "botones_modo")
+        assert "sin cambiar de modo" in menu.ayuda_control.text()
+
+    @pytest.mark.parametrize("diseno,fondo", [(0, "#0c141b"), (1, "#f3f5f8"), (2, "#14121d")])
+    def test_el_tema_global_no_pinta_bloques_grises(self, ventana, app, diseno, fondo):
+        from PyQt6.QtCore import QPoint
+        from PyQt6.QtGui import QPalette
+        menu = ventana.overlay.menu_gestos
+        menu.diseno.setCurrentIndex(diseno)
+        menu.mostrar()
+        app.processEvents()
+        foto = menu.grab().toImage()
+        for panel in (menu.izquierda, menu.derecha):
+            punto = panel.mapTo(menu, QPoint(panel.width() - 8, 2))
+            assert foto.pixelColor(punto).name() == fondo
+        assert menu.deteccion.palette().color(QPalette.ColorRole.WindowText).name() == (
+            "#182a3b" if diseno == 1 else "#e6f0f5" if diseno == 0 else "#f0ecfa")
+
+    def test_el_boton_del_hud_activa_sin_depender_del_microfono(self, ventana):
+        ventana.neural.modo_silencio = True
+        ventana.overlay.fila_gestos.pulsada.emit()
+        assert ventana.neural.comandos == ["activa los gestos"]
+        assert ventana.neural.modo_silencio
+        # La solicitud no inventa que la cámara ya está funcionando.
+        assert ventana.overlay.lbl_gestos.text() == "Gestos · apagados"
+
+    def test_el_boton_pide_apagado_segun_el_estado_real_del_nucleo(self, ventana):
+        ventana.neural.gestos_activos = True
+        ventana.overlay.fila_gestos.pulsada.emit()
+        assert ventana.neural.comandos == ["desactiva los gestos"]
+
+    def test_el_boton_sigue_al_candado_y_al_apagado_por_puno(self, ventana):
+        for estado in ("esperando_llave", "armado"):
+            ventana.overlay.set_estado_gestos(estado)
+            assert ventana.overlay.fila_gestos.lbl_nombre.text() == "Desactivar gestos"
+            assert ventana.overlay.fila_gestos.activa
+        ventana.overlay.set_estado_gestos("apagado")
+        assert ventana.overlay.fila_gestos.lbl_nombre.text() == "Activar gestos"
+        assert not ventana.overlay.fila_gestos.activa
+
+    def test_armar_muestra_el_hud_y_apagar_actualiza_su_indicador(self, ventana):
+        ventana.neural.gestos_activos = True
+        ventana.overlay.hide()
+        ventana._actualizar_estado_gestos("armado")
+        assert ventana.overlay.isVisible()
+        assert ventana.overlay.lbl_gestos.text() == "Gestos · armado · puño para apagar"
+        ventana.neural.gestos_activos = False
+        ventana._actualizar_estado_gestos("armado")  # aviso tardío del hilo
+        assert ventana.overlay.lbl_gestos.text() == "Gestos · apagados"
+
+    def test_el_estado_de_voz_y_la_paleta_no_borran_el_candado(self, ventana):
+        ventana.overlay.set_estado_gestos("esperando_llave")
+        ventana.overlay.set_estado("hablando")
+        ventana.overlay._aplicar_paleta()
+        assert "esperando palma" in ventana.overlay.lbl_gestos.text()
+
+
 class TestFrenoRemontable:
     """
     El atajo se montaba una sola vez, en el __init__. Cambiarlo en el
@@ -414,6 +545,26 @@ class TestPanelCubreLoQueSeLee:
         assert "always_on_top" in guardado.config_data["Overlay"]
         assert "scripts_folder" in guardado.config_data["Paths"]
 
+    def test_guardar_en_caliente_muestra_solo_un_aviso_en_la_isla(self, panel, monkeypatch):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        import kalix_settings
+
+        aviso = Mock()
+        modal = Mock()
+        monkeypatch.setattr(panel.main_window, "isla", SimpleNamespace(notify=aviso))
+        monkeypatch.setattr(panel, "_aplicar_en_caliente", lambda: "")
+        monkeypatch.setattr(kalix_settings, "set_key", lambda *a, **k: None)
+        monkeypatch.setattr(kalix_settings.QMessageBox, "information", modal)
+        estado = {"provider": panel.combo_proveedor.currentData()}
+        monkeypatch.setattr(panel, "_snapshot_reinicio", lambda: estado.copy())
+        monkeypatch.setattr(panel, "_estado_inicial_reinicio", estado.copy())
+
+        panel._save_settings()
+
+        aviso.assert_called_once_with("Ajustes guardados")
+        modal.assert_not_called()
+
     def test_restablecer_apariencia_toca_los_controles_nuevos(self, panel):
         """Restablecer no puede dejar a medias los ajustes que acaban de aparecer."""
         panel.combo_movimiento.setCurrentIndex(3)      # "quieto"
@@ -521,6 +672,33 @@ class TestHudSiempreEncima:
 # 🏷️ LOS CHIPS DE LA BARRA DE TÍTULO DICEN LA VERDAD
 # ==========================================================
 class TestChipsAlDia:
+    def test_hablando_solo_cuando_empieza_la_reproduccion(self, ventana):
+        voz = ventana.neural.voice
+        voz.is_speaking = True
+        voz.is_playing = False
+        ventana._vigilar_voz()
+        assert ventana._estado_visual != "hablando"
+
+        voz.is_playing = True
+        ventana._vigilar_voz()
+        assert ventana._estado_visual == "hablando"
+
+        voz.is_playing = False
+        ventana._vigilar_voz()
+        assert ventana._estado_visual != "hablando"
+
+    def test_el_chip_refleja_respaldo_local_y_recuperacion(self, ventana):
+        ventana.neural.voice.is_speaking = True
+        ventana.neural.voice.is_playing = True
+        ventana.neural.voice.voz_respaldo_activa = True
+        ventana._vigilar_voz()
+        assert ventana.chip_voz.text() == "VOZ · LOCAL"
+        assert ventana.overlay.lbl_detalle.text() == "voz local de respaldo"
+        ventana.neural.voice.voz_respaldo_activa = False
+        ventana._vigilar_voz()
+        assert "LOCAL" not in ventana.chip_voz.text()
+        assert ventana.overlay.lbl_detalle.text() == "KALIX está respondiendo"
+
     """
     chip_modelo y chip_voz se escribían una sola vez, al arrancar el
     núcleo. La voz sí cambiaba en caliente al guardar; el chip que la
@@ -550,7 +728,7 @@ class TestChipsAlDia:
     def test_los_chips_siguen_a_la_configuracion(self, ventana):
         config = ConfigManager()
         config.set("Voice", "tts_voice", "es-ES-AlvaroNeural")
-        config.set("IA", "provider", "openrouter")
+        config.set("IA", "provider", "openai")
         ventana.aplicar_config_visual()
         assert "ALVARO" in ventana.chip_voz.text()
-        assert ventana.chip_modelo.text() == "OPENROUTER"
+        assert ventana.chip_modelo.text() == "OPENAI"

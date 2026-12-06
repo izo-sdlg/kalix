@@ -1,15 +1,16 @@
 import os
 import threading
+import tempfile
 import time # <--- NUEVO: Para pausar milisegundos
 import mss
 import mss.tools
 import cv2
-import easyocr
 import numpy as np
 import warnings
 import urllib.request
 
 import kalix_console  # noqa: F401
+from kalix_paths import project_root
 
 # Suprimimos alertas molestas de PyTorch en la consola
 warnings.filterwarnings("ignore", category=UserWarning)
@@ -88,6 +89,7 @@ class CamaraCompartida:
         self._lock = threading.Lock()
         self._marco = None
         self._sello = 0.0                # cuándo se capturó el último
+        self._sello_monotono = 0.0
         self._hilo = None
         self._parar = threading.Event()
         self._primero = threading.Event()  # se arma con el primer fotograma
@@ -107,12 +109,16 @@ class CamaraCompartida:
             self._consumidores[nombre] = fps or self.fps_minimo
             arrancar = self._hilo is None or not self._hilo.is_alive()
             if arrancar:
-                self._parar.clear()
-                self._primero.clear()
-                self.error = None
-                self._hilo = threading.Thread(
-                    target=self._bucle, name="camara-compartida", daemon=True)
-                self._hilo.start()
+                self._iniciar_captura()
+
+    def _iniciar_captura(self):
+        """Arranca una generación bajo _lock y con el capturador anterior liberado."""
+        self._parar.clear()
+        self._primero.clear()
+        self.error = None
+        self._hilo = threading.Thread(
+            target=self._bucle, name="camara-compartida", daemon=True)
+        self._hilo.start()
 
     def cancelar(self, nombre):
         """Da de baja a un consumidor. Suelta la cámara si era el último."""
@@ -120,17 +126,18 @@ class CamaraCompartida:
             self._consumidores.pop(nombre, None)
             quedan = bool(self._consumidores)
             hilo = self._hilo
+            if not quedan:
+                # La decisión y la señal son atómicas frente a suscribir().
+                self._parar.set()
         if quedan:
             return
-        self._parar.set()
-        if hilo is not None and hilo.is_alive():
+        if hilo is not None and hilo.is_alive() and hilo is not threading.current_thread():
             # El hilo puede estar dentro de un read() bloqueante; se le da
             # margen para salir y soltar el dispositivo. Si no sale, es
             # demonio y no impide cerrar KALIX.
             hilo.join(timeout=3.0)
-        with self._lock:
-            self._hilo = None
-            self._marco = None
+        # Solo el dueño de la captura limpia su estado al salir. Una baja
+        # antigua nunca puede borrar el hilo de una nueva suscripción.
 
     def ultimo_fotograma(self, espera=3.0, antiguedad_maxima=None):
         """
@@ -146,15 +153,20 @@ class CamaraCompartida:
         prefiero None": un fotograma rancio es peor que ninguno para decidir
         si hay alguien delante.
         """
+        marco, _ = self.ultimo_fotograma_con_sello(espera, antiguedad_maxima)
+        return marco
+
+    def ultimo_fotograma_con_sello(self, espera=3.0, antiguedad_maxima=None):
+        """Copia y tiempo monotónico de la MISMA captura, bajo un solo bloqueo."""
         if not self._primero.wait(timeout=espera):
-            return None
+            return None, None
         with self._lock:
             if self._marco is None:
-                return None
+                return None, None
             if antiguedad_maxima is not None:
                 if time.time() - self._sello > antiguedad_maxima:
-                    return None
-            return self._marco.copy()
+                    return None, None
+            return self._marco.copy(), self._sello_monotono
 
     @property
     def activa(self):
@@ -193,7 +205,16 @@ class CamaraCompartida:
                 return
             _avisar(f"[CÁMARA COMPARTIDA] 📷 Abierta para {', '.join(self.suscriptores)}.")
             fallos = 0
+            siguiente_captura = time.perf_counter()
+            periodo_anterior = None
             while not self._parar.is_set():
+                inicio_captura = time.perf_counter()
+                periodo = 1.0 / max(self.fps_objetivo, 1)
+                siguiente_captura = (inicio_captura + periodo if periodo != periodo_anterior
+                                     else siguiente_captura + periodo)
+                if siguiente_captura < inicio_captura:
+                    siguiente_captura = inicio_captura + periodo
+                periodo_anterior = periodo
                 leido, marco = cap.read()
                 if not leido or marco is None:
                     # Un fotograma perdido pasa; una cámara desconectada no.
@@ -210,8 +231,9 @@ class CamaraCompartida:
                 with self._lock:
                     self._marco = marco
                     self._sello = time.time()
+                    self._sello_monotono = time.perf_counter()
                 self._primero.set()
-                self._parar.wait(timeout=1.0 / max(self.fps_objetivo, 1))
+                self._parar.wait(timeout=max(0., siguiente_captura - time.perf_counter()))
         except Exception as e:
             self.error = str(e)
             _avisar(f"[CÁMARA COMPARTIDA] ❌ Error en el bucle: {e}")
@@ -223,18 +245,27 @@ class CamaraCompartida:
                     cap.release()
                 except Exception:
                     pass
-            self._primero.set()  # que nadie se quede esperando un fotograma
+            with self._lock:
+                if self._hilo is threading.current_thread():
+                    self._hilo = None
+                    self._marco = None
+                    self._sello = 0.0
+                    self._primero.set()  # desbloquea también los errores de apertura
+                    if self._consumidores and self._parar.is_set():
+                        # Llegó otra alta durante read()/join(): se abre de
+                        # nuevo después de release(), sin un segundo dueño.
+                        self._iniciar_captura()
             _avisar("[CÁMARA COMPARTIDA] 📷 Liberada.")
 
 
 class VisionEngine:
     def __init__(self, precargar_ocr=True, camara=None):
-        self.temp_image_path = "kalix_vision_temp.png"
+        self._captura_local = threading.local()
         # La webcam ya no se abre desde aquí: la posee el bus, que la
         # reparte entre el centinela y -a partir de la Fase 2- los gestos.
         # Construirlo no abre nada; el dispositivo se toca al suscribirse.
         self.camara = camara or CamaraCompartida()
-        self.cascade_path = "haarcascade_frontalface_default.xml"
+        self.cascade_path = str(project_root() / "haarcascade_frontalface_default.xml")
         if not os.path.exists(self.cascade_path):
             print("[KALIX VISIÓN] Descargando modelo neuronal de rostros...")
             url = "https://raw.githubusercontent.com/opencv/opencv/master/data/haarcascades/haarcascade_frontalface_default.xml"
@@ -261,6 +292,10 @@ class VisionEngine:
                 return self.reader
             print("[KALIX VISIÓN] Despertando el Córtex Visual de lectura (EasyOCR)...")
             try:
+                # El import también carga PyTorch. Hazlo en el mismo hilo
+                # de precarga que construye el lector.
+                import easyocr
+
                 self.reader = easyocr.Reader(['es', 'en'])
                 print("[KALIX VISIÓN] ✅ Córtex Visual listo.")
             except Exception as e:
@@ -296,16 +331,21 @@ class VisionEngine:
             return []
 
     def capture_screen(self, screen_index=1):
+        ruta = None
         try:
+            ruta = self._ruta_temporal("kalix_vision_")
             with mss.mss() as sct:
                 if screen_index >= len(sct.monitors):
                     print(f"[Aviso KALIX] La pantalla {screen_index} no existe. Usando la principal.")
                     screen_index = 1
                 monitor = sct.monitors[screen_index]
                 sct_img = sct.grab(monitor)
-                mss.tools.to_png(sct_img.rgb, sct_img.size, output=self.temp_image_path)
-                return self.temp_image_path
+                mss.tools.to_png(sct_img.rgb, sct_img.size, output=ruta)
+                self._captura_local.ruta = ruta
+                return ruta
         except Exception as e:
+            if ruta:
+                self.clean_vision(ruta)
             print(f"[ERROR VISIÓN]: No se pudo capturar la pantalla. Detalles: {e}")
             return None
 
@@ -315,41 +355,58 @@ class VisionEngine:
         Mucho más rápido que capturar todo y recortar después: mss lee del
         framebuffer solo los píxeles pedidos.
         """
-        ruta = destino or "kalix_region_temp.png"
+        ruta = destino
         try:
             region = {"left": int(left), "top": int(top), "width": int(width), "height": int(height)}
             if region["width"] <= 0 or region["height"] <= 0:
                 print("[ERROR VISIÓN]: La región pedida no tiene tamaño válido.")
                 return None
+            ruta = destino or self._ruta_temporal("kalix_region_")
             with mss.mss() as sct:
                 imagen = sct.grab(region)
                 mss.tools.to_png(imagen.rgb, imagen.size, output=ruta)
             return ruta
         except Exception as e:
+            if destino is None and ruta:
+                self.clean_vision(ruta)
             print(f"[ERROR VISIÓN]: No pude capturar la región: {e}")
             return None
 
-    def clean_vision(self):
-        if os.path.exists(self.temp_image_path):
+    @staticmethod
+    def _ruta_temporal(prefijo):
+        descriptor, ruta = tempfile.mkstemp(prefix=prefijo, suffix=".png")
+        os.close(descriptor)
+        return ruta
+
+    def clean_vision(self, ruta=None):
+        # La llamada histórica sin argumento limpia la captura de ESTE hilo.
+        # Los lectores siempre pasan su ruta, incluso si falla el OCR.
+        ruta = ruta or getattr(self._captura_local, "ruta", None)
+        if ruta and os.path.exists(ruta):
             # OSError y no un except desnudo: este se tragaba el Ctrl+C y el
             # SystemExit, y borrar un temporal no es motivo para ignorar una
             # petición de apagado.
-            try: os.remove(self.temp_image_path)
+            try: os.remove(ruta)
             except OSError: pass
+        if ruta == getattr(self._captura_local, "ruta", None):
+            self._captura_local.ruta = None
 
     def read_screen(self, screen_index=1):
         img_path = self.capture_screen(screen_index)
         if not img_path: return "Error: No pude ver la pantalla."
 
-        lector = self._get_reader()
-        if lector is None:
-            return "Error: el córtex de lectura no está disponible."
-
-        print("[KALIX VISIÓN] Escaneando texto en la imagen...")
-        resultados = lector.readtext(img_path, detail=0, paragraph=True)
-        texto = "\n".join(resultados)
-        self.clean_vision()
-        return texto if texto.strip() else "No detecté ningún texto legible en la pantalla actual."
+        try:
+            lector = self._get_reader()
+            if lector is None:
+                return "Error: el córtex de lectura no está disponible."
+            print("[KALIX VISIÓN] Escaneando texto en la imagen...")
+            resultados = lector.readtext(img_path, detail=0, paragraph=True)
+            texto = "\n".join(resultados)
+            return texto if texto.strip() else "No detecté ningún texto legible en la pantalla actual."
+        except Exception as e:
+            return f"Error: no pude leer la pantalla: {e}"
+        finally:
+            self.clean_vision(img_path)
 
     def read_region(self, left, top, width, height):
         """OCR sobre un rectángulo concreto (ej. solo la barra de notificaciones)."""
@@ -357,18 +414,17 @@ class VisionEngine:
         if not ruta:
             return "Error: No pude capturar esa región de la pantalla."
 
-        lector = self._get_reader()
-        if lector is None:
-            return "Error: el córtex de lectura no está disponible."
-
         try:
+            lector = self._get_reader()
+            if lector is None:
+                return "Error: el córtex de lectura no está disponible."
             resultados = lector.readtext(ruta, detail=0, paragraph=True)
             texto = "\n".join(resultados)
             return texto if texto.strip() else "No detecté texto legible en esa región."
+        except Exception as e:
+            return f"Error: no pude leer la región: {e}"
         finally:
-            if os.path.exists(ruta):
-                try: os.remove(ruta)
-                except Exception: pass
+            self.clean_vision(ruta)
 
     # ==========================================
     # 🔄 DETECCIÓN DE CAMBIOS (BLIND READER CONTINUO)

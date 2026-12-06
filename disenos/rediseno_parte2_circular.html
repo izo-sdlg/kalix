@@ -1274,7 +1274,10 @@
   }
 
   window.addEventListener("resize", function(){
-    for(var i = 0; i < lienzos.length; i++){ medir(lienzos[i]); }
+    for(var i = 0; i < lienzos.length; i++){
+      medir(lienzos[i]);
+      if(quietud){ for(var k = 0; k < 40; k++){ pintar(lienzos[i], 1.9); } }
+    }
     repintarAnillos();
   });
 

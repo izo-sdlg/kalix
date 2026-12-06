@@ -16,6 +16,7 @@ Se prueban las funciones puras y los métodos que no tocan hardware. Nada
 de esto abre el micrófono ni los altavoces.
 """
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -90,6 +91,8 @@ class VozSinHardware(voice_engine.VoiceEngine):
         self.speech_end_time = 0
         self._ventana_gracia = 4.0
         self._corte_id = 0
+        self._tts_state_lock = threading.Lock()
+        self._tts_future = None
 
 
 @pytest.fixture

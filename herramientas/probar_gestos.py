@@ -82,6 +82,7 @@ from gestos_engine import INDICE, PULGAR, InterpreteDeGestos, pellizco  # noqa: 
 # modo --deslizar hace correr el interprete de KALIX tal cual, y una sonda
 # que traduzca a su manera mediria su traduccion.
 from gestos_camara import manos_desde_resultado  # noqa: E402
+from gestos_registro import RegistroDeGestos  # noqa: E402
 
 from collections import deque  # noqa: E402
 
@@ -894,14 +895,14 @@ GUION_DESLIZAMIENTO = [
     ("gesto_pestana_siguiente", "DESLIZA A LA DERECHA", [
         "Mano ABIERTA, palma a la camara: asi se desliza de verdad",
         "Empieza a tu IZQUIERDA, con la mano ENTERA dentro del cuadro",
-        "Con el pie en VERDE: cruza a la derecha de un golpe y PARA ahi",
-        "No la devuelvas: la vuelta es el paso siguiente",
+        "Cuando diga MUEVE AHORA: cruza a la derecha de un golpe y PARA ahi",
+        "Mueve la ACTORA; manten fija la palma que hace de LLAVE",
     ]),
     ("gesto_pestana_anterior", "DESLIZA A LA IZQUIERDA", [
         "Mano ABIERTA, palma a la camara",
         "Empieza a tu DERECHA, con la mano ENTERA dentro del cuadro",
-        "Con el pie en VERDE: cruza a la izquierda de un golpe y PARA ahi",
-        "No la devuelvas: la vuelta es el paso siguiente",
+        "Cuando diga MUEVE AHORA: cruza a la izquierda de un golpe y PARA ahi",
+        "Mueve la ACTORA; manten fija la palma que hace de LLAVE",
     ]),
 ]
 
@@ -913,21 +914,23 @@ class _InterpreteConCuaderno(InterpreteDeGestos):
     No reimplementa nada: hereda del de verdad y solo anota qué muñeca entró
     y qué intención salió en cada fotograma.
 
-    Anota `manos[0]` como mano actora, que vale porque este modo corre con
-    UNA mano y el candado apagado. Con dos habría que preguntarle al
-    intérprete cuál eligió, y esa pregunta todavía no existe.
+    Consulta la mano actora elegida por el intérprete; no presupone orden.
     """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.traza = []      # (instante, x de la muñeca; None si no hay mano)
         self.emitido = []    # (instante, intención)
+        self.ultimo_deslizamiento = None
 
     def observar(self, manos, ahora):
         intenciones = super().observar(manos, ahora)
-        muneca = manos[0].muneca if manos else None
+        idx = self.diagnostico.get("actor")
+        muneca = manos[idx].muneca if idx is not None else None
         self.traza.append((ahora, muneca[0] if muneca else None))
         self.emitido.extend((ahora, i) for i in intenciones)
+        if any(i.startswith("gesto_pestana_") for i in intenciones):
+            self.ultimo_deslizamiento = ahora
         return intenciones
 
     def cuaderno_en_blanco(self):
@@ -972,16 +975,72 @@ def mayor_avance(traza, ventana, sentido=0):
     return mejor
 
 
-def _dibujar_mano(marco, mano):
+def _dibujar_mano(marco, mano, rol=None):
     """Pinta una `Mano` del intérprete con el dibujante de la sonda."""
     alto, ancho = marco.shape[:2]
     pts = [(int(x * ancho), int(y * alto)) for x, y in mano.puntos]
     etiqueta = "%s %.2f" % (mano.gesto, mano.confianza)
+    if rol:
+        etiqueta = "%s: %s" % (rol, etiqueta)
     dibujar(marco, pts, etiqueta, mano.pellizco or 0.0, mano.lado)
 
 
+def _dibujar_pareja(marco, manos, diagnostico):
+    for n, mano in enumerate(manos):
+        rol = ("LLAVE" if n == diagnostico.get("llave") else
+               "ACTORA" if n == diagnostico.get("actor") else "SIN ASIGNAR")
+        _dibujar_mano(marco, mano, rol)
+
+
+class InicioDeDeslizamiento:
+    """Espera tres lecturas de la actora en INICIO antes de dar el aviso.
+
+    Solo controla el guion; el intérprete continúa observando y registrando
+    durante la colocación. Una vez iniciada, la medida usa tiempo real.
+    """
+
+    def __init__(self, ahora, prepara, inicio_x, espera_maxima=90., final_x=None):
+        self.desde = ahora
+        self.prepara = prepara
+        self.inicio_x = inicio_x
+        self.espera_maxima = espera_maxima
+        self.en_inicio = 0
+        self.t_medida = None
+        self.final_x = final_x
+        self.t_regreso = None
+
+    def actualizar(self, ahora, actora_x, habilitado, disponible=True):
+        if self.t_medida is not None:
+            if (self.final_x is not None and self.t_regreso is None and habilitado
+                    and actora_x is not None and abs(actora_x - self.final_x) <= .07):
+                self.t_regreso = ahora
+            return
+        cerca = (habilitado and disponible and actora_x is not None
+                 and abs(actora_x - self.inicio_x) <= .07)
+        self.en_inicio = self.en_inicio + 1 if cerca else 0
+        if ahora - self.desde >= self.prepara and self.en_inicio >= 3:
+            self.t_medida = ahora
+
+    def agotado(self, ahora):
+        return self.t_medida is None and ahora - self.desde >= self.prepara + self.espera_maxima
+
+    def terminado(self, ahora, mide):
+        desde = self.t_regreso if self.t_regreso is not None else self.t_medida
+        return desde is not None and ahora - desde >= mide
+
+    def fase(self, ahora):
+        # La lectura que alcanza FINAL precede a mostrar el aviso. Una
+        # intención de esa lectura pertenece todavía al golpe de ida.
+        if self.t_medida is None or ahora < self.t_medida:
+            return "vuelta"
+        if self.t_regreso is not None and ahora > self.t_regreso:
+            return "regreso"
+        return "medida"
+
+
 def ejecutar_deslizamiento(camara, repeticiones=4, prepara=3.0, mide=3.0,
-                           fps=15, arranque=12.0, guardar=None):
+                           fps=15, arranque=12.0, guardar=None, con_candado=False,
+                           con_regreso=False, colocar_sin_permiso=False):
     """
     Mide los dos deslizamientos con el intérprete de verdad en marcha.
 
@@ -1008,12 +1067,18 @@ def ejecutar_deslizamiento(camara, repeticiones=4, prepara=3.0, mide=3.0,
     umbral = de_fabrica.desplazamiento_minimo
     ventana = de_fabrica.ventana_deslizamiento
 
-    detector, procesar, _ = crear_detector(usar_gestos=True, num_manos=1)
-    interprete = _InterpreteConCuaderno()
-    cap = abrir_camara(camara)
+    detector, procesar, _ = crear_detector(usar_gestos=True, num_manos=2 if con_candado else 1)
+    interprete = _InterpreteConCuaderno(exigir_candado=con_candado)
+    try:
+        cap = abrir_camara(camara)
+    except Exception:
+        detector.close()
+        raise
     pasos = [p for _ in range(repeticiones) for p in GUION_DESLIZAMIENTO]
     resultados = []
     t_global = time.perf_counter()
+    registro = RegistroDeGestos(interprete, t_global,
+                               "deslizar_con_regreso" if con_regreso else "deslizar") if guardar else None
 
     print("\nGuion del deslizamiento: %d golpes, %d por lado."
           % (len(pasos), repeticiones))
@@ -1021,10 +1086,19 @@ def ejecutar_deslizamiento(camara, repeticiones=4, prepara=3.0, mide=3.0,
           % (prepara, mide))
     print("  Umbral actual: %.2f de ancho de cuadro en %.1f s." % (umbral, ventana))
     print("  El pie de la ventana lleva el avance en vivo. ESC para abortar.\n")
+    if con_candado:
+        print("  Sosten una palma como llave. Presenta la otra mano semiabierta")
+        print("  para asignarle la accion; despues puedes abrirla para deslizar.")
+    if con_regreso:
+        print("  Al llegar a FINAL, el aviso VUELVE AHORA pide regresar a INICIO.")
+        print("  El regreso no pide otra accion: se cuentan intenciones adicionales.")
+    if colocar_sin_permiso:
+        print("  Para colocar: cierra LLAVE como puno, ACTORA a INICIO, abre LLAVE.")
 
     abortado = False
     ultima_inferencia = 0.0
     ultima_mano = None
+    ultimas_manos = []
     periodo = 1.0 / max(fps, 1)
     try:
         cv2.namedWindow(TITULO_DESLIZ, cv2.WINDOW_AUTOSIZE)
@@ -1049,6 +1123,7 @@ def ejecutar_deslizamiento(camara, repeticiones=4, prepara=3.0, mide=3.0,
                 break
             ok, marco = cap.read()
             if not ok:
+                abortado = True
                 break
             marco = cv2.flip(marco, 1)
 
@@ -1057,20 +1132,31 @@ def ejecutar_deslizamiento(camara, repeticiones=4, prepara=3.0, mide=3.0,
                 ultima_presencia = ahora
                 res = procesar(_a_imagen_mp(marco),
                                int((ahora - t_global) * 1000))
-                manos = manos_desde_resultado(res)
-                hay_mano = bool(manos)
-                if manos:
-                    ultima_mano = manos[0]
+                manos = manos_desde_resultado(res, (marco.shape[1], marco.shape[0]))
+                ultimas_manos = manos
+                salida = interprete.observar(manos, ahora)
+                if registro:
+                    registro.anotar(manos, ahora, salida, interprete.diagnostico,
+                                    {"fase": "encuadre"})
+                hay_mano = (interprete.diagnostico["habilitado"] if con_candado else bool(manos))
+                idx = interprete.diagnostico["actor"]
+                ultima_mano = manos[idx] if idx is not None else None
             if hay_mano and ultima_mano is not None:
-                _dibujar_mano(marco, ultima_mano)
+                if con_candado:
+                    _dibujar_pareja(marco, ultimas_manos, interprete.diagnostico)
+                else:
+                    _dibujar_mano(marco, ultima_mano)
             if not hay_mano:
                 t_arranque = time.perf_counter()   # el reloj no avanza
 
-            _cartel(marco, "COLOCATE" if hay_mano else "NO VEO NINGUNA MANO", [
+            _cartel(marco, "COLOCATE" if hay_mano else (
+                "NECESITO LLAVE Y ACTORA" if con_candado else "NO VEO NINGUNA MANO"), [
                 "%d golpes, %d por lado, alternando derecha e izquierda"
                 % (len(pasos), repeticiones),
-                "Mano ABIERTA, palma a la camara, el brazo comodo",
-                "Cada paso dice hacia donde. Cruza cuando el pie este VERDE",
+                ("Una palma fija + otra mano de accion" if con_candado
+                 else "Mano ABIERTA, palma a la camara, el brazo comodo"),
+                ("Golpea; al ver VUELVE AHORA regresa rapido; LLAVE fija" if con_regreso else
+                 "Cada paso dice hacia donde. Cruza cuando diga MUEVE AHORA"),
             ],
                 "empieza en %3.1fs" % max(resto, 0.0) if hay_mano
                 else "levanta la mano: no empiezo sin verla",
@@ -1085,14 +1171,22 @@ def ejecutar_deslizamiento(camara, repeticiones=4, prepara=3.0, mide=3.0,
             interprete.cuaderno_en_blanco()
             sentido = 1 if esperada == "gesto_pestana_siguiente" else -1
             t_paso = time.perf_counter()
+            inicio_x, final_x = ((.35, .75) if sentido > 0 else (.75, .35))
+            inicio = InicioDeDeslizamiento(t_paso, prepara, inicio_x,
+                                          final_x=final_x if con_regreso else None)
             t_medida = None
             ultima_mano = None
             while True:
                 fase_t = time.perf_counter() - t_paso
-                if fase_t >= prepara + mide:
+                if inicio.terminado(time.perf_counter(), mide):
+                    break
+                if inicio.agotado(time.perf_counter()):
+                    print("No se confirmo ACTORA en INICIO: guion abortado sin forzar la medida.")
+                    abortado = True
                     break
                 ok, marco = cap.read()
                 if not ok:
+                    abortado = True
                     break
                 # Espejo: mover la mano a la derecha tiene que aumentar la x,
                 # o deslizar a la derecha cambiaria a la pestana anterior. Lo
@@ -1104,30 +1198,101 @@ def ejecutar_deslizamiento(camara, repeticiones=4, prepara=3.0, mide=3.0,
                     ultima_inferencia = ahora
                     res = procesar(_a_imagen_mp(marco),
                                    int((ahora - t_global) * 1000))
-                    manos = manos_desde_resultado(res)
-                    interprete.observar(manos, ahora)
-                    ultima_mano = manos[0] if manos else None
+                    manos = manos_desde_resultado(res, (marco.shape[1], marco.shape[0]))
+                    ultimas_manos = manos
+                    salida = interprete.observar(manos, ahora)
+                    idx = interprete.diagnostico["actor"]
+                    ultima_mano = manos[idx] if idx is not None else None
+                    inicio.actualizar(ahora, ultima_mano.muneca[0] if ultima_mano else None,
+                                      interprete.diagnostico["habilitado"],
+                                      interprete.ultimo_deslizamiento is None or
+                                      ahora >= interprete.ultimo_deslizamiento +
+                                      interprete.reposo_deslizamiento)
+                    t_medida = inicio.t_medida
+                    if registro:
+                        registro.anotar(manos, ahora, salida, interprete.diagnostico,
+                                        {"paso": indice, "esperada": esperada,
+                                         "fase": inicio.fase(ahora),
+                                         "protocolo": "golpe_y_regreso" if con_regreso else "mantener_final",
+                                         "colocar_sin_permiso": colocar_sin_permiso})
 
-                if ultima_mano is not None:
+                if con_candado:
+                    _dibujar_pareja(marco, ultimas_manos, interprete.diagnostico)
+                elif ultima_mano is not None:
                     _dibujar_mano(marco, ultima_mano)
 
-                midiendo = fase_t >= prepara
-                if midiendo and t_medida is None:
-                    t_medida = time.perf_counter()
+                midiendo = t_medida is not None
 
                 # Solo cuenta el sentido que pide el paso: el pie no puede
                 # ponerse verde porque la mano vuelva.
                 vivo = mayor_avance(interprete.traza[-int(fps * ventana) - 2:],
                                     ventana, sentido)
                 if midiendo:
-                    pie = ("MIDIENDO %3.1fs   avance %+.2f / %.2f"
-                           % (prepara + mide - fase_t, vivo, umbral))
-                    color = (0, 255, 0) if abs(vivo) >= umbral else (0, 200, 255)
+                    desde = inicio.t_regreso if inicio.t_regreso is not None else t_medida
+                    pie = ("%s %3.1fs   avance %+.2f / %.2f"
+                           % ("VUELVE AHORA A INICIO" if inicio.t_regreso is not None else "MUEVE AHORA",
+                              max(0., mide - (ahora - desde)), vivo, umbral))
+                    color = (0, 255, 0)
+                    if con_candado and not interprete.diagnostico.get("habilitado", False):
+                        pie = "NO VEO LLAVE Y ACTORA: manten ambas manos dentro"
+                        color = (0, 80, 255)
                 else:
-                    pie = "vuelve a tu sitio... %3.1fs" % (prepara - fase_t)
+                    pie = ("ACTORA a INICIO; espera... %3.1fs" % (prepara - fase_t)
+                           if fase_t < prepara else
+                           "ESPERANDO ACTORA EN INICIO Y PAREJA VISIBLE")
                     color = (0, 200, 255)
-                _cartel(marco, "[%d/%d] %s" % (indice, len(pasos), titulo),
-                        ayudas, pie, color)
+                alto, ancho = marco.shape[:2]
+                for rol, texto, tono in (("llave", "LLAVE: QUIETA", (0, 200, 255)),
+                                         ("actor", "ACTORA: MUEVE ESTA", (0, 255, 0))):
+                    n = interprete.diagnostico.get(rol)
+                    if n is not None:
+                        x, y = ultimas_manos[n].muneca
+                        px, py = int(x * ancho), int(y * alto)
+                        cv2.circle(marco, (px, py), 14, tono, 3)
+                        cv2.putText(marco, texto,
+                                    (max(5, min(px - 65, ancho - 190)),
+                                     max(160, min(py + 24, alto - 42))),
+                                    cv2.FONT_HERSHEY_SIMPLEX, .5, tono, 2)
+                for x, etiqueta, tono in ((inicio_x, "INICIO", (0, 200, 255)),
+                                          (final_x, "FINAL", (0, 255, 0))):
+                    px = int(x * ancho)
+                    cv2.line(marco, (px, 145), (px, alto - 38), tono, 2)
+                    cv2.putText(marco, etiqueta, (px - 25, 140),
+                                cv2.FONT_HERSHEY_SIMPLEX, .5, tono, 1)
+                titulo_visible = ("VUELVE AHORA A INICIO" if inicio.t_regreso is not None else
+                                  titulo if midiendo else "PREPARA: ESPERA AL VERDE")
+                ayudas_visibles = [
+                    "Mueve toda la MUNECA de la ACTORA desde INICIO hasta FINAL",
+                    "ACTORA abierta; LLAVE arriba a la izquierda, fuera del recorrido",
+                    "Haz UN golpe rapido cuando el pie diga MUEVE AHORA",
+                    ("Al ver VUELVE AHORA, regresa rapido; no bajes la LLAVE" if con_regreso else
+                     "MANTEN la muneca en FINAL hasta el siguiente paso"),
+                ]
+                if inicio.t_regreso is not None:
+                    ayudas_visibles = [
+                        "REGRESA YA con la ACTORA: desde FINAL hacia INICIO",
+                        "La LLAVE se mantiene fija y abierta",
+                        "Este regreso NO pide otra accion",
+                        "No esperes al siguiente paso",
+                    ]
+                    color = (255, 150, 255) if interprete.diagnostico.get("habilitado") else (0, 80, 255)
+                    cv2.arrowedLine(marco, (int(final_x*ancho), 175),
+                                    (int(inicio_x*ancho), 175), color, 5, tipLength=.15)
+                elif not midiendo and colocar_sin_permiso:
+                    titulo_visible = "COLOCA CON LLAVE CERRADA"
+                    ayudas_visibles = [
+                        "1. Cierra la LLAVE como un puno; ACTORA abierta",
+                        "2. Coloca la muneca ACTORA en INICIO",
+                        "3. Abre la LLAVE y espera MUEVE AHORA",
+                        "Mantener LLAVE abierta al colocar puede emitir acciones",
+                    ]
+                    if (interprete.diagnostico.get("habilitado") and ultima_mano is not None
+                            and abs(ultima_mano.muneca[0] - inicio_x) <= .07):
+                        pie = "ACTORA QUIETA: ESPERA MUEVE AHORA %3.1fs" % max(0., prepara - fase_t)
+                    else:
+                        pie = "CIERRA LLAVE -> ACTORA A INICIO -> ABRE LLAVE"
+                _cartel(marco, "[%d/%d] %s" % (indice, len(pasos), titulo_visible),
+                        ayudas_visibles, pie, color)
                 cv2.imshow(TITULO_DESLIZ, marco)
                 if cv2.waitKey(1) & 0xFF == 27:
                     abortado = True
@@ -1149,6 +1314,16 @@ def ejecutar_deslizamiento(camara, repeticiones=4, prepara=3.0, mide=3.0,
                 "muestras": len(traza_medida),
                 "disparos": [i for t, i in interprete.emitido if t >= corte],
                 "en_la_vuelta": [i for t, i in interprete.emitido if t < corte],
+                "aviso_regreso": (inicio.t_regreso - t_global
+                                  if inicio.t_regreso is not None else None),
+                "disparos_regreso": [i for t, i in interprete.emitido
+                                     if inicio.t_regreso is not None and t > inicio.t_regreso],
+                "avance_regreso": mayor_avance(
+                    [(t, x) for t, x in interprete.traza
+                     if inicio.t_regreso is not None and t >= inicio.t_regreso], ventana, -sentido),
+                "eventos": [{"t": t - t_global, "intencion": i,
+                             "fase": inicio.fase(t)}
+                            for t, i in interprete.emitido],
                 # La traza en crudo. Una toma en vivo cuesta un minuto de
                 # alguien; volver a analizarla no deberia costar otra.
                 "traza": [(round(ts - corte, 3), x) for ts, x in traza_medida],
@@ -1164,17 +1339,24 @@ def ejecutar_deslizamiento(camara, repeticiones=4, prepara=3.0, mide=3.0,
         cv2.destroyAllWindows()
         detector.close()
 
+    if registro:
+        registro.guardar(guardar, umbral=umbral, ventana=ventana, fps=fps,
+                         pasos=resultados, abortado=abortado, con_regreso=con_regreso,
+                         colocar_sin_permiso=colocar_sin_permiso)
+        print("Toma completa guardada en %s" % guardar)
     if abortado:
         print("\nAbortado: no hay informe con el guion a medias.")
         return
-    if guardar:
-        import json
-        with io.open(guardar, "w", encoding="utf-8") as f:
-            json.dump({"umbral": umbral, "ventana": ventana, "fps": fps,
-                       "pasos": resultados}, f, indent=1)
-        print("")
-        print("Toma guardada en %s" % guardar)
     informe_deslizamiento(resultados, umbral, ventana)
+    if con_regreso:
+        for n, r in enumerate(resultados, 1):
+            print("  Regreso %d: aviso %s, avance %+.2f, intenciones %s" % (
+                n, "emitido" if r["aviso_regreso"] is not None else "NO emitido",
+                r["avance_regreso"], r["disparos_regreso"] or "ninguna"))
+        no_observados = sum(r["aviso_regreso"] is None or abs(r["avance_regreso"]) < .1
+                            for r in resultados)
+        if no_observados:
+            print("  %d regreso(s) sin recorrido observable: no validan ida y vuelta." % no_observados)
 
 
 def _veredicto(r):
@@ -1236,7 +1418,7 @@ def informe_deslizamiento(resultados, umbral, ventana):
     print("  Umbral en vigor:        %.2f de ancho de cuadro en %.1f s"
           % (umbral, ventana))
     if vueltas:
-        print("  Disparos mientras volvia la mano: %d (%s)"
+        print("  Disparos durante la preparacion: %d (%s)"
               % (len(vueltas), ", ".join(sorted(set(vueltas)))))
 
     print("\n  Lectura")
@@ -1270,10 +1452,9 @@ def informe_deslizamiento(resultados, umbral, ventana):
         if holgura < 0.05:
             print("  [OJO]     Pero el golpe mas corto midio %.2f, a solo %.2f del"
                   % (min(avances), holgura))
-            print("            umbral. Eso es un gesto que funciona hoy y falla el dia")
-            print("            que se haga con menos ganas. Bajalo a %.2f antes de"
-                  % sugerido)
-            print("            darlo por bueno.")
+            print("            umbral. Repite con mas muestras antes de darlo por bueno.")
+            print("            Si se cambia sensibilidad, compara tambien el silencio")
+            print("            y los movimientos de colocacion con la misma regla.")
         else:
             print("  El golpe mas corto midio %.2f contra un umbral de %.2f: %.2f de"
                   % (min(avances), umbral, holgura))
@@ -1319,10 +1500,10 @@ def informe_deslizamiento(resultados, umbral, ventana):
         print("            La mano va ABIERTA, asi que un clic ahi es un pellizco")
         print("            fantasma y no un gesto.")
     if vueltas:
-        print("  [OJO]     Volver la mano a su sitio disparo %d vez/veces. En uso real"
+        print("  [OJO]     La preparacion conto %d intencion(es). Esta fase incluye"
               % len(vueltas))
-        print("            eso es una pestana que salta sola al bajar la mano, y es el")
-        print("            argumento mas fuerte para la Fase 3.")
+        print("            colocarte y volver la mano; el registro permite distinguirlas.")
+        print("            No son aciertos del golpe pedido: hay que revisar esos eventos.")
 
 
 
@@ -1350,7 +1531,7 @@ def informe_deslizamiento(resultados, umbral, ventana):
 LATIDO_SILENCIO = 30.0
 
 
-def _retrato(manos, traza, ahora, ventana):
+def _retrato(manos, traza, ahora, ventana, idx_actor=0):
     """
     Qué estaba haciendo la mano en el instante de un disparo.
 
@@ -1358,12 +1539,13 @@ def _retrato(manos, traza, ahora, ventana):
     pellizco y el desplazamiento reciente se distingue de un vistazo un
     pellizco fantasma de una deriva del brazo que cruzó el umbral.
     """
-    actora = manos[0] if manos else None
+    actora = manos[idx_actor] if manos and idx_actor is not None else None
     return {
         "manos": len(manos),
         "gesto": actora.gesto if actora else None,
         "confianza": round(actora.confianza, 2) if actora else 0.0,
-        "pellizco": round(actora.pellizco, 2) if actora and actora.pellizco else None,
+        "pellizco": (round(actora.pellizco, 2)
+                     if actora and actora.pellizco is not None else None),
         "muneca_x": round(actora.muneca[0], 3) if actora and actora.muneca else None,
         "avance": round(mayor_avance(list(traza), ventana), 2),
     }
@@ -1394,7 +1576,11 @@ def ejecutar_silencio(camara, minutos=5.0, fps=15, con_candado=False,
 
     detector, procesar, _ = crear_detector(usar_gestos=True, num_manos=2)
     interprete = InterpreteDeGestos(exigir_candado=con_candado)
-    cap = abrir_camara(camara)
+    try:
+        cap = abrir_camara(camara)
+    except Exception:
+        detector.close()
+        raise
     traza = deque()
     disparos = []
     con_mano = 0
@@ -1411,6 +1597,7 @@ def ejecutar_silencio(camara, minutos=5.0, fps=15, con_candado=False,
     print("  Antes de empezar: ensename una mano un momento, para saber que el")
     print("  encuadre te coge. Un cero con la camara mirando a la pared no es un cero.")
 
+    encuadre_listo = False
     try:
         t_espera = time.perf_counter()
         ultimo_aviso = t_espera
@@ -1423,11 +1610,12 @@ def ejecutar_silencio(camara, minutos=5.0, fps=15, con_candado=False,
                 return
             ok, marco = cap.read()
             if not ok:
-                break
+                print("[FALLO] La camara dejo de dar imagen antes de confirmar el encuadre.")
+                return
             ahora = time.perf_counter()
             res = procesar(_a_imagen_mp(cv2.flip(marco, 1)),
                            int((ahora - t_global) * 1000))
-            if manos_desde_resultado(res):
+            if manos_desde_resultado(res, (marco.shape[1], marco.shape[0])):
                 break
             if ahora - ultimo_aviso >= 20.0:
                 ultimo_aviso = ahora
@@ -1441,28 +1629,38 @@ def ejecutar_silencio(camara, minutos=5.0, fps=15, con_candado=False,
         print("  Te veo. Baja la mano y arranco.")
         libres = 0
         while libres < fps:
+            if time.perf_counter() - t_espera > espera_encuadre:
+                print("[FALLO] No se completo la preparacion dentro del tiempo disponible.")
+                return
             ok, marco = cap.read()
             if not ok:
-                break
+                print("[FALLO] La camara dejo de dar imagen durante la preparacion.")
+                return
             ahora = time.perf_counter()
             res = procesar(_a_imagen_mp(cv2.flip(marco, 1)),
                            int((ahora - t_global) * 1000))
-            libres = libres + 1 if not manos_desde_resultado(res) else 0
+            libres = libres + 1 if not manos_desde_resultado(
+                res, (marco.shape[1], marco.shape[0])) else 0
             time.sleep(1.0 / max(fps, 1))
         print("  Empieza la medida: olvidate de la camara.")
         print("")
+        encuadre_listo = True
     except KeyboardInterrupt:
         print("")
         print("(interrumpido antes de empezar)")
-        cap.release()
-        detector.close()
         return
+    finally:
+        if not encuadre_listo:
+            cap.release()
+            detector.close()
 
     t_inicio = time.perf_counter()
+    registro = RegistroDeGestos(interprete, t_inicio, "silencio") if guardar else None
     duracion = minutos * 60.0
     ultimo_latido = t_inicio
     ultima_inferencia = 0.0
     periodo = 1.0 / max(fps, 1)
+    motivo_fin = "tiempo_completado"
     try:
         while True:
             transcurrido = time.perf_counter() - t_inicio
@@ -1470,6 +1668,7 @@ def ejecutar_silencio(camara, minutos=5.0, fps=15, con_candado=False,
                 break
             ok, marco = cap.read()
             if not ok:
+                motivo_fin = "camara_sin_imagen"
                 break
             ahora = time.perf_counter()
             if ahora - ultimo_latido >= LATIDO_SILENCIO:
@@ -1483,20 +1682,31 @@ def ejecutar_silencio(camara, minutos=5.0, fps=15, con_candado=False,
 
             res = procesar(_a_imagen_mp(cv2.flip(marco, 1)),
                            int((ahora - t_global) * 1000))
-            manos = manos_desde_resultado(res)
+            manos = manos_desde_resultado(res, (marco.shape[1], marco.shape[0]))
+            salida = interprete.observar(manos, ahora)
+            diagnostico = interprete.diagnostico
+            idx = diagnostico["actor"]
             total += 1
             if manos:
                 con_mano += 1
-                traza.append((ahora, manos[0].muneca[0] if manos[0].muneca else None))
+            if idx is not None:
+                traza.append((ahora, manos[idx].muneca[0] if manos[idx].muneca else None))
                 while traza and traza[0][0] < ahora - ventana:
                     traza.popleft()
             else:
                 traza.clear()
 
-            for intencion in interprete.observar(manos, ahora):
-                retrato = _retrato(manos, traza, ahora, ventana)
-                retrato["t"] = round(transcurrido, 1)
+            if registro:
+                registro.anotar(manos, ahora, salida, diagnostico)
+            for intencion in salida:
+                retrato = _retrato(manos, traza, ahora, ventana, idx_actor=idx)
+                retrato["t"] = ahora - t_inicio
                 retrato["intencion"] = intencion
+                retrato["diagnostico"] = diagnostico
+                idx = diagnostico["actor"]
+                retrato["actor"] = (None if idx is None else {
+                    "gesto": manos[idx].gesto, "confianza": manos[idx].confianza,
+                    "pellizco": manos[idx].pellizco})
                 disparos.append(retrato)
                 print("  %s  %-24s %d mano(s)  %s %.2f  pellizco %s  avance %+.2f"
                       % (_reloj(transcurrido), intencion, retrato["manos"],
@@ -1505,6 +1715,7 @@ def ejecutar_silencio(camara, minutos=5.0, fps=15, con_candado=False,
                          retrato["avance"]))
 
     except KeyboardInterrupt:
+        motivo_fin = "interrumpido"
         print("")
         print("(cortado a mano)")
     finally:
@@ -1512,12 +1723,10 @@ def ejecutar_silencio(camara, minutos=5.0, fps=15, con_candado=False,
         cap.release()
         detector.close()
 
-    if guardar and total:
-        import json
-        with io.open(guardar, "w", encoding="utf-8") as f:
-            json.dump({"con_candado": con_candado, "segundos": round(medido, 1),
-                       "fotogramas": total, "con_mano": con_mano,
-                       "disparos": disparos}, f, indent=1)
+    if registro:
+        registro.guardar(guardar, con_candado=con_candado, segundos=medido,
+                         fotogramas=total, con_mano=con_mano, disparos=disparos,
+                         motivo_fin=motivo_fin)
         print("")
         print("Toma guardada en %s" % guardar)
 
@@ -1634,6 +1843,10 @@ def informe_silencio(disparos, medido, total, con_mano, con_candado):
 
 
 def main():
+    # La toma pasiva no tiene ventana: los avisos deben salir en directo
+    # también cuando stdout está conectado a una pipe.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--descargar", action="store_true", help="baja los modelos .task y sale")
@@ -1657,13 +1870,21 @@ def main():
     p.add_argument("--silencio", type=float, nargs="?", const=5.0, metavar="MIN",
                    help="cuenta lo que se dispara SOLO durante N minutos de vida normal")
     p.add_argument("--con-candado", action="store_true", dest="con_candado",
-                   help="en --silencio, mide con el candado de la Fase 3 puesto")
+                   help="en --silencio o --deslizar, exige palma llave y otra mano de accion")
+    p.add_argument("--con-regreso", action="store_true",
+                   help="en --deslizar, pide volver enseguida a INICIO tras el golpe")
+    p.add_argument("--colocar-sin-permiso", action="store_true",
+                   help="en --deslizar --con-candado, pide cerrar LLAVE para colocar ACTORA")
     p.add_argument("--manos", type=int, default=1, metavar="N",
                    help="cuantas manos seguir a la vez (por defecto 1)")
     p.add_argument("--preparacion", type=float, default=None, metavar="SEG",
                    help="segundos para colocarte en cada paso (10 en --candado, 3 en --guiado)")
     p.add_argument("--camara", type=int, default=0, help="indice de la webcam (por defecto 0)")
     args = p.parse_args()
+    if args.con_regreso and not args.deslizar:
+        p.error("--con-regreso requiere --deslizar")
+    if args.colocar_sin_permiso and not (args.deslizar and args.con_candado):
+        p.error("--colocar-sin-permiso requiere --deslizar --con-candado")
 
     if args.descargar:
         descargar_modelos()
@@ -1683,6 +1904,9 @@ def main():
     if args.deslizar:
         ejecutar_deslizamiento(args.camara, repeticiones=args.repeticiones,
                                arranque=args.arranque, guardar=args.guardar,
+                               con_candado=args.con_candado,
+                               con_regreso=args.con_regreso,
+                               colocar_sin_permiso=args.colocar_sin_permiso,
                                **({"prepara": args.preparacion} if args.preparacion else {}))
         return
     if not args.ventana and args.medir is None:

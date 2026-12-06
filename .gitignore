@@ -8,6 +8,7 @@
 .env
 credentials.json
 token.json
+.spotify-session.dpapi
 
 # ---------------------------------------------------------------------
 # Configuración local de la máquina
@@ -38,6 +39,8 @@ kalix_scripts/
 kalix_backups/
 *.db
 *.log
+.pytest-materia*/
+.kalix-preview/
 
 # ---------------------------------------------------------------------
 # Copia previa a la migración: contiene un credentials.json duplicado
@@ -60,3 +63,13 @@ modelos/
 # ---------------------------------------------------------------------
 Thumbs.db
 desktop.ini
+
+# Contabilidad de OpenAI, persistente entre reinicios
+openai_budget.sqlite3*
+.pytest-openai*/
+
+# Configuración local de agentes y archivos personales de trabajo
+.codex/
+kalix_workspace/
+sentidos_trabajo/
+crear_sentidos.py

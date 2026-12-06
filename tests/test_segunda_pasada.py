@@ -65,6 +65,36 @@ def kalix():
 
 
 class TestCuandoSeRelee:
+    def test_el_eco_no_asciende_a_frase_de_corte_por_el_sesgo(self):
+        motor = MotorDePruebas(
+            {None: "aceite y sal", "cancelar apagate": "cancelar"},
+            comprobar=lambda t: t == "cancelar")
+        audio = AudioFalso()
+        audio._kalix_contexto_eco = (["necesitas patatas huevos aceite y sal"], [])
+        assert motor._transcribir_con_whisper(audio) == "aceite y sal"
+        assert motor.pasadas == [None]
+
+    @pytest.mark.parametrize("contexto", [
+        (["necesitas patatas huevos aceite y sal"], []),
+        ([], ["necesitas patatas huevos aceite y sal"]),
+    ])
+    def test_una_interrupcion_nueva_conserva_la_relectura(self, contexto):
+        motor = MotorDePruebas(
+            {None: "Ganza la", "cancelar apagate": "cancelar"},
+            comprobar=lambda t: t == "cancelar")
+        audio = AudioFalso()
+        audio._kalix_contexto_eco = contexto
+        assert motor._transcribir_con_whisper(audio) == "cancelar"
+        assert motor.pasadas == [None, "cancelar apagate"]
+
+    def test_el_contexto_no_se_hereda_en_la_siguiente_captura(self):
+        motor = MotorDePruebas({None: "aceite y sal", "cancelar apagate": "cancelar"},
+                               comprobar=lambda t: t == "cancelar")
+        audio = AudioFalso()
+        audio._kalix_contexto_eco = (["aceite y sal"], [])
+        assert motor._transcribir_con_whisper(audio) == "aceite y sal"
+        assert motor._transcribir_con_whisper(AudioFalso()) == "cancelar"
+
     def test_relee_si_es_corto_y_no_se_entiende(self):
         motor = MotorDePruebas(
             {None: "Ganza la", "cancelar apagate": "cancelar"},

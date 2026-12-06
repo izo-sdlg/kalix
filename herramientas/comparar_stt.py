@@ -130,6 +130,8 @@ def motor_hueco(modelo, computo, con_segunda_pasada=True):
     motor.whisper_computo = computo
     motor._whisper = None
     motor._whisper_lock = threading.Lock()
+    motor._whisper_config_lock = threading.Lock()
+    motor._whisper_generacion = 0
     motor._whisper_roto = False
 
     if con_segunda_pasada:

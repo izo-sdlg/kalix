@@ -71,13 +71,15 @@ class DynamicWidget(QFrame):
         self.setGraphicsEffect(self.opacity_effect)
 
         self.anim = QPropertyAnimation(self.opacity_effect, b"opacity", self)
-        self.anim.setDuration(320)
+        self.anim.setDuration(205)
         self.anim.setStartValue(0.0)
         self.anim.setEndValue(1.0)
-        self.anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._cerrando = False
+        self.anim.finished.connect(self._al_terminar_animacion)
 
         self._crecer = QPropertyAnimation(self, b"maximumHeight", self)
-        self._crecer.setDuration(320)
+        self._crecer.setDuration(205)
         self._crecer.setStartValue(0)
         self._crecer.setEndValue(max(self.sizeHint().height(), 56))
         self._crecer.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -170,6 +172,11 @@ class DynamicWidget(QFrame):
         self.progress_bar.hide()
 
         self._auto_close_timer.stop()
+        if self._cerrando:
+            self.anim.stop()
+            self._cerrando = False
+            self._fundir_hasta(1.0, 160)
+            self.show()
         if duration_ms > 0:
             self._auto_close_timer.start(duration_ms)
 
@@ -181,6 +188,20 @@ class DynamicWidget(QFrame):
 
     def fade_out_and_close(self):
         """Difumina el widget y lo elimina de la memoria RAM."""
-        self.anim.setDirection(QPropertyAnimation.Direction.Backward)
-        self.anim.finished.connect(self.deleteLater)
+        if self._cerrando:
+            return
+        self._auto_close_timer.stop()
+        self._cerrando = True
+        self._fundir_hasta(0.0, 175)
+
+    def _fundir_hasta(self, opacidad, duracion):
+        actual = self.opacity_effect.opacity()
+        self.anim.stop()
+        self.anim.setDuration(duracion)
+        self.anim.setStartValue(actual)
+        self.anim.setEndValue(opacidad)
         self.anim.start()
+
+    def _al_terminar_animacion(self):
+        if self._cerrando:
+            self.deleteLater()

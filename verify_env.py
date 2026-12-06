@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import sys
+from kalix_paths import data_path
 
 # (módulo_a_importar, nombre_para_pip, es_obligatorio)
 DEPENDENCIAS = {
@@ -78,8 +79,8 @@ DEPENDENCIAS = {
 
 # Claves del .env: (nombre, para_qué_sirve, es_obligatoria)
 CLAVES_ENV = [
-    ("GEMINI_API_KEY", "Cerebro principal en la nube (Gemini)", False),
-    ("OPENROUTER_API_KEY", "Catálogo multi-modelo (Claude, GPT, Llama)", False),
+    ("GEMINI_API_KEY", "Tareas sencillas y respaldo (Gemini)", False),
+    ("OPENAI_API_KEY", "Cerebro principal OpenAI", False),
     ("OLLAMA_URL", "Cerebro local sin internet (Ollama)", False),
     ("DEFAULT_MODEL", "Modelo de IA por defecto", False),
     ("DEFAULT_CITY", "Ciudad por defecto para el clima", False),
@@ -202,16 +203,13 @@ def main():
     print(f"\n{AZUL}{VINETA} Claves de API (.env){RESET}")
     try:
         from dotenv import load_dotenv
-        load_dotenv()
+        load_dotenv(data_path(".env"))
     except Exception:
         pass
 
-    hay_algun_cerebro = False
     for clave, descripcion, _ in CLAVES_ENV:
         valor = os.getenv(clave, "")
         if valor and valor != "AQUI_PONDREMOS_TU_CLAVE":
-            if clave in ("GEMINI_API_KEY", "OPENROUTER_API_KEY", "OLLAMA_URL"):
-                hay_algun_cerebro = True
             # Nunca imprimimos la clave completa
             enmascarada = valor[:6] + "…" if len(valor) > 10 else "configurada"
             print(f"  {VERDE}{OK}{RESET} {clave:24} {GRIS}{enmascarada}  — {descripcion}{RESET}")
@@ -221,26 +219,33 @@ def main():
     # --- 4. Archivos de configuración local ---
     print(f"\n{AZUL}{VINETA} Archivos de configuración{RESET}")
     for archivo, descripcion, _ in ARCHIVOS_CONFIG:
-        if os.path.exists(archivo):
+        if os.path.exists(data_path(archivo)):
             print(f"  {VERDE}{OK}{RESET} {archivo:24} {GRIS}— {descripcion}{RESET}")
         else:
             print(f"  {AMARILLO}{OPC}{RESET} {archivo:24} {GRIS}no existe — {descripcion}{RESET}")
 
     # --- 5. Estado real de los cerebros de IA ---
     print(f"\n{AZUL}{VINETA} Cerebros de IA operativos{RESET}")
+    activos = []
+    error_router = None
     try:
         from llm_router import LLMRouter
         router = LLMRouter()
         activos = router.proveedores_activos()
+        modelos_locales = router.listar_modelos_ollama() if "ollama" in activos else []
+        if "ollama" in activos and not modelos_locales:
+            activos = [p for p in activos if p != "ollama"]
+            print(f"  {AMARILLO}{OPC}{RESET} Ollama no responde o no tiene modelos descargados.")
         if activos:
             for proveedor in activos:
                 print(f"  {VERDE}{OK}{RESET} {proveedor}")
-            modelos_locales = router.listar_modelos_ollama()
             if modelos_locales:
                 print(f"  {GRIS}  modelos Ollama descargados: {', '.join(modelos_locales)}{RESET}")
         else:
             print(f"  {ROJO}{FALLA}{RESET} Ningún proveedor de IA disponible.")
     except Exception as e:
+        error_router = e
+        activos = []
         print(f"  {AMARILLO}{OPC}{RESET} No pude evaluar el router: {e}")
 
     # --- Veredicto ---
@@ -249,9 +254,11 @@ def main():
         print(f"{ROJO}! FALTAN {len(faltantes_criticos)} DEPENDENCIAS OBLIGATORIAS{RESET}")
         print(f"{GRIS}  {', '.join(faltantes_criticos)}{RESET}")
         print(f"\n  Instálalas con:\n    {AZUL}pip install -r requirements.txt{RESET}")
-    elif not hay_algun_cerebro:
+    elif error_router is not None:
+        print(f"{AMARILLO}! No pude comprobar los cerebros de IA; el entorno no está verificado.{RESET}")
+    elif not activos:
         print(f"{AMARILLO}! Entorno completo, pero KALIX no tiene ningún cerebro de IA.{RESET}")
-        print(f"{GRIS}  Configura al menos una clave (Gemini u OpenRouter) o levanta Ollama.{RESET}")
+        print(f"{GRIS}  Configura al menos una clave (OpenAI o Gemini) o levanta Ollama.{RESET}")
     else:
         print(f"{VERDE}{OK} ENTORNO COMPLETO Y FUNCIONAL — KALIX está listo para arrancar.{RESET}")
 
@@ -260,7 +267,7 @@ def main():
         print(f"  {', '.join(faltantes_opcionales)}{RESET}")
 
     print(f"{AZUL}{'=' * 62}{RESET}\n")
-    return 1 if faltantes_criticos else 0
+    return 1 if faltantes_criticos or error_router is not None or not activos else 0
 
 
 if __name__ == "__main__":

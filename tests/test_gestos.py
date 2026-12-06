@@ -48,6 +48,11 @@ def puntos(separacion=1.0, x_muneca=0.5):
     pts[5] = (x_muneca + palma, 0.50)      # base del índice
     pts[8] = (x_muneca, 0.30)              # punta del índice
     pts[4] = (x_muneca + separacion * palma, 0.30)  # punta del pulgar
+    for base, articulacion, punta, dx in ((9, 10, 12, .02), (13, 14, 16, -.02),
+                                        (17, 18, 20, -.05)):
+        pts[base] = (x_muneca + dx, .40)
+        pts[articulacion] = (x_muneca + dx, .32)
+        pts[punta] = (x_muneca + dx, .22)
     return pts
 
 
@@ -116,6 +121,8 @@ class TestClic:
             [mano(separacion=1.0)],
             [mano(separacion=0.2)],   # clic
             [mano(separacion=1.0)],   # abre del todo
+            [mano(separacion=1.0)],
+            [mano(separacion=1.0)],   # apertura confirmada
             [mano(separacion=0.2)],   # clic
         ])
         assert salida == ["gesto_clic", "gesto_clic"]
@@ -288,7 +295,7 @@ class TestCandado:
 
     def test_la_palma_de_una_mano_habilita_el_gesto_de_la_otra(self):
         i = InterpreteDeGestos(exigir_candado=True, confirmacion=2)
-        pareja = [[mano(LLAVE), mano("Closed_Fist")]] * 3
+        pareja = [[mano(LLAVE, x=0.2), mano("Closed_Fist")]] * 3
         assert alimentar(i, pareja) == ["gesto_parar"]
 
     def test_da_igual_el_orden_de_las_manos(self):
@@ -297,14 +304,14 @@ class TestCandado:
         regla no distingue izquierda de derecha justo para no heredarlo.
         """
         i = InterpreteDeGestos(exigir_candado=True, confirmacion=2)
-        alreves = [[mano("Closed_Fist"), mano(LLAVE)]] * 3
+        alreves = [[mano("Closed_Fist"), mano(LLAVE, x=0.2)]] * 3
         assert alimentar(i, alreves) == ["gesto_parar"]
 
     def test_la_llave_no_es_ademas_un_gesto(self):
         """Una llave que también hace cosas no es una llave."""
         assert LLAVE not in POSES
         i = InterpreteDeGestos(exigir_candado=True, confirmacion=2)
-        assert alimentar(i, [[mano(LLAVE), mano(LLAVE)]] * 5) == []
+        assert alimentar(i, [[mano(LLAVE, x=0.2), mano(LLAVE, x=0.2)]] * 5) == []
 
     def test_un_parpadeo_del_seguimiento_no_abre_el_candado(self):
         """
@@ -312,14 +319,14 @@ class TestCandado:
         dos arriba. Sin tolerancia, el candado se abriría a mitad de orden.
         """
         i = InterpreteDeGestos(exigir_candado=True, tolerancia_candado=5)
-        alimentar(i, [[mano(LLAVE), mano("None", confianza=0.0)]])
+        alimentar(i, [[mano(LLAVE, x=0.2), mano("None", confianza=0.0)]])
         assert i.armado
         alimentar(i, [[mano("None", confianza=0.0)]] * 3)  # se pierde la llave
         assert i.armado, "tres fotogramas de parpadeo no deberian desarmar"
 
     def test_soltar_la_llave_de_verdad_desarma(self):
         i = InterpreteDeGestos(exigir_candado=True, tolerancia_candado=5)
-        alimentar(i, [[mano(LLAVE), mano("None", confianza=0.0)]])
+        alimentar(i, [[mano(LLAVE, x=0.2), mano("None", confianza=0.0)]])
         alimentar(i, [[mano("None", confianza=0.0)]] * 6)
         assert not i.armado
 
@@ -331,9 +338,9 @@ class TestCandado:
         """
         i = InterpreteDeGestos(exigir_candado=True, confirmacion=3,
                                tolerancia_candado=2)
-        alimentar(i, [[mano(LLAVE), mano("Closed_Fist")]] * 2)   # 2 de 3
+        alimentar(i, [[mano(LLAVE, x=0.2), mano("Closed_Fist")]] * 2)   # 2 de 3
         alimentar(i, [[mano("None", confianza=0.0)]] * 3)        # desarma
-        salida = alimentar(i, [[mano(LLAVE), mano("Closed_Fist")]] * 2)
+        salida = alimentar(i, [[mano(LLAVE, x=0.2), mano("Closed_Fist")]] * 2)
         assert salida == [], "la cuenta de la pose tenia que haberse reiniciado"
 
     def test_una_sola_mano_no_se_arma_a_si_misma(self):
@@ -364,14 +371,17 @@ class TestCandado:
         """
         i = InterpreteDeGestos(exigir_candado=True, confirmacion=3,
                                tolerancia_candado=5)
-        pareja = [[mano(LLAVE), mano("Closed_Fist")]] * 2
+        pareja = [[mano(LLAVE, x=0.2), mano("Closed_Fist")]] * 2
         solo_actora = [[mano("Closed_Fist")]]      # la llave parpadea
-        assert alimentar(i, pareja + solo_actora) == ["gesto_parar"]
+        assert alimentar(i, pareja + solo_actora) == []
+        assert i.armado  # conserva estado, pero no autoriza con una mano
+        assert not i.diagnostico["habilitado"]
+        assert alimentar(i, pareja[:1]) == ["gesto_parar"]
 
     def test_pasada_la_tolerancia_la_actora_sola_deja_de_mandar(self):
         i = InterpreteDeGestos(exigir_candado=True, confirmacion=3,
                                tolerancia_candado=3)
-        alimentar(i, [[mano(LLAVE), mano("None", confianza=0.0)]])
+        alimentar(i, [[mano(LLAVE, x=0.2), mano("None", confianza=0.0)]])
         sola = [[mano("Closed_Fist")]] * 10
         assert alimentar(i, sola) == []
 

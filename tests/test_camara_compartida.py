@@ -37,15 +37,26 @@ import pytest
 RAIZ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RAIZ))
 
-# easyocr arrastra torch y tarda unos trece segundos en importarse. Nada de
-# lo que se prueba aquí lee texto, así que se siembra un doble antes de
-# importar vision_engine. Es el mismo truco que usa tests/arnes.py.
-if "easyocr" not in sys.modules:
-    doble = types.ModuleType("easyocr")
-    doble.Reader = lambda *a, **k: None
-    sys.modules["easyocr"] = doble
-
 from vision_engine import CamaraCompartida, VisionEngine  # noqa: E402
+
+
+def test_lector_ocr_se_carga_al_pedirlo_y_se_reutiliza(monkeypatch):
+    lector = object()
+    creaciones = []
+    doble = types.ModuleType("easyocr")
+
+    def crear_lector(idiomas):
+        creaciones.append(idiomas)
+        return lector
+
+    doble.Reader = crear_lector
+    monkeypatch.setitem(sys.modules, "easyocr", doble)
+    vision = VisionEngine(precargar_ocr=False)
+
+    assert not creaciones
+    assert vision._get_reader() is lector
+    assert vision._get_reader() is lector
+    assert creaciones == [["es", "en"]]
 
 
 class CamaraFalsa:

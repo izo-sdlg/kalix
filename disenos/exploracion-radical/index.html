@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark"><title>Kalix · Cinco futuros</title>
+<link rel="stylesheet" href="estudio.css">
+</head>
+<body>
+<header class="studio-head"><a class="studio-brand" href="#inicio">k<span>KALIX <small>EXPLORACIONES / VOL. 02</small></span></a><p>Cinco futuros.<span>Una identidad por descubrir.</span></p><div class="head-actions"><a class="studio-link" href="animaciones.html">Comparar movimiento ↗</a><button id="references-button">Referencias ↗</button><button id="export-button">Exportar selección ↓</button></div></header>
+<main>
+  <section class="intro"><div><span class="eyebrow">DIRECCIÓN DE ARTE + INTERACCIÓN + MOVIMIENTO</span><h1>¿Y si Kalix fuera<br><em>algo completamente distinto?</em></h1></div><p>Materia que fluye. Partículas que piensan.<br>Un espacio que se organiza. Un atajo.<br>O alguien que te mira de vuelta.</p></section>
+  <nav id="concepts" aria-label="Conceptos visuales"></nav>
+  <section class="workbench">
+    <aside class="inspector"><div class="concept-intro"><span class="eyebrow" id="concept-index"></span><h2 id="concept-title"></h2><p id="concept-description"></p></div>
+      <label class="studio-field">SUPERFICIE<select id="surface"></select></label>
+      <label class="studio-field">ESTADO<select id="state"><option value="idle">Disponible</option><option value="listen">Escuchando</option><option value="think">Pensando</option><option value="speak">Respondiendo</option><option value="error">Error / recuperar</option><option value="mute">Silenciado</option></select></label>
+      <div class="motion-controls"><div class="inspector-label">COREOGRAFÍA<button id="pause" aria-pressed="false" aria-label="Pausar animaciones">Ⅱ</button></div><label class="studio-field">Velocidad <output id="speed-value">1.0×</output><input id="speed" type="range" min="20" max="180" value="100"></label><label class="studio-field">Intensidad <output id="energy-value">65 %</output><input id="energy" type="range" min="10" max="100" value="65"></label><button class="play-sequence" id="sequence">▷ Probar ciclo completo</button></div>
+      <div class="inspector-label">COMBINACIÓN DE COLOR</div><div id="palettes" aria-label="Paletas del concepto"></div>
+      <div class="motion-note"><span id="motion-family"></span><p id="interaction-hint"></p></div><p class="simulation-label">MAQUETA INTERACTIVA<br>Sin acceso a cámara, voz o sistema.</p>
+    </aside>
+    <div class="preview-column"><div class="preview-meta"><span id="preview-label"></span><span id="motion-status" role="status">Movimiento activo · señal simulada</span></div><section id="app" data-concept="materia" data-state="idle" aria-label="Maqueta de Kalix"></section><div class="preview-bottom"><span id="implementation-note"></span><span>Prototipo independiente de tu Kalix actual</span></div></div>
+  </section>
+  <section class="feedback"><div><span class="eyebrow">QUÉ TE LLEVARÍAS DE ESTE FUTURO</span><h2>Elige piezas.<br>No hace falta elegirlo todo.</h2><div class="votes" id="votes"><button data-vote="conservar">♡ Lo conservaría</button><button data-vote="mezclar">↔ Lo mezclaría</button><button data-vote="descartar">× No es para mí</button></div></div><label>Notas para esta combinación <span id="note-context"></span><textarea id="note" placeholder="Me gusta la animación de Enjambre, pero usaría el HUD de Umbral…" rows="4"></textarea><small id="storage-note">Se guarda en este navegador. Puedes exportarlo.</small></label></section>
+  <section id="references" hidden><div class="references-heading"><span class="eyebrow">INVESTIGACIÓN / 20 OCT 2026</span><h2>De dónde salen las nuevas preguntas.</h2><p>Referencias consultadas para interacción y movimiento. Las maquetas son implementaciones propias; no cargan estas librerías ni copian sus aplicaciones.</p></div><div id="reference-list"></div></section>
+  <footer class="studio-footer"><span>KALIX / DESIGN RESEARCH 02</span><a href="../laboratorio-visual/index.html">Ver primera exploración ↗</a><a href="REFERENCIAS.md">Investigación y viabilidad ↗</a></footer>
+</main><div id="announcement" role="status" aria-live="polite"></div>
+<script src="estudio.js"></script><script src="movimiento.js"></script>
+</body></html>

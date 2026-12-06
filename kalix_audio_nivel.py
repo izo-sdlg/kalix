@@ -87,8 +87,9 @@ class LectorNivelMic:
     INTENTOS_RECUPERACION = 4 # si el micro se cae a mitad de sesión
     FRESCURA = 0.5            # segundos que una lectura se considera actual
 
-    def __init__(self, config=None, indice_mic=None):
+    def __init__(self, config=None, indice_mic=None, fuente_compartida=None):
         self.config = config
+        self._fuente_compartida = fuente_compartida
         self._indice_pedido = self._resolver_indice(config, indice_mic)
 
         self.disponible = False   # True solo mientras haya stream leyendo
@@ -204,6 +205,9 @@ class LectorNivelMic:
     # ==========================================================
     def _bucle(self):
         """Todo el trabajo sucio, envuelto para que nada suba a la GUI."""
+        if self._fuente_compartida is not None:
+            self._bucle_compartido()
+            return
         pa = None
         stream = None
         intentos = self.INTENTOS_APERTURA
@@ -255,6 +259,35 @@ class LectorNivelMic:
                 except Exception:
                     pass
             self.disponible = False
+
+    def _bucle_compartido(self):
+        """Mide el PCM real sin abrir ni cerrar el dispositivo del motor."""
+        fuente = self._fuente_compartida
+        pendiente = bytearray()
+        ultimo = -1
+        try:
+            self._tasa = fuente.tasa
+            self._preparar_bandas(self._tasa)
+            self.disponible = True
+            while self._vivo:
+                if fuente.cerrado or fuente.error:
+                    self._rendirse(fuente.error or "Fuente compartida cerrada")
+                    break
+                secuencia, crudo = fuente.ultimo_pcm()
+                if secuencia != ultimo and crudo:
+                    pendiente.extend(crudo)
+                    ultimo = secuencia
+                    while len(pendiente) >= self.TROZO * 2:
+                        bloque = bytes(pendiente[:self.TROZO * 2])
+                        del pendiente[:self.TROZO * 2]
+                        if not self._pausado:
+                            self._procesar(bloque)
+                time.sleep(.005)
+        except Exception as error:
+            self._rendirse(f"fuente compartida: {error}")
+        finally:
+            self.disponible = False
+            self._invalidar()
 
     def _abrir(self, pa):
         """

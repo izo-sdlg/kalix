@@ -17,9 +17,8 @@ Eso permite decir "parafrasea esto" mientras se mira un PDF abierto, sin
 tener que copiar y pegar nada.
 """
 
-import re
-
 import kalix_console  # noqa: F401
+from kalix_lectura import es_error_archivo, es_error_visual
 
 
 class StudentMode:
@@ -96,7 +95,7 @@ class StudentMode:
             if not self.file_reader:
                 return False, "No tengo el lector de archivos disponible."
             contenido = self.file_reader.extract_text(archivo)
-            if contenido.startswith("Error"):
+            if es_error_archivo(contenido):
                 return False, contenido
             self.ultimo_material = contenido
             return True, self._recortar(contenido)
@@ -106,7 +105,7 @@ class StudentMode:
             if not self.vision:
                 return False, "No tengo el córtex visual disponible."
             contenido = self.vision.read_screen(1)
-            if "No detecté" in contenido or contenido.startswith("Error"):
+            if es_error_visual(contenido):
                 return False, "No logré leer texto en la pantalla."
             self.ultimo_material = contenido
             return True, self._recortar(contenido)
@@ -117,13 +116,17 @@ class StudentMode:
 
         return False, "No me diste ningún material. Dime el texto, un archivo, o pídeme que lea la pantalla."
 
-    def _consultar(self, instruccion, material=""):
-        """Envía la petición a la IA y limpia el markdown para poder dictarlo."""
+    def _consultar(self, instruccion, material="", tarea=None):
+        """Envía la petición a la IA y conserva la respuesta académica íntegra."""
         prompt = instruccion if not material else f"{instruccion}\n\n---\nMATERIAL:\n{material}"
         try:
-            respuesta = self.brain.generate(prompt=prompt)
-            # Los asteriscos y almohadillas del markdown se leen fatal en voz alta.
-            return re.sub(r'[*#_`]', '', respuesta).strip()
+            argumentos = {"prompt": prompt}
+            if tarea is not None:
+                argumentos["tarea"] = tarea
+            respuesta = self.brain.generate(**argumentos)
+            # La preparación oral pertenece a VoiceEngine. Limpiar símbolos aquí
+            # alteraba también fórmulas, identificadores y código de la consola.
+            return respuesta.strip()
         except Exception as e:
             return f"No pude procesar la petición académica: {e}"
 
@@ -143,7 +146,7 @@ class StudentMode:
             "No añadas información que no esté en el original ni comentarios tuyos. "
             "Devuelve únicamente el texto parafraseado."
         )
-        return self._consultar(instruccion, material)
+        return self._consultar(instruccion, material, tarea="reescritura")
 
     def resumir(self, texto=None, archivo=None, desde_pantalla=False, longitud="medio"):
         """Condensa el material. longitud: 'breve' | 'medio' | 'detallado'."""
@@ -162,7 +165,8 @@ class StudentMode:
             "Prioriza las ideas centrales, los datos concretos y las conclusiones. "
             "Escribe en prosa continua, sin viñetas ni markdown, para que se pueda leer en voz alta."
         )
-        return self._consultar(instruccion, material)
+        return self._consultar(instruccion, material,
+                               tarea="resumen_breve" if longitud == "breve" else None)
 
     def explicar(self, tema, nivel="medio"):
         """Explica un concepto al nivel pedido."""
@@ -209,7 +213,7 @@ class StudentMode:
             f"Traduce el siguiente texto al {idioma}. Mantén el tono y el registro del "
             "original. Devuelve únicamente la traducción, sin notas ni explicaciones."
         )
-        return self._consultar(instruccion, material)
+        return self._consultar(instruccion, material, tarea="traduccion")
 
     def generar_cita(self, datos, estilo="APA"):
         """
@@ -222,7 +226,7 @@ class StudentMode:
             "Si falta algún campo obligatorio, indícalo entre corchetes como [falta: editorial]. "
             "Devuelve solo la referencia formateada."
         )
-        return self._consultar(instruccion)
+        return self._consultar(instruccion, tarea="formato")
 
     def analizar_estructura(self, texto=None, archivo=None, desde_pantalla=False):
         """Mapea el esqueleto del documento: secciones, tesis y argumentos."""
