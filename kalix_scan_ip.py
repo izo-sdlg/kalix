@@ -85,7 +85,7 @@ class NetworkScanner(QThread):
             result = subprocess.run(
                 ['netsh', 'wlan', 'show', 'interfaces'],
                 capture_output=True, text=True,
-                encoding="utf-8", errors="replace",
+                encoding="oem", errors="replace",
                 creationflags=subprocess.CREATE_NO_WINDOW
             )
             salida = result.stdout or ""
@@ -112,7 +112,7 @@ class NetworkScanner(QThread):
             result = subprocess.run(
                 ['arp', '-a'],
                 capture_output=True, text=True,
-                encoding="utf-8", errors="replace",
+                encoding="oem", errors="replace",
                 creationflags=subprocess.CREATE_NO_WINDOW
             )
             for line in (result.stdout or "").split('\n'):

@@ -25,7 +25,22 @@ class FileController:
             "descargas": os.path.join(home, "Downloads"),
             "downloads": os.path.join(home, "Downloads"),
         }
-        return mapa.get(carpeta.strip().lower(), os.path.join(home, "Documents"))
+        texto = str(carpeta or "").strip().strip('"')
+        conocida = mapa.get(texto.lower())
+        if conocida:
+            return conocida
+        ruta = os.path.expanduser(texto)
+        return ruta if os.path.isabs(ruta) else None
+
+    @staticmethod
+    def _mismo_archivo(origen, destino):
+        return (os.path.normcase(os.path.realpath(origen))
+                == os.path.normcase(os.path.realpath(destino)))
+
+    @staticmethod
+    def _destino_ocupado(ruta):
+        return (f"Ya existe '{os.path.basename(ruta)}' en la carpeta de destino. "
+                "No sobrescribí nada; usa un nombre distinto.")
 
     def crear_archivo(self, nombre_archivo, contenido="", carpeta="documentos"):
         """Crea un archivo de texto nuevo en la carpeta indicada (Documentos por defecto)."""
@@ -36,11 +51,20 @@ class FileController:
             nombre_archivo += ".txt"
 
         carpeta_destino = self._resolver_carpeta(carpeta)
+        if not carpeta_destino:
+            return f"No reconocí la carpeta '{carpeta}'. Usa escritorio, documentos, descargas o una ruta absoluta."
         try:
-            os.makedirs(carpeta_destino, exist_ok=True)
             ruta = os.path.join(carpeta_destino, nombre_archivo)
-            with open(ruta, "w", encoding="utf-8") as f:
-                f.write(contenido)
+            if os.path.lexists(ruta):
+                return self._destino_ocupado(ruta)
+            os.makedirs(carpeta_destino, exist_ok=True)
+            try:
+                # La exclusividad también cubre un archivo creado entre la
+                # comprobación anterior y la apertura, sin truncarlo.
+                with open(ruta, "x", encoding="utf-8") as f:
+                    f.write(contenido)
+            except FileExistsError:
+                return self._destino_ocupado(ruta)
             return f"Archivo '{nombre_archivo}' creado en {carpeta}."
         except Exception as e:
             return f"Error al crear el archivo: {e}"
@@ -49,7 +73,8 @@ class FileController:
         """Busca el archivo por coincidencia difusa y lo manda a la papelera de reciclaje."""
         ruta = self.buscador.find_file(query)
         if not ruta:
-            return f"No encontré ningún archivo que coincida con '{query}'."
+            return (getattr(self.buscador, "ultimo_error", "")
+                    or f"No encontré ningún archivo que coincida con '{query}'.")
         try:
             send2trash(ruta)
             return f"Archivo '{os.path.basename(ruta)}' enviado a la papelera de reciclaje."
@@ -60,7 +85,8 @@ class FileController:
         """Busca el archivo por coincidencia difusa y lo renombra, conservando la extensión."""
         ruta = self.buscador.find_file(query)
         if not ruta:
-            return f"No encontré ningún archivo que coincida con '{query}'."
+            return (getattr(self.buscador, "ultimo_error", "")
+                    or f"No encontré ningún archivo que coincida con '{query}'.")
         try:
             carpeta = os.path.dirname(ruta)
             ext_original = os.path.splitext(ruta)[1]
@@ -68,7 +94,16 @@ class FileController:
             if not os.path.splitext(nuevo_nombre)[1]:
                 nuevo_nombre += ext_original
             nueva_ruta = os.path.join(carpeta, nuevo_nombre)
-            os.rename(ruta, nueva_ruta)
+            if self._mismo_archivo(ruta, nueva_ruta):
+                return "Origen y destino apuntan al mismo archivo; no hice cambios."
+            if os.path.lexists(nueva_ruta):
+                return self._destino_ocupado(nueva_ruta)
+            try:
+                # En Windows rename rechaza un destino ocupado de forma
+                # atómica, aunque aparezca después de comprobarlo.
+                os.rename(ruta, nueva_ruta)
+            except FileExistsError:
+                return self._destino_ocupado(nueva_ruta)
             return f"Archivo renombrado a '{nuevo_nombre}'."
         except Exception as e:
             return f"Error al renombrar el archivo: {e}"
@@ -77,12 +112,22 @@ class FileController:
         """Busca el archivo por coincidencia difusa y lo mueve a otra carpeta conocida."""
         ruta = self.buscador.find_file(query)
         if not ruta:
-            return f"No encontré ningún archivo que coincida con '{query}'."
+            return (getattr(self.buscador, "ultimo_error", "")
+                    or f"No encontré ningún archivo que coincida con '{query}'.")
         try:
             destino_dir = self._resolver_carpeta(carpeta_destino)
-            os.makedirs(destino_dir, exist_ok=True)
+            if not destino_dir:
+                return f"No reconocí la carpeta '{carpeta_destino}'. Usa escritorio, documentos, descargas o una ruta absoluta."
             nueva_ruta = os.path.join(destino_dir, os.path.basename(ruta))
-            os.replace(ruta, nueva_ruta)
+            if self._mismo_archivo(ruta, nueva_ruta):
+                return "Origen y destino apuntan al mismo archivo; no hice cambios."
+            if os.path.lexists(nueva_ruta):
+                return self._destino_ocupado(nueva_ruta)
+            os.makedirs(destino_dir, exist_ok=True)
+            try:
+                os.rename(ruta, nueva_ruta)
+            except FileExistsError:
+                return self._destino_ocupado(nueva_ruta)
             return f"Archivo movido a {carpeta_destino}."
         except Exception as e:
             return f"Error al mover el archivo: {e}"

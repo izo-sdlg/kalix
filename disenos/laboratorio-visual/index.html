@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Kalix — Laboratorio visual</title>
+<link rel="stylesheet" href="laboratorio.css">
+</head>
+<body>
+<div class="lab">
+  <header class="lab-head">
+    <a class="lab-brand" href="#conversacion" aria-label="Kalix, inicio del laboratorio"><span class="brand-mark">k<span>↗</span></span><span>KALIX <small>DESIGN LAB / 2026</small></span></a>
+    <div class="lab-head-note"><span class="live-dot"></span> Exploración visual <span class="lab-muted">· datos de ejemplo</span></div>
+    <button class="lab-button" id="exportar">Exportar mis notas ↗</button>
+  </header>
+  <div class="lab-layout">
+    <aside class="lab-nav" aria-label="Superficies de Kalix">
+      <div class="nav-intro"><span class="eyebrow">EL SISTEMA COMPLETO</span><h1>Otra forma<br>de sentir Kalix.</h1><p>Una maqueta por superficie.<br>Tres maneras de habitarla.</p></div>
+      <nav id="nav"></nav>
+      <div class="nav-bottom">Basado en el código de Kalix<br><span>18 OCT 2026 · PyQt6</span></div>
+    </aside>
+    <main>
+      <section class="direction-bar" aria-label="Dirección visual">
+        <div class="direction-label"><span class="eyebrow">DIRECCIÓN VISUAL</span><span id="concept-count">01 / 03</span></div>
+        <div class="directions" id="directions">
+          <button data-concept="orbita" aria-pressed="true"><span class="swatch orbita"></span><span>Órbita<small>Presencia & profundidad</small></span><span class="direction-arrow">↗</span></button>
+          <button data-concept="lino" aria-pressed="false"><span class="swatch lino"></span><span>Lino<small>Calma & claridad</small></span><span class="direction-arrow">↗</span></button>
+          <button data-concept="terminal" aria-pressed="false"><span class="swatch terminal"></span><span>Terminal<small>Precisión & control</small></span><span class="direction-arrow">↗</span></button>
+        </div>
+      </section>
+      <div class="surface-heading"><div><span class="eyebrow" id="surface-number"></span><h2 id="surface-title"></h2><p id="surface-desc"></p></div><div class="surface-controls"><label>Estado de prueba<select id="scenario" aria-label="Estado de prueba"><option value="escuchando">Escuchando</option><option value="reposo">En reposo</option><option value="hablando">Hablando</option><option value="trabajando">Ejecutando · con cola</option><option value="silenciado">Micrófono silenciado</option><option value="error">Sin conexión</option></select></label><button class="lab-button" id="cycle">Reproducir flujo ▷</button></div></div>
+      <div class="prototype-wrap"><section id="product" data-concept="orbita" data-state="escuchando" aria-label="Maqueta interactiva de Kalix"></section></div>
+      <section class="review"><div><span class="eyebrow">TU CRITERIO, PANTALLA A PANTALLA</span><p id="review-context"></p><div class="vote-buttons" id="votes"><button data-vote="me-gusta" aria-pressed="false">♡ Me gusta</button><button data-vote="explorar" aria-pressed="false">↗ Seguir explorando</button><button data-vote="descartar" aria-pressed="false">× Descartar</button></div></div><label class="notes-label">Qué conservarías o cambiarías<textarea id="notes" rows="3" placeholder="Por ejemplo: el HUD de Órbita, con la claridad de Lino…"></textarea><span id="notes-status">Notas guardadas solo en este navegador.</span></label></section>
+      <footer class="lab-footer"><span id="source"></span><span>Prototipo aislado · ninguna acción controla tu equipo</span></footer>
+    </main>
+  </div>
+</div>
+<div id="lab-message" role="status" aria-live="polite"></div>
+<script src="laboratorio.js"></script>
+</body>
+</html>

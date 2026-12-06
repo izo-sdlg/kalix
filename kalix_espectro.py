@@ -38,8 +38,9 @@ class EspectroWidget(QWidget):
     FPS = 30
     FRESCURA = 0.45  # segundos que se considera "reciente" un nivel real
 
-    def __init__(self, paleta=None, forma="aro", tam=150, parent=None):
+    def __init__(self, paleta=None, forma="aro", tam=150, parent=None, escala=1.0):
         super().__init__(parent)
+        self.escala = escala
 
         self.paleta = paleta or kalix_paletas.obtener(kalix_paletas.POR_DEFECTO)
         self.forma = forma or "aro"
@@ -48,7 +49,8 @@ class EspectroWidget(QWidget):
         self._valores = [0.0] * self.BANDAS
         self._picos = [0.0] * self.BANDAS
         self._semilla = random.random() * 100.0
-        self._t0 = time.monotonic()
+        self._ultimo_latido = time.monotonic()
+        self._fase_visual = 0.
 
         self._nivel = 0.0
         self._nivel_ts = 0.0
@@ -58,6 +60,15 @@ class EspectroWidget(QWidget):
         self._vitales = {"cpu": 0.0, "ram": 0.0, "disco": 0.0}
         self._ondas = []      # anillos expansivos del movimiento "pulso"
         self._estela = None   # buffer del vectorscopio
+        self.movimiento = True
+        # Distribución de Fibonacci estable: no hay puntos aleatorios nuevos
+        # en cada fotograma ni recursos de GPU ocultos.
+        self._particulas = []
+        for i in range(420):
+            y = 1 - (i + 0.5) / 210
+            r = math.sqrt(max(0, 1 - y * y))
+            a = i * math.pi * (3 - math.sqrt(5))
+            self._particulas.append((r * math.cos(a), y, r * math.sin(a)))
 
         # Sin esto el tema oscuro le pinta un fondo opaco y tapa el cristal.
         self.setStyleSheet("background: transparent;")
@@ -66,7 +77,7 @@ class EspectroWidget(QWidget):
 
         self._reloj = QTimer(self)
         self._reloj.timeout.connect(self._latir)
-        self._reloj.start(int(1000 / self.FPS))
+        self._reloj.setTimerType(Qt.TimerType.PreciseTimer)
 
     # ==========================================================
     # API
@@ -90,14 +101,17 @@ class EspectroWidget(QWidget):
             px = int(px)
         except (TypeError, ValueError):
             px = 150
-        px = max(80, min(320, px))
+        px = round(max(80, min(320, px)) * self.escala)
         if px != self.width():
             self._estela = None
         self.setFixedSize(px, px)
 
     def set_estado(self, estado):
-        if estado in ("reposo", "escuchando", "hablando") and estado != self.estado:
+        if estado in ("reposo", "escuchando", "hablando", "pensando", "trabajando") and estado != self.estado:
             self.estado = estado
+            if estado == "trabajando" and self.movimiento:
+                self._ondas.append({"r": max(12.0, self.width() * 0.16), "a": 0.45})
+                self._ultima_onda_trabajo = time.monotonic()
             self.update()
 
     def set_nivel(self, nivel):
@@ -134,12 +148,32 @@ class EspectroWidget(QWidget):
 
     def lanzar_onda(self):
         """Anillo que sale del orbe. Lo usa el movimiento 'pulso'."""
-        if len(self._ondas) < 6:
+        if self.isVisible() and self.movimiento and len(self._ondas) < 6:
             self._ondas.append({"r": self.width() * 0.18, "a": 0.55})
 
     def detener(self):
         """Para el repintado (al cerrar la ventana)."""
         self._reloj.stop()
+
+    def set_movimiento(self, activo):
+        self.movimiento = bool(activo)
+        if self.isVisible() and self.movimiento:
+            self._ultimo_latido = time.monotonic()
+            self._reloj.start(int(1000 / self.FPS))
+        else:
+            self._reloj.stop()
+        self.update()
+
+    def showEvent(self, event):
+        if self.movimiento:
+            self._ultimo_latido = time.monotonic()
+            self._reloj.start(int(1000 / self.FPS))
+        super().showEvent(event)
+
+    def hideEvent(self, event):
+        self._reloj.stop()
+        self._ondas.clear()
+        super().hideEvent(event)
 
     # ==========================================================
     # MOTOR
@@ -171,6 +205,19 @@ class EspectroWidget(QWidget):
             textura = 0.55 + 0.45 * r * r
             return max(0.06, min(1.0, nivel * 1.15 * textura))
 
+        if self.estado == "pensando":
+            # Onda orbital concentrada y rítmica mientras espera respuesta rápida.
+            orbita = 0.5 + 0.5 * math.sin(ang * 2 - t * 4.2 + s)
+            pulso = 0.65 + 0.35 * math.sin(t * 2.4 + s * 0.5)
+            return max(0.14, min(0.85, 0.18 + 0.44 * (orbita ** 2) * pulso))
+
+        if self.estado == "trabajando":
+            # Dos frentes de onda en rotación contrapuesta indicando tarea agéntica viva.
+            frente_a = 0.5 + 0.5 * math.sin(ang * 4 + t * 5.8 + s)
+            frente_b = 0.5 + 0.5 * math.sin(ang * 3 - t * 3.7 + s * 0.6)
+            energia = 0.55 * frente_a + 0.45 * frente_b
+            return max(0.20, min(1.0, 0.22 + 0.62 * (energia ** 1.4)))
+
         # hablando
         textura = 0.72 + 0.28 * math.sin(ang * 5 + t * 9)
         if nivel is None:
@@ -180,20 +227,32 @@ class EspectroWidget(QWidget):
         return max(0.12, min(1.0, nivel * 1.3 * textura))
 
     def _latir(self):
-        t = time.monotonic() - self._t0
+        ahora = time.monotonic()
+        transcurrido = min(0.1, ahora - self._ultimo_latido)
+        self._fase_visual += transcurrido
+        pasos = transcurrido * self.FPS
+        self._ultimo_latido = ahora
+        subida, bajada = 1 - 0.58 ** pasos, 1 - 0.89 ** pasos
         for i in range(self.BANDAS):
-            objetivo = self._campo(i, t)
+            objetivo = self._campo(i, self._fase_visual)
             actual = self._valores[i]
             # Sube rápido, baja despacio: así se lee el golpe de voz.
-            paso = 0.42 if objetivo > actual else 0.11
+            paso = subida if objetivo > actual else bajada
             self._valores[i] = actual + (objetivo - actual) * paso
-            self._picos[i] = max(self._valores[i], self._picos[i] - 0.006)
+            self._picos[i] = max(self._valores[i], self._picos[i] - 0.006 * pasos)
 
         for onda in list(self._ondas):
-            onda["r"] += self.width() * 0.012
-            onda["a"] -= 0.011
+            onda["r"] += self.width() * 0.012 * pasos
+            onda["a"] -= 0.011 * pasos
             if onda["a"] <= 0:
                 self._ondas.remove(onda)
+
+        # Pulso expansivo periódico suave mientras el agente trabaja en segundo plano.
+        if self.estado == "trabajando" and self.movimiento and len(self._ondas) < 2:
+            ultimo = getattr(self, "_ultima_onda_trabajo", 0.0)
+            if ahora - ultimo >= 1.65:
+                self._ultima_onda_trabajo = ahora
+                self._ondas.append({"r": self.width() * 0.16, "a": 0.42})
 
         self.update()
 
@@ -206,6 +265,10 @@ class EspectroWidget(QWidget):
             return QColor("#9a9ab4"), QColor("#6a6a88")
         if self.estado == "escuchando":
             return QColor(self.paleta["senal"]), QColor(self.paleta["senal"]).darker(160)
+        if self.estado == "pensando":
+            return QColor("#5ec4a8"), QColor(self.paleta["senal"])
+        if self.estado == "trabajando":
+            return QColor("#e69f45"), QColor("#f5c77e")
         return QColor(self.paleta["segundo"]), QColor(self.paleta["senal"])
 
     @staticmethod
@@ -229,7 +292,9 @@ class EspectroWidget(QWidget):
         radio = min(ancho, alto) / 2.0 - 2.0
         alto_col, medio_col = self._colores()
 
-        if self.forma == "lineal":
+        if self.forma == "enjambre":
+            self._pintar_enjambre(pintor, cx, cy, radio)
+        elif self.forma == "lineal":
             self._pintar_lineal(pintor, alto_col, medio_col)
         elif self.forma == "vector":
             self._pintar_vector(pintor, cx, cy, radio, alto_col)
@@ -242,6 +307,28 @@ class EspectroWidget(QWidget):
 
         self._pintar_ondas(pintor, cx, cy)
         pintor.end()
+
+    def _pintar_enjambre(self, pintor, cx, cy, radio):
+        t = self._fase_visual if self.movimiento else 0.5
+        giro = t * 0.17
+        cg, sg = math.cos(giro), math.sin(giro)
+        nivel = sum(self._valores) / self.BANDAS
+        puntos = []
+        for i, (x, y, z) in enumerate(self._particulas):
+            a = 1 + 0.13 * math.sin(y * 5 + t * 0.8) + nivel * 0.19
+            xx, zz = x * cg + z * sg, z * cg - x * sg
+            yy = y * math.cos(0.38) - zz * math.sin(0.38)
+            zz = y * math.sin(0.38) + zz * math.cos(0.38)
+            profundidad = 2.8 / (3.5 - zz * 0.5)
+            puntos.append((zz, cx + xx * radio * 0.83 * a * profundidad,
+                           cy + yy * radio * 0.8 * a * profundidad, i))
+        pintor.setPen(Qt.PenStyle.NoPen)
+        for z, x, y, i in sorted(puntos):
+            color = QColor(self.paleta["segundo"] if i % 5 == 0 else self.paleta["senal"])
+            color.setAlphaF(max(0.18, min(0.94, 0.55 + z * 0.35)))
+            pintor.setBrush(color)
+            tam = max(0.7, (1.2 + z * 0.5) * radio / 110)
+            pintor.drawEllipse(QPointF(x, y), tam, tam)
 
     def _pintar_ondas(self, pintor, cx, cy):
         if not self._ondas:
@@ -308,7 +395,7 @@ class EspectroWidget(QWidget):
         return camino
 
     def _pintar_aro(self, pintor, cx, cy, radio, alto_col, medio_col):
-        t = time.monotonic() - self._t0
+        t = self._fase_visual
 
         # Velo oscuro detrás: el aro tiene que leerse igual sobre un fondo claro.
         velo = QRadialGradient(cx, cy, radio)
@@ -423,7 +510,7 @@ class EspectroWidget(QWidget):
 
         nivel = sum(self._valores) / len(self._valores)
         amplitud = radio * (0.28 + 0.52 * nivel)
-        t = time.monotonic() - self._t0
+        t = self._fase_visual
 
         camino = QPainterPath()
         pasos = 180

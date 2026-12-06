@@ -1,0 +1,45 @@
+{
+  "audio_disponible": false,
+  "casos": [
+    {
+      "informe": "eco_gestos_2026-10-04_17.json",
+      "guion": "Nikola Tesla fue un ingeniero e inventor serbio-estadounidense conocido sobre todo por sus contribuciones al diseño del sistema moderno de electricidad de corriente alterna, además de por sus trabajos en campos magnéticos y transmisión inalámbrica de energía.",
+      "escuchado": "niko gachasofo, un ingeniero e inventor servio estadounidense conocido",
+      "entrega": "durante",
+      "t": 1791101876.0312665,
+      "eco_confirmado": true
+    },
+    {
+      "informe": "eco_gestos_2026-10-04_17.json",
+      "guion": "Para hacer una tortilla de patatas necesitas patatas, huevos, cebolla si te gusta, aceite y sal. Se pelan y cortan las patatas en láminas finas, se fríen a fuego suave hasta que estén tiernas, y luego se mezclan con el huevo batido antes de cuajarla.",
+      "escuchado": "a la gente y sal",
+      "entrega": "durante",
+      "t": 1791101919.991911,
+      "eco_confirmado": true
+    },
+    {
+      "informe": "eco_control_2026-10-04_18.json",
+      "guion": "Nikola Tesla fue un ingeniero e inventor serbio-estadounidense conocido sobre todo por sus contribuciones al diseño del sistema moderno de electricidad de corriente alterna, además de por sus trabajos en campos magnéticos y transmisión inalámbrica de energía.",
+      "escuchado": "y no haría eso",
+      "entrega": "durante",
+      "t": 1791102040.23036,
+      "eco_confirmado": true
+    },
+    {
+      "informe": "eco_control_2026-10-04_18.json",
+      "guion": "La fotosíntesis es el proceso por el que las plantas convierten la luz del sol en energía química. Ocurre en los cloroplastos, y de ella dependen prácticamente todas las cadenas alimentarias del planeta, incluida la nuestra.",
+      "escuchado": "el sol y me metí aquí",
+      "entrega": "durante",
+      "t": 1791102073.407143,
+      "eco_confirmado": true
+    },
+    {
+      "informe": "eco_puerta25_2026-10-04_21.json",
+      "guion": "La fotosíntesis es el proceso por el que las plantas convierten la luz del sol en energía química. Ocurre en los cloroplastos, y de ella dependen prácticamente todas las cadenas alimentarias del planeta, incluida la nuestra.",
+      "escuchado": "incluida la mesa",
+      "entrega": "despues",
+      "t": 1791103268.5059087,
+      "eco_confirmado": true
+    }
+  ]
+}

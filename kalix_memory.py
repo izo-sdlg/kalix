@@ -1,10 +1,12 @@
 import os
 import uuid
+import math
 from datetime import datetime
 
 import chromadb
 
 import kalix_console  # noqa: F401
+from kalix_paths import data_path
 
 
 class MemoryBank:
@@ -24,7 +26,12 @@ class MemoryBank:
     prioriza los hechos aunque una conversación se le parezca más.
     """
 
-    def __init__(self, db_path="kalix_brain"):
+    # Para borrar se exige similitud coseno >= 0.75 (distancia <= 0.25).
+    # Buscar un vecino siempre devuelve uno; eso no basta para destruirlo.
+    MAX_DISTANCIA_OLVIDAR = 0.25
+
+    def __init__(self, db_path=None):
+        db_path = db_path if db_path is not None else data_path("kalix_brain")
         if not os.path.exists(db_path):
             os.makedirs(db_path)
 
@@ -178,10 +185,12 @@ class MemoryBank:
     # ==========================================================
     def olvidar(self, query, top_k=1):
         """
-        Borra el recuerdo que más se parezca a la consulta.
+        Borra los recuerdos más parecidos solo si superan el umbral de similitud.
         Devuelve (exito, mensaje_con_lo_que_se_borró) para que el usuario
         sepa exactamente qué se eliminó y pueda corregir si no era eso.
         """
+        if not query or not query.strip():
+            return False, "Indica qué recuerdo quieres olvidar."
         try:
             total = self.collection.count()
             if total == 0:
@@ -190,16 +199,25 @@ class MemoryBank:
             resultados = self.collection.query(
                 query_texts=[query],
                 n_results=min(top_k, total),
-                include=["documents"],
+                include=["documents", "distances"],
             )
             ids = (resultados.get("ids") or [[]])[0]
             documentos = (resultados.get("documents") or [[]])[0]
+            distancias = (resultados.get("distances") or [[]])[0]
+            coincidentes = []
+            for identificador, documento, distancia in zip(ids, documentos, distancias):
+                try:
+                    distancia = float(distancia)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(distancia) and 0 <= distancia <= self.MAX_DISTANCIA_OLVIDAR:
+                    coincidentes.append((identificador, documento))
 
-            if not ids:
+            if not coincidentes:
                 return False, f"No encontré ningún recuerdo sobre '{query}'."
 
-            self.collection.delete(ids=ids)
-            borrado = documentos[0] if documentos else query
+            self.collection.delete(ids=[identificador for identificador, _ in coincidentes])
+            borrado = "; ".join(documento for _, documento in coincidentes)
             return True, f"Olvidé este recuerdo: {borrado}"
         except Exception as e:
             return False, f"Error al olvidar: {str(e)}"

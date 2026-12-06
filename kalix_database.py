@@ -3,14 +3,15 @@ import json
 from datetime import datetime
 
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
+from kalix_paths import data_path
 
 class KalixDatabase:
     """
     Memoria Estructurada Lógica de KALIX.
     Maneja persistencia estricta para Macros, Scheduler (Tareas Programadas) y Logs.
     """
-    def __init__(self, db_path="kalix_logic.db"):
-        self.db_path = db_path
+    def __init__(self, db_path=None):
+        self.db_path = db_path if db_path is not None else data_path("kalix_logic.db")
         # Al instanciar, nos aseguramos de que las tablas existan
         self._crear_tablas()
 
@@ -157,11 +158,16 @@ class KalixDatabase:
         repeticion: 'una_vez'    - se ejecuta y se archiva
                     'diaria'     - todos los días a esa hora
                     'laborables' - de lunes a viernes
-                    'semanal'    - solo el día indicado en dia_semana (0=lunes)
+                    'semanal'    - solo el día indicado en dia_semana (0=lunes);
+                                   si falta, usa el día de creación
         """
+        ahora = datetime.now()
+        if repeticion == "semanal" and (dia_semana is None or dia_semana < 0):
+            dia_semana = ahora.weekday()
+
         conexion = self._get_connection()
         cursor = conexion.cursor()
-        fecha_actual = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        fecha_actual = ahora.strftime("%Y-%m-%d %H:%M:%S")
 
         cursor.execute('''
             INSERT INTO tareas
@@ -201,7 +207,8 @@ class KalixDatabase:
         conexion = self._get_connection()
         cursor = conexion.cursor()
         cursor.execute('''
-            SELECT id, comando, descripcion, hora_ejecucion, repeticion, dia_semana, ultima_ejecucion
+            SELECT id, comando, descripcion, hora_ejecucion, repeticion, dia_semana,
+                   ultima_ejecucion, fecha_creacion
             FROM tareas WHERE estado = 'pendiente'
         ''')
         filas = cursor.fetchall()
@@ -216,6 +223,7 @@ class KalixDatabase:
                 "repeticion": fila[4] or "una_vez",
                 "dia_semana": fila[5] if fila[5] is not None else -1,
                 "ultima_ejecucion": fila[6] or "",
+                "fecha_creacion": fila[7] or "",
             }
             for fila in filas
         ]

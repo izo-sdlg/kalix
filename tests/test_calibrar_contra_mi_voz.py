@@ -76,6 +76,7 @@ class VozDeLaboratorio(VoiceEngine):
                  segundos_hablando=0.2):
         self.habilitada = True
         self.is_speaking = False
+        self.is_playing = False
         self.nivel_silencio = silencio
         self.nivel_eco = eco
         self.pico = pico            # un chasquido cada 20 lecturas
@@ -85,7 +86,7 @@ class VozDeLaboratorio(VoiceEngine):
         self.dichas = []
 
     def _nivel_ahora(self):
-        if not self.is_speaking:
+        if not self.is_playing:
             return self.nivel_silencio
         self._lecturas_hablando += 1
         if self.pico and self._lecturas_hablando % 20 == 0:
@@ -95,8 +96,10 @@ class VozDeLaboratorio(VoiceEngine):
     def speak_blocking(self, texto):
         self.dichas.append(texto)
         self.is_speaking = True
+        self.is_playing = True
         time.sleep(self._segundos_hablando)
         self.is_speaking = False
+        self.is_playing = False
 
 
 class TestLaAritmetica:

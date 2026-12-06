@@ -60,7 +60,7 @@ class MediaDownloader:
         on_progreso(porcentaje: int), si se pasa, se llama mientras avanza la descarga."""
         opciones = self._opciones_base()
         opciones.update({
-            "outtmpl": os.path.join(self.carpeta_descargas, "%(title)s.%(ext)s"),
+            "outtmpl": os.path.join(self.carpeta_descargas, "%(title)s [%(id)s].%(ext)s"),
             "format": f"bestvideo[height<={calidad}]+bestaudio/best[height<={calidad}]",
             "merge_output_format": "mp4",
         })
@@ -73,7 +73,7 @@ class MediaDownloader:
         on_progreso(porcentaje: int), si se pasa, se llama mientras avanza la descarga."""
         opciones = self._opciones_base()
         opciones.update({
-            "outtmpl": os.path.join(self.carpeta_descargas, "%(title)s.%(ext)s"),
+            "outtmpl": os.path.join(self.carpeta_descargas, "%(title)s [%(id)s].%(ext)s"),
             "format": "bestaudio/best",
             "postprocessors": [{
                 "key": "FFmpegExtractAudio",

@@ -1,5 +1,6 @@
 import sqlite3
 from datetime import datetime
+from kalix_paths import data_path
 
 
 class InventoryManager:
@@ -9,8 +10,8 @@ class InventoryManager:
     en la misma base de datos lógica que usan Macros y Scheduler.
     """
 
-    def __init__(self, db_path="kalix_logic.db"):
-        self.db_path = db_path
+    def __init__(self, db_path=None):
+        self.db_path = db_path if db_path is not None else data_path("kalix_logic.db")
         self._crear_tabla()
 
     def _get_connection(self):

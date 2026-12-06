@@ -4,11 +4,11 @@ import subprocess
 import webbrowser
 from datetime import datetime
 from urllib.parse import quote, quote_plus
-import pywhatkit
 import pyautogui
 import time
 import requests
 from dotenv import load_dotenv
+from kalix_paths import data_path
 
 try:
     import winreg  # solo existe en Windows
@@ -17,7 +17,7 @@ except ImportError:
 
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
 
-load_dotenv()
+load_dotenv(data_path('.env'))
 
 
 # =====================================================================
@@ -86,8 +86,22 @@ class SystemController:
     #: Palabras con las que el usuario se refiere al navegador sin nombrarlo.
     ALIAS_NAVEGADOR = ("navegador", "browser")
 
+    @staticmethod
+    def _navegador_explicito(texto):
+        """Devuelve el nombre de búsqueda y proceso si se nombró un navegador."""
+        coincidencia = re.search(
+            r"\b(opera(?:\s+gx)?|chrome|firefox|msedge|edge|brave|vivaldi)\b",
+            texto, flags=re.IGNORECASE)
+        if not coincidencia:
+            return None
+        nombre = coincidencia.group(1).lower()
+        proceso = "msedge" if nombre == "edge" else "opera" if nombre.startswith("opera") else nombre
+        busqueda = "edge" if proceso == "msedge" else nombre
+        return busqueda, proceso
+
     def __init__(self):
         self._navegador = None  # se resuelve la primera vez que hace falta
+        self.spotify_connect = None
 
     # =================================================================
     # 🌐 NAVEGADOR PREDETERMINADO
@@ -155,6 +169,13 @@ class SystemController:
         if not any(alias in minusculas for alias in self.ALIAS_NAVEGADOR):
             return texto
 
+        if self._navegador_explicito(minusculas):
+            resultado = texto
+            for alias in self.ALIAS_NAVEGADOR:
+                resultado = re.sub(rf"\b{alias}\b\s*", "", resultado,
+                                   flags=re.IGNORECASE)
+            return resultado.strip()
+
         navegador = self.navegador_predeterminado()
         if not navegador["ventana"]:
             return texto
@@ -205,10 +226,10 @@ class SystemController:
     def abrir_programa(self, nombre_programa):
         nombre = nombre_programa.lower().strip()
         try:
-            # "abre el navegador" no nombra ningún programa concreto: hay que
-            # mirar cuál tiene puesto el usuario. Va lo primero para que no lo
-            # capture la búsqueda por nombre en el menú inicio.
-            if any(alias in nombre for alias in self.ALIAS_NAVEGADOR):
+            explicito = self._navegador_explicito(nombre)
+            if explicito:
+                nombre = explicito[0]
+            elif any(re.search(rf"\b{alias}\b", nombre) for alias in self.ALIAS_NAVEGADOR):
                 return self.abrir_navegador()
 
             if "bloc de notas" in nombre or "notepad" in nombre:
@@ -248,8 +269,10 @@ class SystemController:
     def cerrar_programa(self, nombre_programa):
         nombre = nombre_programa.lower().strip()
 
-        # "cierra el navegador": el proceso depende de cuál tenga el usuario.
-        if any(alias in nombre for alias in self.ALIAS_NAVEGADOR):
+        explicito = self._navegador_explicito(nombre)
+        if explicito:
+            nombre = explicito[1]
+        elif any(re.search(rf"\b{alias}\b", nombre) for alias in self.ALIAS_NAVEGADOR):
             navegador = self.navegador_predeterminado()
             if not navegador["proceso"]:
                 return "No pude averiguar cuál es tu navegador predeterminado."
@@ -285,6 +308,9 @@ class SystemController:
 
     def reproducir_en_youtube(self, busqueda):
         try:
+            # pywhatkit comprueba Internet al importarse. Solo YouTube lo
+            # necesita; no debe bloquear el arranque ni las pruebas de gestos.
+            import pywhatkit
             pywhatkit.playonyt(busqueda)
             return f"Reproduciendo {busqueda} en YouTube."
         except Exception as e:
@@ -293,10 +319,17 @@ class SystemController:
     def escribir_texto(self, texto):
         try:
             time.sleep(1) 
-            pyautogui.write(texto, interval=0.03) 
+            self._escribir_unicode(texto)
             return "Texto ingresado correctamente."
         except Exception as e:
             return f"Error en el teclado virtual: {e}"
+
+    @staticmethod
+    def _escribir_unicode(texto):
+        # pynput usa eventos Unicode en Windows y traduce saltos de línea/tab.
+        # Evita perder acentos y no sustituye el contenido del portapapeles.
+        from pynput.keyboard import Controller
+        Controller().type(texto)
 
     def presionar_tecla(self, tecla):
         try:
@@ -314,81 +347,176 @@ class SystemController:
             return f"Error al presionar la tecla: {e}"
 
     # ==========================================
-    # SPOTIFY LOCAL RÁPIDO (SIN CREDENCIALES WEB)
+    # SPOTIFY HÍBRIDO (API SPOTIPY + RESPALDO LOCAL)
     # ==========================================
     @staticmethod
-    def _esperar_ventana(fragmento_titulo, segundos=15, intervalo=0.4):
+    def _proceso_ventana_activa():
+        """Nombre en minúsculas del ejecutable dueño de la ventana activa."""
+        try:
+            import psutil
+            import win32gui
+            import win32process
+            hwnd = win32gui.GetForegroundWindow()
+            if not hwnd:
+                return ""
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if not pid:
+                return ""
+            return psutil.Process(pid).name().lower()
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _traer_ventana_proceso_al_frente(nombre_proceso):
+        """Intenta restaurar y enfocar una ventana visible del proceso indicado."""
+        objetivo = (nombre_proceso or "").lower()
+        if not objetivo:
+            return False
+        try:
+            import psutil
+            import win32con
+            import win32gui
+            import win32process
+
+            encontrada = []
+
+            def revisar(hwnd, _):
+                if not win32gui.IsWindowVisible(hwnd):
+                    return True
+                try:
+                    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                    if pid and psutil.Process(pid).name().lower() == objetivo:
+                        if win32gui.GetWindowText(hwnd):
+                            encontrada.append(hwnd)
+                            return False
+                except Exception:
+                    pass
+                return True
+
+            win32gui.EnumWindows(revisar, None)
+            if not encontrada:
+                return False
+            hwnd = encontrada[0]
+            if win32gui.IsIconic(hwnd):
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            win32gui.SetForegroundWindow(hwnd)
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def _esperar_ventana(cls, fragmento_titulo, segundos=15, intervalo=0.4, proceso=None):
         """
-        Espera a que una ventana con ese título esté ACTIVA. True si llegó.
+        Espera a que la ventana objetivo esté ACTIVA. True si llegó.
 
-        Se usa antes de simular teclas: escribir a ciegas tras un sleep fijo
-        significa que, si la aplicación tarda un segundo de más, el texto y
-        el Enter van a parar a la ventana que hubiera delante.
-
-        Si pygetwindow no está disponible se cae a una espera corta: es el
-        comportamiento de antes, y peor es no abrir Spotify.
+        Comprueba tanto el nombre del proceso dueño de la ventana activa
+        (útil en Spotify cuando reproduce y el título pasa a 'Artista - Canción')
+        como el fragmento de título con pygetwindow.
         """
         try:
             import pygetwindow as gw
         except Exception:
+            gw = None
+
+        proceso_obj = (proceso or "").lower()
+        if gw is None and not proceso_obj:
             time.sleep(4)
             return True
 
-        fragmento = fragmento_titulo.lower()
+        fragmento = (fragmento_titulo or "").lower()
         limite = time.time() + segundos
+        intentos_enfoque = 0
         while time.time() < limite:
             try:
-                activa = gw.getActiveWindow()
-                titulo = (getattr(activa, "title", "") or "").lower()
-                if fragmento in titulo:
-                    # Un respiro extra: la ventana ya está delante pero la
-                    # interfaz puede seguir montándose.
+                if proceso_obj and cls._proceso_ventana_activa() == proceso_obj:
                     time.sleep(0.8)
                     return True
+                if gw is not None:
+                    activa = gw.getActiveWindow()
+                    titulo = (getattr(activa, "title", "") or "").lower()
+                    if fragmento and fragmento in titulo:
+                        time.sleep(0.8)
+                        return True
+                if proceso_obj and intentos_enfoque < 2:
+                    cls._traer_ventana_proceso_al_frente(proceso_obj)
+                    intentos_enfoque += 1
             except Exception:
                 pass
             time.sleep(intervalo)
         return False
 
-    def reproducir_en_spotify(self, busqueda):
-        """Abre la app física de Spotify y realiza la búsqueda local."""
+    def _abrir_spotify_local(self):
+        """Abre o activa Spotify mediante protocolo nativo o Menú Inicio."""
         try:
-            # 1. Usamos tu escáner para encontrar la app física, ignorando a Opera
-            ruta_spotify = self._buscar_en_menu_inicio("spotify")
-            
-            if ruta_spotify:
-                os.startfile(ruta_spotify) # Hacemos "doble clic" virtual directo en la app
-            else:
+            os.startfile("spotify:")
+            return True
+        except OSError:
+            pass
+
+        ruta_spotify = self._buscar_en_menu_inicio("spotify")
+        if ruta_spotify:
+            os.startfile(ruta_spotify)
+            return True
+        return False
+
+    def _reproducir_en_spotify_api(self, busqueda):
+        """Intenta buscar y reproducir usando la sesión de Spotify Connect."""
+        try:
+            from disenos.isla import spotify_connect as sc
+        except Exception:
+            return None
+
+        conexion = getattr(self, "spotify_connect", None)
+        oauth = getattr(conexion, "oauth", None) if conexion is not None else None
+        if oauth is None:
+            oauth = sc.obtener_oauth_guardado()
+        if oauth is None:
+            return None
+
+        return sc.reproducir_busqueda(
+            oauth,
+            busqueda,
+            abrir_spotify=self._abrir_spotify_local,
+        )
+
+    def reproducir_en_spotify(self, busqueda):
+        """Reproduce en Spotify vía API si hay sesión conectada; si no, usa la app local."""
+        try:
+            consulta = (busqueda or "").strip()
+            if not consulta:
+                return self.abrir_programa("spotify")
+
+            # 1. Camino preferente: API oficial de Spotify (sin robar foco ni teclear).
+            respuesta_api = self._reproducir_en_spotify_api(consulta)
+            if respuesta_api is not None:
+                return respuesta_api
+
+            # 2. Respaldo local: protocolo spotify: (compatible con Store) o Menú Inicio.
+            if not self._abrir_spotify_local():
                 return "No encontré la aplicación de Spotify instalada en la PC."
 
-            # 2. Esperar a que Spotify esté DELANTE, no a que pasen 4 segundos.
-            #
-            # La espera fija era una apuesta: si el equipo tardaba más, los
-            # pasos siguientes escribían la búsqueda y pulsaban Enter en la
-            # ventana que hubiera delante -tu documento, tu chat, tu
-            # terminal-. Ahora se comprueba de verdad, y si no aparece, se
-            # dice en vez de teclear a ciegas.
-            if not self._esperar_ventana("spotify", segundos=15):
+            # 3. Esperar a que Spotify esté al frente (por proceso spotify.exe o título).
+            if not self._esperar_ventana("spotify", segundos=15, proceso="spotify.exe"):
                 return ("Spotify está tardando en abrir. No escribí nada para "
                         "no teclear en la ventana equivocada; inténtalo otra vez "
                         "cuando esté en pantalla.")
 
-            # 3. Activamos el atajo universal de Spotify para buscar: Ctrl + K
+            # 4. Activamos el atajo universal de Spotify para buscar: Ctrl + K
             pyautogui.hotkey('ctrl', 'k')
             time.sleep(0.5)
-            
-            # 4. Escribimos el nombre de la canción o artista que pediste
-            pyautogui.write(busqueda, interval=0.05)
+
+            # 5. Escribimos el nombre de la canción o artista que pediste
+            self._escribir_unicode(consulta)
             time.sleep(1)
-            
-            # 5. Presionamos Enter para ir a los resultados y otro Enter para reproducir
+
+            # 6. Presionamos Enter para ir a los resultados y otro Enter para reproducir
             pyautogui.press('enter')
             time.sleep(1)
             pyautogui.press('tab')
             time.sleep(0.3)
             pyautogui.press('enter')
-            
-            return f"Buscando y reproduciendo '{busqueda}' en Spotify."
+
+            return f"Buscando y reproduciendo '{consulta}' en Spotify."
         except Exception as e:
             return f"Error al interactuar con Spotify: {e}"
 
@@ -469,9 +597,9 @@ class SystemController:
             volumen = AudioUtilities.GetSpeakers().EndpointVolume
 
             if accion == "nivel" and nivel is not None:
+                from kalix_volumen import fijar_nivel
                 nivel = max(0, min(100, nivel))
-                volumen.SetMasterVolumeLevelScalar(nivel / 100, None)
-                volumen.SetMute(0, None)
+                fijar_nivel(volumen, nivel)
                 return f"Volumen ajustado al {nivel} por ciento."
             elif accion == "subir":
                 actual = volumen.GetMasterVolumeLevelScalar()
@@ -612,7 +740,9 @@ class SystemController:
         """Suspende el equipo (modo reposo)."""
         try:
             # El tercer parámetro en 'false' evita la hibernación forzada.
-            self._run_oculto(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], timeout=5)
+            resultado = self._run_oculto(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], timeout=5)
+            if resultado.returncode != 0:
+                return f"No pude suspender el equipo: {resultado.stderr.strip() or f'Windows devolvió código {resultado.returncode}.'}"
             return "Suspendiendo el equipo."
         except Exception as e:
             return f"No pude suspender el equipo: {e}"
@@ -623,7 +753,9 @@ class SystemController:
         siempre se pueda cancelar con 'cancela el apagado'.
         """
         try:
-            self._run_oculto(["shutdown", "/s", "/t", str(int(segundos))])
+            resultado = self._run_oculto(["shutdown", "/s", "/t", str(int(segundos))])
+            if resultado.returncode != 0:
+                return f"No pude programar el apagado: {resultado.stderr.strip() or f'Windows devolvió código {resultado.returncode}.'}"
             return (
                 f"Apagado programado en {int(segundos)} segundos. "
                 "Dime 'cancela el apagado' si cambias de opinión."
@@ -634,7 +766,9 @@ class SystemController:
     def reiniciar_pc(self, segundos=30):
         """Programa el reinicio, también con margen de cancelación."""
         try:
-            self._run_oculto(["shutdown", "/r", "/t", str(int(segundos))])
+            resultado = self._run_oculto(["shutdown", "/r", "/t", str(int(segundos))])
+            if resultado.returncode != 0:
+                return f"No pude programar el reinicio: {resultado.stderr.strip() or f'Windows devolvió código {resultado.returncode}.'}"
             return (
                 f"Reinicio programado en {int(segundos)} segundos. "
                 "Dime 'cancela el apagado' si cambias de opinión."
@@ -655,7 +789,9 @@ class SystemController:
     def cerrar_sesion(self):
         """Cierra la sesión del usuario actual."""
         try:
-            self._run_oculto(["shutdown", "/l"], timeout=5)
+            resultado = self._run_oculto(["shutdown", "/l"], timeout=5)
+            if resultado.returncode != 0:
+                return f"No pude cerrar la sesión: {resultado.stderr.strip() or f'Windows devolvió código {resultado.returncode}.'}"
             return "Cerrando sesión."
         except Exception as e:
             return f"No pude cerrar la sesión: {e}"

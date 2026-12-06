@@ -17,6 +17,24 @@ Si algo está pintado con el color de señal, es porque está vivo.
 """
 
 PALETAS = {
+    "nacar": {
+        "etiqueta": "Nácar — tinta, lavanda y perla",
+        "senal": "#a4c8ff", "segundo": "#efb6ce",
+        "vidrio": (25, 28, 50), "lienzo": "#0f1022",
+        "texto": "#f2effb", "texto_tenue": "#a5abc5",
+        "texto_tenue_solido": "#a5abc5", "mate": "#191c32",
+        "superficie": "#242941", "riel_fondo": "#13152a",
+        "borde": "#373e5b", "clara": False,
+    },
+    "glaciar": {
+        "etiqueta": "Glaciar — papel y azul mineral",
+        "senal": "#3663b9", "segundo": "#a35b91",
+        "vidrio": (252, 253, 255), "lienzo": "#edf2f8",
+        "texto": "#25354b", "texto_tenue": "#637793",
+        "texto_tenue_solido": "#637793", "mate": "#fcfdff",
+        "superficie": "#dde6f2", "riel_fondo": "#e5edf6",
+        "borde": "#becde0", "clara": True,
+    },
     "kalix": {
         "etiqueta": "Kalix — cian y malva",
         "senal": "#00ffcc",
@@ -71,7 +89,7 @@ PALETAS = {
     },
 }
 
-POR_DEFECTO = "nebula"
+POR_DEFECTO = "nacar"
 
 
 def obtener(nombre):
@@ -105,6 +123,7 @@ def vidrio_rgba(paleta, alfa=0.62):
 
 
 FORMAS_ESPECTRO = [
+    ("enjambre", "Enjambre — nube de partículas en profundidad"),
     ("aro", "Aro — una línea que se deforma"),
     ("nucleo", "Núcleo — barras que salen del anillo"),
     ("dial", "Dial — arcos de vitales alrededor"),

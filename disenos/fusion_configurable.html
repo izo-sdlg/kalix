@@ -1239,6 +1239,7 @@
 
   window.addEventListener("resize", function(){
     medir(esp); medirOndas(); pintarAnillos();
+    if(quietud){ for(var q = 0; q < 40; q++){ pintarEspectro(1.9); } }
   });
 
   // ==============================================================
@@ -1270,7 +1271,10 @@
       }[valor];
     }
     if(eje === "paleta"){ pintarAnillos(); esp.listo = false; }
-    if(eje === "espectro"){ esp.listo = false; medir(esp); }
+    if(eje === "espectro"){
+      esp.listo = false; medir(esp);
+      if(quietud){ for(var q = 0; q < 40; q++){ pintarEspectro(1.9); } }
+    }
     if(reproducirTexto !== false && (eje === "texto" || eje === "mov" || eje === "estado")){ reproducir(); }
 
     escribirEnlace();

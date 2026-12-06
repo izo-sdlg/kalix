@@ -258,6 +258,35 @@ class TestUnaRondaDeInterrupcion:
         monkeypatch.setattr(medir_eco, "SEGUNDOS_ANTES_DE_CORTAR", 0.05)
         monkeypatch.setattr(medir_eco, "SEGUNDOS_MAXIMOS_POR_RONDA", 1.0)
 
+    def test_relectura_pendiente_se_espera_tras_el_corte(self):
+        voz = VozFalsa()
+        voz.stt_duplex_crudo_experimental = True
+        escucha = EscuchaFalsa()
+        def entregar():
+            while not voz.is_speaking:
+                time.sleep(.01)
+            time.sleep(.1)
+            voz.stop_audio()
+            time.sleep(.15)  # El corte ya ocurrió; aún no volvió listen.
+            escucha.capturas.append(medir_eco.Captura("abre spotify"))
+        hilo = threading.Thread(target=entregar)
+        hilo.start()
+        ronda = medir_eco._una_ronda(1, 1, "orden", "abre spotify", voz, escucha)
+        hilo.join(1)
+        assert ronda["corto"] and ronda["bien"]
+
+    def test_en_gracia_pide_despues_de_terminar_sin_exigir_otro_corte(self):
+        voz = VozFalsa()
+        escucha = EscuchaFalsa()
+        def guiar(fase, numero, total, orden):
+            if fase == "pedir":
+                assert not voz.is_speaking
+                escucha.capturas.append(medir_eco.Captura(orden))
+        ronda = medir_eco._una_ronda(1, 1, "orden", "qué hora es", voz, escucha,
+                                    al_guiar=guiar, en_gracia=True)
+        assert ronda["bien"] and not ronda["corto"] and ronda["en_gracia"]
+        assert medir_eco.resumen_interrupcion([ronda])["correctas"] == 1
+
     @staticmethod
     def usuario_dice(voz, escucha, texto):
         """
@@ -292,6 +321,33 @@ class TestUnaRondaDeInterrupcion:
         assert ronda["corto"] is True
         assert ronda["bien"] is True
         assert ronda["latencia"] is not None
+
+    def test_el_aviso_espera_al_audio_y_no_a_la_generacion(self):
+        voz = VozFalsa()
+        voz.is_playing = False
+        empieza_audio = threading.Event()
+        avisos = []
+
+        def generar_y_reproducir(texto):
+            voz.is_speaking = True
+            time.sleep(.15)
+            voz.is_playing = True
+            empieza_audio.set()
+            voz._fin.wait(timeout=1.)
+            voz.is_playing = voz.is_speaking = False
+
+        voz.speak_blocking = generar_y_reproducir
+
+        def guiar(fase, numero, total, orden):
+            avisos.append(fase)
+            if fase == "pedir":
+                assert empieza_audio.is_set(), "El aviso se adelantó a la reproducción"
+                assert voz.is_playing
+                voz.stop_audio()
+
+        medir_eco._una_ronda(1, 1, "orden", "abre spotify", voz,
+                             EscuchaFalsa(), al_guiar=guiar)
+        assert avisos == ["hablando", "pedir", "terminado"]
 
     def test_si_no_corta_no_se_apunta_como_corte(self):
         """
@@ -609,3 +665,10 @@ class TestElPuntoDeEntradaSeEjecuta:
                             lambda args: (None, None, None))
         monkeypatch.setattr(sys, "argv", ["medir_eco.py", "--falsos"])
         assert medir_eco.main() == 1
+
+    def test_cancelar_el_guion_no_encarga_otra_frase(self, monkeypatch):
+        voz = VozFalsa()
+        args = types.SimpleNamespace(frases=3, cancelado=True)
+        monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("No debe pedir Enter"))
+        assert medir_eco.modo_falsos(args, voz, None, esperar_inicio=False) == []
+        assert voz.dichas == []

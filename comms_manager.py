@@ -20,6 +20,7 @@ import threading
 import time
 
 import kalix_console  # noqa: F401
+from kalix_confirmaciones import RevisionOrden
 
 
 class CommsManager:
@@ -38,6 +39,7 @@ class CommsManager:
         self.google = google_agent
         self.contactos = agenda_contactos or {}
         self._borrador = None
+        self._bloqueo_borrador = threading.RLock()
 
     # ==========================================================
     # 📇 AGENDA DE CONTACTOS
@@ -99,6 +101,9 @@ class CommsManager:
 
         canal: "correo" | "whatsapp"
         """
+        # Cada intento reemplaza al anterior, incluso si el nuevo no es válido.
+        with self._bloqueo_borrador:
+            self._borrador = None
         canal = (canal or "").lower().strip()
         if canal not in ("correo", "whatsapp"):
             return False, f"No sé enviar por el canal '{canal}'. Puedo usar correo o WhatsApp."
@@ -119,50 +124,67 @@ class CommsManager:
         if canal == "whatsapp" and "@" in resuelto:
             return False, f"'{resuelto}' es un correo, no un número de WhatsApp."
 
-        self._borrador = {
+        borrador = {
+            "clave": object(),
             "canal": canal,
             "destino": resuelto,
             "asunto": (asunto or "Mensaje de KALIX").strip(),
             "mensaje": mensaje.strip(),
             "creado": time.time(),
         }
+        with self._bloqueo_borrador:
+            self._borrador = borrador
 
         etiqueta = "correo" if canal == "correo" else "WhatsApp"
         revision = [f"Voy a enviar este {etiqueta} a {resuelto}:"]
         if canal == "correo":
-            revision.append(f"Asunto: {self._borrador['asunto']}")
-        revision.append(f"Mensaje: {self._borrador['mensaje']}")
+            revision.append(f"Asunto: {borrador['asunto']}")
+        revision.append(f"Mensaje: {borrador['mensaje']}")
         revision.append("¿Lo confirmo? Di 'confirmar envío' para mandarlo.")
 
         return True, "\n".join(revision)
 
+    def revision_pendiente(self):
+        borrador = self._borrador
+        if borrador is None:
+            return None
+        correo = borrador["canal"] == "correo"
+        detalle = f"Para: {borrador['destino']}\n"
+        if correo:
+            detalle += f"Asunto: {borrador['asunto']}\n"
+        return RevisionOrden(borrador["clave"], "envio", "Correo" if correo else "WhatsApp",
+                             detalle + "\n" + borrador["mensaje"], borrador["creado"] + self.VALIDEZ_BORRADOR)
+
     def hay_borrador_pendiente(self):
         """¿Existe un borrador esperando confirmación y todavía vigente?"""
-        if not self._borrador:
-            return False
-        if time.time() - self._borrador["creado"] > self.VALIDEZ_BORRADOR:
-            self._borrador = None
-            return False
-        return True
+        with self._bloqueo_borrador:
+            if self._borrador and time.time() - self._borrador["creado"] > self.VALIDEZ_BORRADOR:
+                self._borrador = None
+            return self._borrador is not None
 
-    def cancelar_envio(self):
+    def _retirar_borrador(self, esperada):
+        with self._bloqueo_borrador:
+            if not self.hay_borrador_pendiente() or (esperada and esperada != self.revision_pendiente()):
+                return None
+            borrador, self._borrador = self._borrador, None
+            return borrador
+
+    def cancelar_envio(self, esperada=None):
         """Descarta el borrador pendiente."""
-        if not self._borrador:
+        borrador = self._retirar_borrador(esperada)
+        if not borrador:
             return "No hay ningún mensaje pendiente de enviar."
-        canal = self._borrador["canal"]
-        self._borrador = None
+        canal = borrador["canal"]
         return f"Envío de {canal} cancelado. No mandé nada."
 
-    def confirmar_envio(self):
+    def confirmar_envio(self, esperada=None):
         """
         Ejecuta el envío del borrador. Solo debe llamarse tras una
         confirmación explícita y clara del usuario.
         """
-        if not self.hay_borrador_pendiente():
+        borrador = self._retirar_borrador(esperada)
+        if not borrador:
             return "No hay ningún mensaje pendiente, o pasó demasiado tiempo y lo descarté."
-
-        borrador = self._borrador
-        self._borrador = None  # se consume: nunca se envía dos veces
 
         if borrador["canal"] == "correo":
             return self._enviar_correo(borrador)

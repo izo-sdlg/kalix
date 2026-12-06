@@ -8,6 +8,7 @@
 .env
 credentials.json
 token.json
+.spotify-session.dpapi
 
 # ---------------------------------------------------------------------
 # Configuración local de la máquina
@@ -38,6 +39,8 @@ kalix_scripts/
 kalix_backups/
 *.db
 *.log
+.pytest-materia*/
+.kalix-preview/
 
 # ---------------------------------------------------------------------
 # Copia previa a la migración: contiene un credentials.json duplicado
@@ -50,7 +53,23 @@ _backup_pre_upgrade/
 kalix_debug_camara.jpg
 
 # ---------------------------------------------------------------------
+# Modelos de MediaPipe (~15 MB). Los baja herramientas/probar_gestos.py:
+#     venv\Scripts\python.exe herramientas/probar_gestos.py --descargar
+# ---------------------------------------------------------------------
+modelos/
+
+# ---------------------------------------------------------------------
 # Sistema operativo
 # ---------------------------------------------------------------------
 Thumbs.db
 desktop.ini
+
+# Contabilidad de OpenAI, persistente entre reinicios
+openai_budget.sqlite3*
+.pytest-openai*/
+
+# Configuración local de agentes y archivos personales de trabajo
+.codex/
+kalix_workspace/
+sentidos_trabajo/
+crear_sentidos.py

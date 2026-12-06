@@ -39,6 +39,16 @@ GOLDEN = AQUI / "golden_intenciones.json"
 SIN_COBERTURA_CONOCIDA = {
     "kalix_despierta",         # requiere modo_silencio = True
     "simplificador_en_curso",  # requiere una guía de tarea en curso
+    # Las cinco de gestos llevan solo_gesto=True: son INALCANZABLES por
+    # texto a propósito, y entran por Registro.por_id() desde el intérprete
+    # de gestos. Que no tengan frase no es un hueco del corpus; que la
+    # tuvieran sería el fallo, porque decir "para" o "haz clic" en mitad de
+    # una frase dispararía el gesto.
+    "gesto_clic",
+    "gesto_parar",
+    "gesto_colocar_ventana",
+    "gesto_pestana_siguiente",
+    "gesto_pestana_anterior",
 }
 
 

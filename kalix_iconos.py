@@ -52,6 +52,19 @@ class BotonIcono(QPushButton):
         pintor.end()
 
     # ---------- repertorio ----------
+    def _dibujar_confirmar(self, pintor, u):
+        pintor.drawRoundedRect(QRectF(-8*u, -7*u, 16*u, 14*u), 3*u, 3*u)
+        pintor.drawPolyline(QPolygonF([QPointF(-4*u, 0), QPointF(-u, 3*u), QPointF(5*u, -3*u)]))
+
+    def _dibujar_correo(self, pintor, u):
+        pintor.drawRoundedRect(QRectF(-8*u, -5.5*u, 16*u, 11*u), 1.5*u, 1.5*u)
+        pintor.drawPolyline(QPolygonF([QPointF(-7*u, -4*u), QPointF(0, u), QPointF(7*u, -4*u)]))
+
+    def _dibujar_portapapeles(self, pintor, u):
+        pintor.drawRoundedRect(QRectF(-6*u, -6*u, 12*u, 14*u), 2*u, 2*u)
+        pintor.setBrush(self._color)
+        pintor.drawRoundedRect(QRectF(-3*u, -8*u, 6*u, 3*u), u, u)
+
     def _dibujar_bitacora(self, pintor, u):
         """Hojas apiladas: el historial."""
         pintor.drawRoundedRect(QRectF(-6 * u, -7 * u, 12 * u, 14 * u), 2 * u, 2 * u)

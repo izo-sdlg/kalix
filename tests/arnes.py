@@ -159,7 +159,12 @@ def nuevo_despachador():
     silencio, centinela, simplificador) que contaminaría a las
     siguientes.
     """
-    return kalix_neural.NeuralThread()
+    despachador = kalix_neural.NeuralThread()
+    # Es un import diferido dentro del manejador: los dobles sembrados al
+    # importar el núcleo no lo interceptan. Clasificar "modo gestos" no
+    # debe cargar MediaPipe ni arrancar el hilo de cámara.
+    despachador._arrancar_gestos = lambda: setattr(despachador, "gestos_activos", True)
+    return despachador
 
 
 def clasificar(frase, inventario, origen="voz", estado=None):

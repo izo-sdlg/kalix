@@ -56,6 +56,10 @@ NOMBRES_MANUALES = {
     # entrada el inventario le pone un nombre por número de línea y el
     # golden deja de reconocerlo.
     "_es_apagado_de_emergencia": "apagate",
+    # La palabra clave se elimina antes de la compuerta. Conservamos el
+    # identificador histórico al comparar frases sin prefijo y sin tildes.
+    "despierta|vuelve a escuchar|activate": "kalix_despierta",
+    "deja de escuchar|modo silencio|suspender escucha": "deja_de_escuchar",
 }
 
 # Fontanería, no intenciones. Se excluyen porque falsean la identificación:

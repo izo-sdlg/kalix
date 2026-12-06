@@ -10,6 +10,82 @@ Este documento traza la ruta completa. La regla que manda en todas las fases:
 
 ## Estado
 
+**Último estado de la continuación:** ver
+`PRUEBAS_ANTIECO_CONTINUO_2026-10-04.md`. Actualización posterior a la pausa:
+selección STT pareada por confianza preparada; ventana real 42 valida
+pregunta, para, turno tardío descartado, karaoke y orbe. 43 valida puño y
+freno con voz/motor de macro de controladores aislados. Palabra clave sigue
+PENDIENTE: 44–48 fallaron; repetir no aprueba comodidad. Crudo conserva
+mejor la palabra en 46/47 y residual en 48. Variante de laboratorio pareada
+con contextos separados preparada, sin otro lector; offline 3/3 muestras
+positivas y cero en 416 s de contraste, pendiente prueba física nueva.
+Sin cambiar preferencias. Arranque AEC opcional integrado en
+kalix_arranque.py; backend normal sigue pygame. 325 pruebas afectadas
+aprobadas después de los cambios finales. Los párrafos
+siguientes conservan estados históricos de esta continuación.
+
+**Estado anterior:** ver
+`PRUEBAS_ANTIECO_CONTINUO_2026-10-04.md`. AEC continuo experimental en
+proceso aislado: toma 34 sin eco ni autocortes, silencio confirmado;
+toma 35 con seis cortes cómodos, una vez y desde posición habitual,
+pero solo cuatro textos correctos. Las muestras crudas reconocen las dos
+órdenes perdidas y las residuales las cambian: pendiente corregir esa
+pérdida. Retardos 0/20/60/120 ms no la resuelven. En ventana real, toma 33
+confirmó que puño conserva voz y freno físico la corta. 278 tests aprobados.
+El backend sigue limitado a sondas: pygame/preferencias normales intactos.
+Los párrafos siguientes documentan pasos anteriores de esta continuación.
+
+**Continuación del 04/10/2026 (este chat):** se protegió la primera lectura
+de Whisper frente a la segunda pasada: un fragmento ya reconocido como eco
+no se convierte en una orden por las hotwords. No cambia la contención ni
+las frases de corte. Los cinco ecos confirmados de 17/18/21 siguen pasando
+en reproducción textual; este blindaje no se presenta como su solución.
+Fixture e informe: `tests/fixtures/eco_confirmado_2026-10-04.json` y
+`kalix_backups/medidas_gestos/diagnostico_textual_2026-10-04_22.json`.
+
+Las tomas 23/24 guardaron audio local con autorización. La 23 tuvo un eco
+y un autocorte, con silencio confirmado; 35,70 s de reproducción y 436
+inferencias con permiso. La 24 contó 5/6 cortes y 2/6 textos correctos, pero
+el usuario repitió y se acercó: el encuadre de manos lo había colocado más
+lejos del micrófono que su posición habitual. No aprueba comodidad.
+
+Se evaluó `pywebrtc-audio==0.2.0` en una carpeta aislada (sin cambiar el
+venv ni requirements). AEC offline por clips reduce energía, pero pierde
+«qué hora es» y Whisper alucina con algunos residuos. **Descartado como
+arreglo del producto.** Se prepara una sonda AEC **continua** con un stream
+duplex PyAudio: PCM real de salida como referencia, micrófono residual
+antes de SpeechRecognition/Whisper. Solo se activa en la herramienta con
+`--aec-biblioteca`; el producto conserva pygame y su puerta original.
+El ensayo continuo usa puerta residual 500, sin persistir preferencias.
+La toma 25 está destinada a silencio desde la posición habitual; aún no
+declarar validación completa de eco/interrupciones ni convivencia en KALIX.
+
+Verificación actual: 231 tests afectados aprobados. Tres fallos iniciales
+de `test_transcripcion` eran rangos obsoletos del inventario guardado; su
+fixture ahora calcula el inventario desde la fuente, sin modificar el JSON
+existente. Siguen los avisos de deprecación de aifc/audioop.
+
+**Actualización del 04/10/2026: reaparece eco con altavoces.** Las pruebas
+de convivencia con gestos detectaron dos transcripciones durante tres
+respuestas, tanto con cámara como en otro proceso sin cámara ni MediaPipe.
+El usuario confirmó silencio en ambas tomas. Los resultados históricos
+que siguen describen sus condiciones originales; ya no bastan para declarar
+resuelto el problema en las condiciones actuales.
+
+Con el umbral manual del Panel en 500 y multiplicador temporal 3 (puerta
+1500 mientras habla), una toma de tres respuestas dio cero transcripciones
+de eco y cero autocortes. La interrupción posterior dio 6/6 cortes y 5/6
+transcripciones correctas, con gestos activos. El usuario aclaró que tuvo
+que repetir y acercarse al micrófono: **1500 queda descartado como ajuste
+definitivo por comodidad**. Una puerta intermedia de 1250 devolvió
+«incluida la mesa» tras la segunda respuesta, en vez de su final
+«incluida la nuestra»; el usuario confirmó silencio también durante las
+pausas. **1250 tampoco aprueba por eco**. El multiplicador del producto
+sigue en 2; subir la puerta no resolvió a la vez eco y comodidad.
+Detalles: [tomas 17–21 del 04/10](PRUEBAS_GESTOS_2026-10-04.md).
+
+### Estado histórico anterior a esta repetición
+
 **Fase 0 (medir) hecha. El problema medido era el umbral de escucha**, que la
 calibración de arranque pisaba: KALIX escuchaba con 179 en vez de con los 500
 que el usuario tenía puestos en el Panel. Con 500, y en la misma sala y al

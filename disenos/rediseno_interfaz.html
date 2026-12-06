@@ -1626,7 +1626,10 @@
   for(var i = 0; i < todos.length; i++){ crear(todos[i]); }
 
   window.addEventListener("resize", function(){
-    for(var i = 0; i < lienzos.length; i++){ medir(lienzos[i]); }
+    for(var i = 0; i < lienzos.length; i++){
+      medir(lienzos[i]);
+      if(quietud){ for(var k = 0; k < 30; k++){ pintar(lienzos[i], 1.7); } }
+    }
   });
 
   if(quietud){

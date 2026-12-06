@@ -31,7 +31,7 @@ PyQt6>=6.11.0
 pyqtdarktheme>=2.1.0
 
 # ---------------------------------------------------------------------
-# FASE 1.2 - Capa LLM Híbrida (Gemini / OpenRouter / Ollama)
+# FASE 1.2 - Capa LLM Híbrida (OpenAI / Gemini / Ollama)
 # ---------------------------------------------------------------------
 google-genai>=2.14.0
 requests>=2.34.0
@@ -41,9 +41,11 @@ python-dotenv>=1.2.0
 # FASE 1.3 - Canal de Voz (STT + TTS)
 # ---------------------------------------------------------------------
 edge-tts>=7.2.8
+piper-tts==1.4.1; sys_platform == "win32"
 pygame>=2.6.1
 SpeechRecognition>=3.17.0
 PyAudio>=0.2.14
+PyAudioWPatch==0.2.12.9; sys_platform == "win32"
 
 # ---------------------------------------------------------------------
 # FASE 8.4 - Reconocimiento de voz en local
@@ -108,6 +110,22 @@ opencv-contrib-python>=4.10.0
 pillow>=12.3.0
 
 # ---------------------------------------------------------------------
+# FASE 9 - Control por gestos con la cámara (ver PLAN_GESTOS.md)
+# ---------------------------------------------------------------------
+# Da los 21 puntos de la mano y un clasificador de 7 gestos ya entrenado.
+#
+# Se comprobó con --dry-run ANTES de instalarlo: no toca numpy, torch,
+# easyocr ni opencv. Es justo el riesgo que tiene TensorFlow y que está
+# avisado más arriba, así que aquí se midió en vez de suponerlo. Arrastra
+# absl-py, sounddevice y matplotlib como dependencias suyas.
+#
+# OJO: mediapipe 1.0 ELIMINÓ `mediapipe.solutions` -el `mp.solutions.hands`
+# de todos los tutoriales de internet-. Solo existe la API de Tasks, que
+# necesita ficheros de modelo .task en disco. No vienen en el paquete:
+#     venv\Scripts\python.exe herramientas/probar_gestos.py --descargar
+mediapipe>=1.0.1
+
+# ---------------------------------------------------------------------
 # FASE 5 - Memoria Vectorial a Largo Plazo
 # ---------------------------------------------------------------------
 chromadb>=1.5.9
@@ -124,6 +142,12 @@ yt-dlp>=2026.7.4
 # Extras opcionales
 # ---------------------------------------------------------------------
 spotipy>=2.26.0
+# Isla · metadatos, carátula y comandos de la sesión multimedia de Windows
+winrt-Windows.Media.Control; sys_platform == "win32"
+winrt-Windows.Foundation; sys_platform == "win32"
+winrt-Windows.Foundation.Collections; sys_platform == "win32"
+winrt-Windows.Media; sys_platform == "win32"
+winrt-Windows.Storage.Streams; sys_platform == "win32"
 beautifulsoup4>=4.15.0
 
 # ---------------------------------------------------------------------

@@ -2,6 +2,7 @@ import os
 import json
 import requests
 import threading
+from kalix_paths import data_path
 
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
 
@@ -11,8 +12,8 @@ class IoTController:
     Lee la configuración y las claves desde archivos JSON para persistencia.
     """
     def __init__(self):
-        self.config_file = "iot_devices.json"
-        self.secrets_file = "iot_secrets.json" # <--- Archivo para guardar la clave
+        self.config_file = data_path("iot_devices.json")
+        self.secrets_file = data_path("iot_secrets.json")
         
         # Carga la clave IFTTT dinámicamente
         self.webhook_key = self._load_webhook_key()

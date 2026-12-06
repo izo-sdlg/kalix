@@ -25,7 +25,10 @@ normalizar = VoiceEngine.normalizar_transcripcion
 
 @pytest.fixture(scope="module")
 def inventario():
-    return arnes.cargar_inventario()
+    # Los rangos guardados quedan obsoletos al mover el núcleo. Calcular
+    # desde la fuente actual evita atribuir una caída al chat a «apágate».
+    from tests.inventario import construir
+    return construir()
 
 
 class TestNormalizar:

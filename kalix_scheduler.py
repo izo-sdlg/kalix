@@ -1,4 +1,5 @@
 import time
+import threading
 from datetime import datetime
 
 from PyQt6.QtCore import QThread, pyqtSignal
@@ -29,6 +30,9 @@ class KalixScheduler(QThread):
         super().__init__()
         self.db = KalixDatabase()
         self._is_running = True
+        self._pendientes = {}
+        self._reintentos = {}
+        self._lock = threading.RLock()
 
     # ==========================================================
     # ⏱️ LÓGICA TEMPORAL
@@ -53,13 +57,25 @@ class KalixScheduler(QThread):
         if repeticion == "laborables":
             return dia_actual < 5
         if repeticion == "semanal":
-            # Si nunca se fijó el día, se toma el de creación como cualquiera.
-            return tarea["dia_semana"] < 0 or dia_actual == tarea["dia_semana"]
+            dia_semana = tarea["dia_semana"]
+            if dia_semana < 0:
+                # Las tareas antiguas pueden conservar el valor sin día.
+                # Sin una fecha válida, no se convierten en tareas diarias.
+                try:
+                    dia_semana = datetime.fromisoformat(
+                        tarea.get("fecha_creacion") or "").weekday()
+                except (TypeError, ValueError):
+                    return False
+            return dia_actual == dia_semana
         # 'una_vez' y 'diaria' aplican cualquier día
         return True
 
     def _debe_dispararse(self, tarea, ahora, horas_validas):
         """Reúne las tres condiciones: hora correcta, día correcto y no repetida hoy."""
+        if tarea["id"] in getattr(self, "_pendientes", {}):
+            return False
+        if time.monotonic() < getattr(self, "_reintentos", {}).get(tarea["id"], 0):
+            return False
         if tarea["hora"] not in horas_validas and tarea["hora"].upper() not in horas_validas:
             return False
 
@@ -73,38 +89,40 @@ class KalixScheduler(QThread):
     # ==========================================================
     # 🔁 BUCLE PRINCIPAL
     # ==========================================================
+    def _revisar_agenda(self, ahora):
+        horas_validas = self._horas_validas(ahora)
+        for tarea in self.db.obtener_tareas_programadas():
+            with self._lock:
+                if not self._debe_dispararse(tarea, ahora, horas_validas):
+                    continue
+                self._pendientes[tarea["id"]] = (tarea, ahora.strftime("%Y-%m-%d"))
+            self.tarea_lista_signal.emit(tarea["comando"], tarea["descripcion"], tarea["id"])
+
+    def registrar_resultado(self, tarea_id, exito, detalle):
+        """Solo una ejecución confirmada consume la tarea y su fecha."""
+        with self._lock:
+            pendiente = self._pendientes.get(tarea_id)
+            if pendiente is None:
+                return
+            tarea, fecha = pendiente
+            if exito:
+                self.db.registrar_ejecucion(tarea_id, fecha)
+                if tarea["repeticion"] == "una_vez":
+                    self.db.marcar_tarea_completada(tarea_id)
+            else:
+                self._reintentos[tarea_id] = time.monotonic() + 30
+            self.db.registrar_evento(
+                "TAREA_AUTO" if exito else "TAREA_FALLIDA",
+                f"{'Ejecutada' if exito else 'Pendiente tras fallo'}: {tarea['descripcion']} ({detalle})")
+            self._pendientes.pop(tarea_id, None)
+
     def run(self):
         print("[KALIX SCHEDULER] ⏱️ Reloj interno en línea. Vigilando la línea temporal...")
 
         while self._is_running:
             try:
                 ahora = datetime.now()
-                hoy = ahora.strftime("%Y-%m-%d")
-                horas_validas = self._horas_validas(ahora)
-
-                for tarea in self.db.obtener_tareas_programadas():
-                    if not self._debe_dispararse(tarea, ahora, horas_validas):
-                        continue
-
-                    print(
-                        f"[KALIX SCHEDULER] ⚡ ¡Convergencia Temporal! "
-                        f"Son las {ahora.strftime('%H:%M')}. Ejecutando: {tarea['descripcion']}"
-                    )
-
-                    # 1. Disparamos hacia el Córtex (kalix_neural.py)
-                    self.tarea_lista_signal.emit(tarea["comando"], tarea["descripcion"], tarea["id"])
-
-                    # 2. Marcamos que ya corrió hoy (vale para todas las recurrencias)
-                    self.db.registrar_ejecucion(tarea["id"], hoy)
-
-                    # 3. Solo las de una vez se archivan; las recurrentes siguen vivas
-                    if tarea["repeticion"] == "una_vez":
-                        self.db.marcar_tarea_completada(tarea["id"])
-
-                    self.db.registrar_evento(
-                        "TAREA_AUTO",
-                        f"Ejecutada a las {ahora.strftime('%H:%M')} ({tarea['repeticion']}): {tarea['descripcion']}"
-                    )
+                self._revisar_agenda(ahora)
 
             except Exception as e:
                 print(f"[KALIX SCHEDULER] ⚠️ Error en el flujo de tiempo: {str(e)}")

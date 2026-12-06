@@ -28,6 +28,7 @@ Esto es lo que se entera. Tres piezas:
    propiedad que no se puede perder.
 """
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -50,6 +51,9 @@ class VozSinHardware(VoiceEngine):
         self.speech_end_time = 0.0
         self._ventana_gracia = 4.0
         self._corte_id = 0
+        self._tts_state_lock = threading.Lock()
+        self._tts_future = None
+        self._escucha_cancelada = threading.Event()
         self._dicho = collections.deque(maxlen=self.FRASES_RECORDADAS)
         self._sospechas = 0
         self._ultima_sospecha = 0.0

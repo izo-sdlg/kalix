@@ -130,6 +130,8 @@ def motor_hueco(modelo, computo, con_segunda_pasada=True):
     motor.whisper_computo = computo
     motor._whisper = None
     motor._whisper_lock = threading.Lock()
+    motor._whisper_config_lock = threading.Lock()
+    motor._whisper_generacion = 0
     motor._whisper_roto = False
 
     if con_segunda_pasada:
@@ -399,7 +401,7 @@ def main():
     parser.add_argument("--repeticiones", type=int, default=3,
                         help="veces que se pide cada orden (por defecto: 3)")
     parser.add_argument("--modelo", default="small",
-                        help="tiny | base | small | medium | large-v3")
+                        help="tiny | base | small | medium | large-v3-turbo | large-v3")
     parser.add_argument("--computo", default="int8")
     parser.add_argument("--veces", type=int, default=10,
                         help="turnos del modo libre (por defecto: 10)")

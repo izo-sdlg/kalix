@@ -12,7 +12,7 @@ arreglarse a sí mismo. Es un callejón sin salida.
 
 Por eso toda auto-edición pasa por cuatro barreras, en este orden:
 
-    1. Validación de sintaxis con AST ANTES de tocar el disco.
+    1. Compilación de sintaxis ANTES de tocar el disco, sin ejecutar código.
        Si el código no compila, no se escribe nada. El archivo original
        ni se abre en modo escritura.
     2. Copia de seguridad con marca de tiempo del archivo original.
@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime
+from kalix_paths import data_path, project_root
 
 import kalix_console  # noqa: F401
 
@@ -50,14 +51,26 @@ class DevAgent:
 
     MAX_BACKUPS_POR_ARCHIVO = 10
 
-    def __init__(self, scripts_dir="kalix_scripts", backups_dir="kalix_backups", timeout=15):
-        self.scripts_dir = scripts_dir
-        self.backups_dir = backups_dir
+    def __init__(self, scripts_dir=None, backups_dir=None, timeout=15, python_executable=None):
+        self.scripts_dir = os.path.abspath(data_path(scripts_dir or "kalix_scripts"))
+        self.backups_dir = os.path.abspath(data_path(backups_dir or "kalix_backups"))
         self.timeout = int(timeout)
+        if self.timeout <= 0:
+            raise ValueError("El timeout de scripts debe ser mayor que cero.")
+        self.python_executable = python_executable
 
         for carpeta in (self.scripts_dir, self.backups_dir):
             if not os.path.exists(carpeta):
                 os.makedirs(carpeta)
+
+    def actualizar_config(self, scripts_folder, timeout):
+        """Aplica ajustes válidos sin reinstanciar el agente de desarrollo."""
+        limite = int(timeout)
+        if limite <= 0:
+            raise ValueError("El timeout de scripts debe ser mayor que cero.")
+        carpeta = os.path.abspath(data_path(scripts_folder or "kalix_scripts"))
+        os.makedirs(carpeta, exist_ok=True)
+        self.scripts_dir, self.timeout = carpeta, limite
 
     # ==========================================================
     # ✂️ EXTRACCIÓN Y EJECUCIÓN DE CÓDIGO GENERADO
@@ -83,12 +96,11 @@ class DevAgent:
         """
         Comprueba que el código sea Python válido SIN ejecutarlo.
 
-        ast.parse() construye el árbol sintáctico: detecta errores de
-        sintaxis e indentación sin correr una sola línea, que es justo lo
-        que necesitamos antes de sobrescribir un archivo del sistema.
+        compile() valida también el contexto de return/break/continue,
+        sin ejecutar código ni escribir bytecode.
         """
         try:
-            ast.parse(codigo)
+            compile(codigo, "<script Kalix>", "exec")
             return True, "Sintaxis correcta."
         except SyntaxError as e:
             return False, f"Error de sintaxis en la línea {e.lineno}: {e.msg}"
@@ -101,8 +113,15 @@ class DevAgent:
         if not valido:
             return f"Error_Sintaxis: {mensaje}"
 
-        filepath = os.path.join(self.scripts_dir, filename)
         try:
+            filename = os.fspath(filename)
+            if os.path.isabs(filename) or os.path.splitdrive(filename)[0]:
+                return "Error_Ruta: El nombre del script debe ser relativo a la carpeta de scripts."
+            raiz = os.path.realpath(self.scripts_dir)
+            filepath = os.path.realpath(os.path.join(raiz, filename))
+            if (os.path.normcase(os.path.commonpath([raiz, filepath])) != os.path.normcase(raiz)
+                    or filepath == raiz):
+                return "Error_Ruta: El script debe permanecer dentro de su carpeta."
             with open(filepath, "w", encoding="utf-8") as f:
                 f.write(code)
             return filepath
@@ -118,13 +137,20 @@ class DevAgent:
             return False, filepath or "No hay ningún script que ejecutar."
 
         try:
+            interprete = self._python_para_scripts()
+            if not interprete:
+                return False, ("No encontré Python 3 externo para ejecutar scripts. "
+                               "Configura KALIX_PYTHON con su ejecutable o instala Python 3.")
+            filepath = os.path.abspath(filepath)
             resultado = subprocess.run(
-                [sys.executable, filepath],
+                [*interprete, filepath],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=self.timeout,  # cortafuegos contra bucles infinitos
+                cwd=os.path.dirname(filepath),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
 
             if resultado.returncode == 0:
@@ -136,6 +162,46 @@ class DevAgent:
         except Exception as e:
             return False, f"FATAL_ERROR: {str(e)}"
 
+    def _python_para_scripts(self):
+        """En frozen se necesita un intérprete real, nunca el ejecutable de Kalix."""
+        if not getattr(sys, "frozen", False):
+            return [sys.executable]
+        carpeta_app = os.path.dirname(sys.executable)
+        configurado = getattr(self, "python_executable", None) or os.getenv("KALIX_PYTHON")
+        candidatos = []
+        if configurado:
+            candidatos.append([os.path.expanduser(str(configurado).strip('"'))])
+        candidatos.extend([
+            [os.path.join(carpeta_app, "python", "python.exe")],
+            [os.path.join(carpeta_app, "venv", "Scripts", "python.exe")],
+        ])
+        lanzador = shutil.which("py")
+        if lanzador:
+            candidatos.append([lanzador, "-3"])
+        for nombre in ("python", "python3"):
+            ejecutable = shutil.which(nombre)
+            if ejecutable:
+                candidatos.append([ejecutable])
+        vistos = set()
+        for comando in candidatos:
+            ruta = os.path.normcase(os.path.realpath(comando[0]))
+            if (ruta in vistos or ruta == os.path.normcase(os.path.realpath(sys.executable))
+                    or "windowsapps" in ruta.lower().split(os.sep)
+                    or not os.path.isfile(comando[0])):
+                continue
+            vistos.add(ruta)
+            try:
+                prueba = subprocess.run(
+                    [*comando, "-c", "import sys; print(sys.version_info.major)"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if prueba.returncode == 0 and prueba.stdout.strip() == "3":
+                    return comando
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+        return None
+
     # ==========================================================
     # 📖 LECTURA DE CÓDIGO
     # ==========================================================
@@ -144,7 +210,7 @@ class DevAgent:
         candidato = os.path.join(self.scripts_dir, filename)
         if os.path.exists(candidato):
             return candidato
-        return os.path.join(os.getcwd(), filename)
+        return os.path.join(str(project_root()), filename)
 
     def read_script(self, filename):
         """Lee el contenido de un archivo Python del proyecto."""
@@ -172,44 +238,52 @@ class DevAgent:
         """¿Este archivo es imprescindible para que KALIX arranque?"""
         return os.path.basename(filename).lower() in self.ARCHIVOS_CRITICOS
 
-    def crear_backup(self, filepath):
+    def crear_backup(self, filepath, *, preservar=None):
         """Guarda una copia con marca de tiempo. Devuelve la ruta o None."""
         if not os.path.exists(filepath):
             return None
 
         nombre = os.path.basename(filepath)
         marca = datetime.now().strftime("%Y%m%d_%H%M%S")
-        destino = os.path.join(self.backups_dir, f"{nombre}.{marca}.bak")
-
-        # La marca de tiempo tiene resolución de UN SEGUNDO, así que dos copias
-        # seguidas del mismo archivo caen en el mismo nombre y la segunda pisa
-        # a la primera. Eso es fatal en restaurar_backup(), que respalda el
-        # estado actual justo antes de restaurar: sin este contador, la copia
-        # de seguridad sobrescribía a la que estábamos a punto de recuperar y
-        # la restauración devolvía el contenido equivocado.
-        if os.path.exists(destino):
-            sufijo = 1
-            while os.path.exists(os.path.join(self.backups_dir, f"{nombre}.{marca}_{sufijo}.bak")):
-                sufijo += 1
-            destino = os.path.join(self.backups_dir, f"{nombre}.{marca}_{sufijo}.bak")
-
         try:
+            patron = re.compile(re.escape(nombre + "." + marca) + r"(?:_(\d+))?\.bak$")
+            sufijos = [int(m.group(1) or 0) for copia in os.listdir(self.backups_dir)
+                       if (m := patron.fullmatch(copia))]
+            siguiente = max(sufijos) + 1 if sufijos else 0
+            sufijo = f"_{siguiente}" if siguiente else ""
+            destino = os.path.join(self.backups_dir, f"{nombre}.{marca}{sufijo}.bak")
             shutil.copy2(filepath, destino)
-            self._podar_backups(nombre)
+            protegidas = [destino] + ([preservar] if preservar else [])
+            self._podar_backups(nombre, protegidas)
             return destino
         except Exception as e:
             print(f"[DEV AGENT] ⚠️ No pude crear la copia de seguridad: {e}")
             return None
 
-    def _podar_backups(self, nombre_archivo):
+    @staticmethod
+    def _orden_backup(copia):
+        coincidencia = re.search(r"\.(\d{8}_\d{6})(?:_(\d+))?\.bak$", copia)
+        if coincidencia:
+            return coincidencia.group(1), int(coincidencia.group(2) or 0), copia
+        return "", 0, copia
+
+    def _podar_backups(self, nombre_archivo, proteger=()):
         """Conserva solo las N copias más recientes de cada archivo."""
         try:
             copias = sorted(
-                f for f in os.listdir(self.backups_dir)
-                if f.startswith(nombre_archivo + ".") and f.endswith(".bak")
-            )
-            for obsoleta in copias[:-self.MAX_BACKUPS_POR_ARCHIVO]:
-                os.remove(os.path.join(self.backups_dir, obsoleta))
+                (f for f in os.listdir(self.backups_dir)
+                 if f.startswith(nombre_archivo + ".") and f.endswith(".bak")),
+                key=self._orden_backup)
+            protegidas = {os.path.normcase(os.path.realpath(p)) for p in proteger}
+            sobrantes = max(0, len(copias) - self.MAX_BACKUPS_POR_ARCHIVO)
+            for obsoleta in copias:
+                if not sobrantes:
+                    break
+                ruta = os.path.join(self.backups_dir, obsoleta)
+                if os.path.normcase(os.path.realpath(ruta)) in protegidas:
+                    continue
+                os.remove(ruta)
+                sobrantes -= 1
         except Exception:
             pass
 
@@ -248,8 +322,10 @@ class DevAgent:
                 f.write(nuevo_codigo)
         except Exception as e:
             if backup:
-                self._restaurar_desde(backup, filepath)
-                return False, f"Fallo al escribir ({e}). Restauré la versión anterior."
+                if self._restaurar_desde(backup, filepath):
+                    return False, f"Fallo al escribir ({e}). Restauré la versión anterior."
+                return False, (f"Fallo al escribir ({e}) y también al restaurar. "
+                               f"Recupera manualmente la copia '{backup}'.")
             return False, f"Fallo al escribir el archivo: {e}"
 
         # --- Barrera 4: re-verificación tras escribir ---
@@ -262,11 +338,13 @@ class DevAgent:
 
         if not valido_final:
             if backup:
-                self._restaurar_desde(backup, filepath)
-                return False, (
-                    f"El archivo quedó corrupto tras escribirlo ({mensaje_final}). "
-                    "Ya restauré la versión anterior: no se perdió nada."
-                )
+                if self._restaurar_desde(backup, filepath):
+                    return False, (
+                        f"El archivo quedó corrupto tras escribirlo ({mensaje_final}). "
+                        "Ya restauré la versión anterior."
+                    )
+                return False, (f"El archivo quedó corrupto ({mensaje_final}) y no pude restaurarlo. "
+                               f"Recupera manualmente la copia '{backup}'.")
             return False, f"El archivo quedó corrupto y no había copia previa: {mensaje_final}"
 
         detalle = f" Copia de seguridad en {os.path.basename(backup)}." if backup else ""
@@ -291,7 +369,7 @@ class DevAgent:
             copias = [f for f in os.listdir(self.backups_dir) if f.endswith(".bak")]
             if filename:
                 copias = [f for f in copias if f.startswith(os.path.basename(filename) + ".")]
-            return sorted(copias, reverse=True)
+            return sorted(copias, key=self._orden_backup, reverse=True)
         except Exception:
             return []
 
@@ -304,7 +382,7 @@ class DevAgent:
         if not copias:
             return False, f"No tengo ninguna copia de seguridad de '{filename}'."
 
-        if indice >= len(copias):
+        if not isinstance(indice, int) or indice < 0 or indice >= len(copias):
             return False, f"Solo tengo {len(copias)} copias de '{filename}'."
 
         origen = os.path.join(self.backups_dir, copias[indice])
@@ -313,7 +391,8 @@ class DevAgent:
         # Antes de restaurar, respaldamos el estado actual: si la restauración
         # tampoco era lo que se quería, todavía se puede volver atrás.
         if os.path.exists(destino):
-            self.crear_backup(destino)
+            if self.crear_backup(destino, preservar=origen) is None:
+                return False, "No pude respaldar el estado actual; no restauré nada."
 
         if self._restaurar_desde(origen, destino):
             return True, f"'{filename}' restaurado desde {copias[indice]}. Reinicia KALIX para aplicarlo."
@@ -354,13 +433,15 @@ class DevAgent:
         except SyntaxError as e:
             return f"'{filename}' tiene un error de sintaxis en la línea {e.lineno}: {e.msg}"
 
-        clases, funciones, imports = [], [], []
+        clases, imports = [], []
+        funciones = [
+            nodo.name for nodo in arbol.body
+            if isinstance(nodo, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
         for nodo in ast.walk(arbol):
             if isinstance(nodo, ast.ClassDef):
                 metodos = [n.name for n in nodo.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
                 clases.append(f"{nodo.name} ({len(metodos)} métodos)")
-            elif isinstance(nodo, ast.FunctionDef) and isinstance(getattr(nodo, "parent", None), type(None)):
-                funciones.append(nodo.name)
             elif isinstance(nodo, ast.Import):
                 imports.extend(alias.name for alias in nodo.names)
             elif isinstance(nodo, ast.ImportFrom) and nodo.module:
@@ -369,6 +450,8 @@ class DevAgent:
         lineas = [f"Análisis de '{filename}' ({len(codigo.splitlines())} líneas):"]
         if clases:
             lineas.append(f"  Clases: {', '.join(clases)}")
+        if funciones:
+            lineas.append(f"  Funciones: {', '.join(funciones)}")
         if imports:
             lineas.append(f"  Importa: {', '.join(sorted(set(imports))[:12])}")
         if not clases and not funciones:

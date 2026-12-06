@@ -1,41 +1,20 @@
 """
 Palabra de activación local (FASE 8.5).
 
-Hasta ahora KALIX no tenía palabra de activación de verdad. El ajuste
-`wake_word: "kalix"` existía, pero lo que hacía el código era transcribir
-TODO lo que oía y luego quitarle el prefijo con replace("kalix ", ""). El
-micrófono estaba abierto de forma permanente y cada frase de la casa
-acababa pasando por el reconocedor.
+Hey Kalix usa la transcripción local de la misma captura de comandos.
+VoiceEngine filtra el eco antes de abrir el permiso y de cancelar un turno.
+No es un modelo acústico entrenado: consume Whisper y su latencia depende
+del cierre de frase y de la transcripción. La llamada puede ir sola o con
+una orden; no se pierde la orden esperando una segunda captura.
 
-Aquí la puerta se cierra de verdad: un modelo diminuto vigila el audio en
-local y solo cuando oye la palabra se despierta el reconocimiento. Cuesta
-menos de 2 ms por fotograma de 80 ms — alrededor del 2% de un núcleo.
+Se conservan los detectores openWakeWord para modelos acústicos explícitos
+o rutas .onnx. Jarvis queda como modelo de laboratorio, no como nombre de
+KALIX. Renombrar su archivo no cambia la frase aprendida por ese modelo.
 
-Sobre el nombre
----------------
-openWakeWord trae seis modelos preentrenados y ninguno dice "Kalix":
-
-    alexa, hey_mycroft, hey_jarvis, hey_rhasspy, timer, weather
-
-Entrenar uno propio se hace con su cuaderno de Colab, que genera miles de
-muestras sintéticas de la palabra y entrena sobre ellas. Es cosa de un
-rato largo, no de una línea de código, así que de momento se usa uno de
-los suyos y se deja preparado el hueco para el propio: basta apuntar
-`palabra_clave_modelo` a un archivo .onnx.
-
-hey_jarvis es el que viene por defecto porque es el que menos desentona
-en un asistente de escritorio inspirado precisamente en ese.
-
-Sobre el VAD
-------------
-El plan original decía "sustituir el anti-eco por VAD". Al implementarlo
-se ve que no puede ser: el VAD contesta "¿esto es voz humana?", y la voz
-de KALIX también lo es, así que no distingue su propio eco del usuario.
-
-Lo que sí resuelve el eco es esta puerta: KALIX no dice su propia palabra
-de activación, así que su voz ya no la abre. El VAD se usa para lo que
-sirve de verdad — descartar activaciones falsas por ruido que no es voz.
+Ni el VAD ni la palabra sustituyen al anti-eco: la voz sintetizada también
+es voz y puede pronunciar el nombre al explicar su uso.
 """
+import re
 import numpy as np
 
 import kalix_console  # noqa: F401
@@ -43,9 +22,70 @@ import kalix_console  # noqa: F401
 
 #: Fotograma que espera openWakeWord: 1280 muestras a 16 kHz = 80 ms.
 MUESTRAS_POR_FOTOGRAMA = 1280
+FRECUENCIA_MUESTREO = 16000
 
 #: Modelos que trae el paquete. Ninguno dice "Kalix"; ver el módulo.
 MODELOS_INCLUIDOS = ("alexa", "hey_mycroft", "hey_jarvis", "hey_rhasspy")
+
+# Es reconocimiento de frase mediante Whisper, no un ONNX renombrado.
+MODELO_KALIX = "hey_kalix"
+_LLAMADA_KALIX = re.compile(
+    r"^\s*[¿¡\"'«]*\s*(?:hey|ey)\s*[,;:]?\s+(?:kalix|c[aá]l[iy]x)"
+    r"(?=$|[\s.,;:!?…»\"'])", re.IGNORECASE)
+
+
+def separar_llamada_kalix(texto):
+    """Reconoce solo la llamada al comienzo; conserva literalmente la orden.
+
+    Calix/Cálix/Calyx son grafías observadas de la misma pronunciación.
+    No se usan similitud
+    difusa ni coincidencias dentro del dictado (p. ej. «escribe Hey Kalix»).
+    """
+    coincidencia = _LLAMADA_KALIX.match(texto or "")
+    if coincidencia is None:
+        return False, texto
+    return True, texto[coincidencia.end():].lstrip(" \t\r\n.,;:!?…»\"'")
+
+
+def normalizar_nombre_para_eco(texto):
+    """Equipara grafías del nombre solo para contrastar una llamada con TTS."""
+    return re.sub(r"\b(?:kalix|c[aá]l[iy]x)\b", "kalix", texto, flags=re.IGNORECASE)
+
+
+class DetectorPalabraClavePareado:
+    """Candidato de laboratorio: dos contextos independientes, mismo PCM horario.
+
+    No altera preferencias ni mezcla muestras de crudo y residual dentro
+    del contexto temporal de un modelo. Solo lo activa la sonda explícita.
+    """
+    def __init__(self, modelo="hey_jarvis", umbral=0.5, umbral_vad=0.5):
+        self.modelo, self.umbral, self.umbral_vad = modelo, umbral, umbral_vad
+        self.crudo = DetectorPalabraClave(modelo, umbral, umbral_vad)
+        self.residual = DetectorPalabraClave(modelo, umbral, umbral_vad)
+        self.ultima_puntuacion = 0.
+
+    @property
+    def disponible(self):
+        return self.crudo.disponible and self.residual.disponible
+
+    def cargar(self):
+        crudo = self.crudo.cargar()
+        residual = self.residual.cargar()
+        return self if crudo is not None and residual is not None else None
+
+    def escuchar_pareado(self, crudo, residual):
+        if len(crudo) != len(residual):
+            raise ValueError("Palabra: canales no alineados")
+        reconocido_crudo = self.crudo.escuchar(crudo)
+        reconocido_residual = self.residual.escuchar(residual)
+        self.ultima_puntuacion = max(self.crudo.ultima_puntuacion,
+                                    self.residual.ultima_puntuacion)
+        return reconocido_crudo or reconocido_residual
+
+    def reiniciar(self):
+        self.crudo.reiniciar()
+        self.residual.reiniciar()
+        self.ultima_puntuacion = 0.
 
 
 class DetectorPalabraClave:
