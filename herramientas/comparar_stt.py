@@ -401,7 +401,7 @@ def main():
     parser.add_argument("--repeticiones", type=int, default=3,
                         help="veces que se pide cada orden (por defecto: 3)")
     parser.add_argument("--modelo", default="small",
-                        help="tiny | base | small | medium | large-v3")
+                        help="tiny | base | small | medium | large-v3-turbo | large-v3")
     parser.add_argument("--computo", default="int8")
     parser.add_argument("--veces", type=int, default=10,
                         help="turnos del modo libre (por defecto: 10)")

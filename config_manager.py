@@ -104,9 +104,9 @@ class ConfigManager:
                 #   google   el endpoint web de Google. Necesita conexión y
                 #            envía cada frase a un tercero.
                 "motor_stt": "whisper",
-                # tiny | base | small | medium | large-v3
-                # small es el equilibrio en CPU: entiende bien el español y
-                # transcribe una orden corta en cosa de un segundo.
+                # tiny | base | small | medium | large-v3-turbo | large-v3
+                # small es el equilibrio ligero en CPU; large-v3-turbo ofrece
+                # mucha mejor comprensión del español y nombres propios.
                 "whisper_modelo": "small",
                 # int8 en CPU, float16 si algún día hay GPU.
                 "whisper_computo": "int8",

@@ -100,6 +100,64 @@ def coincide_por_raices(texto, raices):
     )
 
 
+def _distancia_edicion(a, b, limite=2):
+    """Distancia de Levenshtein acotada; devuelve limite + 1 si se pasa."""
+    if a == b:
+        return 0
+    if abs(len(a) - len(b)) > limite:
+        return limite + 1
+    fila = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        anterior = fila[0]
+        fila[0] = i
+        minimo_fila = i
+        for j, cb in enumerate(b, 1):
+            temp = fila[j]
+            coste = 0 if ca == cb else 1
+            fila[j] = min(fila[j] + 1, fila[j - 1] + 1, anterior + coste)
+            anterior = temp
+            if fila[j] < minimo_fila:
+                minimo_fila = fila[j]
+        if minimo_fila > limite:
+            return limite + 1
+    return fila[-1]
+
+
+def prefijo_orden_casa(inicio, prefijos):
+    """
+    Comprueba si `inicio` (ya normalizado y sin signos al principio) abre con
+    algún prefijo de orden.
+
+    Primero busca coincidencia exacta por límite de palabra. Si no hay ninguna,
+    aplica una tolerancia difusa conservadora SOLO sobre la primera palabra
+    cuando mide al menos 5 letras y comparte raíz inicial (3 letras) con un
+    verbo de orden de una sola palabra. Así errores típicos de transcripción
+    como "reproduzco" o "reproduse" casan con "reproduce" sin abrir falsos
+    positivos en preguntas o negaciones ("qué", "no", "explícame").
+    """
+    prefijos_norm = [normalizar(p).rstrip() for p in prefijos if p and p.strip()]
+    if any(re.match(r"^" + re.escape(p) + r"(?:\b|$)", inicio)
+           for p in prefijos_norm):
+        return True
+
+    coincidencia = re.match(r"^([a-zñ]+)", inicio)
+    if not coincidencia:
+        return False
+    primera = coincidencia.group(1)
+    if len(primera) < 5:
+        return False
+
+    for pref in prefijos_norm:
+        if " " in pref or len(pref) < 5:
+            continue
+        if primera[:3] != pref[:3]:
+            continue
+        limite = 1 if min(len(primera), len(pref)) < 7 else 2
+        if _distancia_edicion(primera, pref, limite=limite) <= limite:
+            return True
+    return False
+
+
 @dataclass
 class Intencion:
     """
@@ -176,8 +234,7 @@ class Intencion:
         # autoriza a ejecutarla, aunque coincida con una frase de disparo.
         if self.prefijos_orden:
             inicio = normalizado.lstrip(" \t\n¿¡")
-            if not any(re.match(r"^" + re.escape(normalizar(p).rstrip()) + r"(?:\b|$)", inicio)
-                       for p in self.prefijos_orden):
+            if not prefijo_orden_casa(inicio, self.prefijos_orden):
                 return False
 
         if self.frases and not self._casan_las_frases(normalizado):

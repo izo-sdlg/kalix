@@ -67,6 +67,33 @@ from dataclasses import dataclass
 #: `tratamiento`. Aquí solo queda lo que no cambia nunca.
 IDENTIDAD = "Eres KALIX, el asistente personal de escritorio del usuario."
 
+#: Qué puede ejecutar KALIX en local y cómo rescatar una orden cuando el
+#: despachador literal no la atrapó (por ejemplo por un error de Whisper
+#: como "reproduzco" o una redacción distinta).
+#:
+#: Va antes de CONTRATO_DE_VOZ para que el contrato de formato siga siendo
+#: siempre lo último que lee el modelo.
+CAPACIDADES_LOCALES = """ACCIONES LOCALES DE KALIX:
+
+Sí tienes control real del equipo mediante el despachador local de KALIX (Spotify, YouTube, abrir o cerrar programas, subir o bajar volumen y brillo, búsquedas en internet, reloj, clima, batería, pantalla, calendario y luces RGB). Nunca respondas que no puedes abrir Spotify, reproducir música o controlar programas locales.
+
+Si el usuario te está dando claramente una orden directa que no coincidió literalmente por un error de transcripción o por cómo la formuló, NO digas que no puedes: responde ÚNICAMENTE con una sola línea en este formato exacto para que KALIX la ejecute al instante:
+[[ACCION: orden normalizada]]
+
+Ejemplos válidos:
+[[ACCION: reproduce Bad Bunny en spotify]]
+[[ACCION: reproduce lo-fi en youtube]]
+[[ACCION: abre discord]]
+[[ACCION: cierra chrome]]
+[[ACCION: busca en internet recetas de pasta]]
+[[ACCION: sube el volumen]]
+[[ACCION: qué hora es]]
+
+Reglas:
+- Usa [[ACCION: ...]] solo ante una orden directa del usuario, nunca en preguntas, negaciones ni conversación normal.
+- Nunca propongas acciones destructivas ni sensibles (apagar, reiniciar, borrar archivos, ejecutar comandos de terminal o enviar correos).
+- Si es conversación o pregunta normal, responde en voz alta sin incluir [[ACCION: ...]]."""
+
 #: Cómo se escribe, pase lo que pase.
 #:
 #: Aquí solo entra lo que se rompe al oírse. La brevedad NO está en esta
@@ -371,4 +398,4 @@ def construir(id_personalidad=None, texto_personalizado=""):
     else:
         estilo = _bloque_de_estilo(personalidad)
 
-    return f"{IDENTIDAD}\n\n{estilo}\n\n{CONTRATO_DE_VOZ}\n"
+    return f"{IDENTIDAD}\n\n{CAPACIDADES_LOCALES}\n\n{estilo}\n\n{CONTRATO_DE_VOZ}\n"

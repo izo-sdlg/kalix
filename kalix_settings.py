@@ -1511,12 +1511,14 @@ class SettingsWindow(QDialog):
         )
 
         self.combo_whisper_modelo = QComboBox()
-        self.combo_whisper_modelo.addItems(["tiny", "base", "small", "medium", "large-v3"])
+        self.combo_whisper_modelo.addItems([
+            "tiny", "base", "small", "medium", "large-v3-turbo", "large-v3",
+        ])
         self.combo_whisper_modelo.setCurrentText(
             self.config.get("Voice", "whisper_modelo") or "small")
         self.fila_whisper_modelo = tarjeta_stt.agregar_fila(
             "Modelo",
-            "Cuanto más grande, mejor entiende y más tarda. small es el equilibrio en CPU (~500 MB); large-v3 pasa de 3 GB. Se descarga solo la primera vez que se usa, no al guardar.",
+            "Cuanto más grande, mejor entiende y más tarda. small es el equilibrio ligero (~500 MB); large-v3-turbo (~1,6 GB) da casi la precisión de large-v3 con mucha menor latencia. Se descarga solo la primera vez que se usa, no al guardar.",
             self.combo_whisper_modelo,
         )
 

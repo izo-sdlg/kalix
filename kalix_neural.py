@@ -163,8 +163,12 @@ def limpiar_busqueda_spotify(texto):
         return ""
     limpio = texto.strip().strip("¿?¡!.,;:")
     limpio = re.sub(
-        r'^(?:reproduce|reproducir|ponme|pon|poner|escucha|escuchar|'
-        r'b[uú]scame|busca|buscar)\b\s*',
+        r'^(?:quiero\s+(?:escuchar|o[ií]r|poner)|'
+        r'reproduc[a-zñáéíóú]*|reproduz[a-zñáéíóú]*|reprodus[a-zñáéíóú]*|'
+        r'p[oó]nme|ponme|ponle|poner|pongas|ponga|pongo|pon|'
+        r'escuchar|escucha|escucho|'
+        r'b[uú]scame|b[uú]scale|buscar|busca|busco|'
+        r'toca|play)\b\s*',
         '',
         limpio,
         flags=re.IGNORECASE,
@@ -1266,7 +1270,7 @@ class NeuralThread(QThread):
                 # Ninguna frase del corpus cambia de destino: las cinco que
                 # hay con "cierra" empiezan por ella.
                 modo="empieza",
-                frases=["cerrar", "cierra", "mata"],
+                frases=["cerrar", "cierra", "ciérrame", "cierro", "cierre", "mata"],
                 descripcion="Cierra un programa por su nombre.",
             ),
             Intencion(
@@ -1274,7 +1278,7 @@ class NeuralThread(QThread):
                 prioridad=3390,
                 handler=self._h_abrir_programa,
                 modo="empieza",
-                frases=["abre", "abrir", "inicia"],
+                frases=["abre", "abrir", "ábreme", "abro", "abra", "inicia", "iniciar"],
                 descripcion="Abre un programa o una web conocida.",
             ),
 
@@ -1372,10 +1376,17 @@ class NeuralThread(QThread):
                 for preposicion in ("de", "en")] + [
                 "avance rápido en retroarch", "avance rápido de retroarch",
                 "activa el avance rápido en retroarch", "activa el avance rápido de retroarch"],
-            "spotify": ["spotify", "reproduce", "reproducir", "pon", "ponme",
-                        "poner", "escucha", "escuchar", "busca", "búscame",
-                        "buscar"],
-            "youtube": ["youtube", "reproduce", "pon", "busca"],
+            "spotify": [
+                "spotify", "reproduce", "reproducir", "reproduzco", "reproduzca",
+                "reprodúceme", "pon", "ponme", "poner", "ponga", "ponle", "pongo",
+                "escucha", "escuchar", "escucho", "quiero escuchar", "quiero oír",
+                "quiero poner", "busca", "búscame", "buscar", "busco", "toca", "play",
+            ],
+            "youtube": [
+                "youtube", "reproduce", "reproducir", "reproduzco", "reproduzca",
+                "reprodúceme", "pon", "ponme", "poner", "ponga", "busca", "búscame",
+                "buscar", "busco", "escucha", "escuchar", "quiero ver", "quiero escuchar",
+            ],
             "nueva_pestana": ["nueva pestaña", "cerrar ventana", "cierra esta ventana",
                               "cerrar pestaña", "escritorio", "muestra el escritorio"],
         }
@@ -1727,8 +1738,12 @@ class NeuralThread(QThread):
             resto = self._recortar_prefijo(texto.strip().lstrip("¿¡"), texto.lower(), [nombre])
         resto = resto.lstrip(" \t.,;:")
         for _ in range(3):
-            nuevo = self._recortar_prefijo(resto, resto.lower(),
-                ["por favor", "porfa", "puedes", "podrías", "quiero que", "te pido que"])
+            nuevo = self._recortar_prefijo(resto, resto.lower(), [
+                "por favor", "porfa", "oye", "hey", "ey",
+                "me puedes", "me podrías", "puedes", "podrías",
+                "quiero que", "te pido que", "necesito que",
+                "hazme el favor de", "me haces el favor de",
+            ])
             if nuevo == resto:
                 break
             resto = nuevo.lstrip(" \t.,;:")
@@ -2934,14 +2949,16 @@ class NeuralThread(QThread):
 
     def _h_cerrar_programa(self, texto, texto_lower):
         programa = quitar_palabras(
-            texto_lower, ["cerrar", "cierra", "mata", "el", "la", "los", "las"])
+            texto_lower, ["cerrar", "cierra", "ciérrame", "cierrame", "cierro",
+                          "cierre", "mata", "el", "la", "los", "las"])
         if programa:
             self.terminal_signal.emit(
                 f"[KALIX]: {self.manos.cerrar_programa(programa)}")
 
     def _h_abrir_programa(self, texto, texto_lower):
         programa = quitar_palabras(
-            texto_lower, ["abrir", "abre", "inicia", "el", "la", "los", "las"])
+            texto_lower, ["abrir", "abre", "ábreme", "abreme", "abro", "abra",
+                          "inicia", "iniciar", "el", "la", "los", "las"])
         if not programa:
             return False
 
@@ -3078,8 +3095,13 @@ class NeuralThread(QThread):
 
     def _h_youtube(self, texto, texto_lower):
         busqueda = quitar_palabras(
-            texto_lower, ["busca en youtube", "reproduce", "pon", "en youtube",
-                          "youtube"])
+            texto_lower, [
+                "busca en youtube", "quiero ver", "quiero escuchar",
+                "reproduce", "reproducir", "reproduzco", "reproduzca",
+                "reprodúceme", "reproduceme", "ponme", "poner", "ponga", "pon",
+                "búscame", "buscame", "buscar", "busca", "busco",
+                "escuchar", "escucha", "en youtube", "youtube",
+            ])
         self.widget_signal.emit("YouTube", f"Reproduciendo: {busqueda}", "▶️", 6000)
         self._responder(f"[KALIX]: {self.manos.reproducir_en_youtube(busqueda)}")
 
@@ -3918,6 +3940,49 @@ class NeuralThread(QThread):
         return (f"Aviso: {nombre_pedido} no ha podido responder, "
                 f"te contesta {nombre_real}.")
 
+    #: Intenciones no destructivas que la IA puede rescatar mediante
+    #: `[[ACCION: <orden>]]` cuando el despachador literal no atrapó una
+    #: orden mal transcrita o redactada de forma natural. Nunca incluye
+    #: acciones de apagado, borrado, terminal ni envío de mensajes.
+    INTENCIONES_RESCATE_IA = frozenset({
+        "spotify",
+        "youtube",
+        "abrir_programa",
+        "cerrar_programa",
+        "busca_en_internet",
+        "navega_a",
+        "sube_el_volumen",
+        "sube_el_brillo",
+        "luces_rgb",
+        "que_hora_es",
+        "que_clima_hace",
+        "cuanta_bateria",
+        "estado_del_sistema",
+        "minimiza_todo",
+        "nueva_pestana",
+        "toma_una_captura",
+        "abre_la_carpeta_de_descargas",
+        "mira_mi_pantalla",
+        "lee_mi_pantalla",
+        "que_tengo_pendiente",
+        "busca_en_mi_drive",
+    })
+
+    _PATRON_RESCATE_IA = re.compile(
+        r"\[\[\s*ACCION\s*:\s*([^\[\]\r\n]+?)\s*\]\]",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _extraer_rescate_ia(cls, respuesta):
+        """Separa una directiva `[[ACCION: ...]]` y devuelve `(orden, texto_limpio)`."""
+        texto = str(respuesta or "")
+        coincidencia = cls._PATRON_RESCATE_IA.search(texto)
+        orden = coincidencia.group(1).strip() if coincidencia else None
+        limpio = cls._PATRON_RESCATE_IA.sub("", texto)
+        limpio = re.sub(r"\s+", " ", limpio).strip()
+        return orden, limpio
+
     def _chat_con_ia(self, texto):
         """
         Conversación libre: lo que ninguna intención reclama.
@@ -3959,6 +4024,35 @@ class NeuralThread(QThread):
             aviso = self._aviso_de_cerebro(proveedor, respondio)
             if aviso:
                 self.terminal_signal.emit(f">>> [SISTEMA] ⚠️ {aviso}")
+
+            extraer = getattr(self, "_extraer_rescate_ia", None)
+            orden_ia, texto_sin_marca = (
+                extraer(respuesta) if callable(extraer) else (None, respuesta))
+            if orden_ia:
+                registro = getattr(self, "registro", None)
+                sin_nombre = getattr(self, "_sin_nombre", lambda s: s)
+                permitidas = getattr(self, "INTENCIONES_RESCATE_IA", frozenset())
+                orden_limpia = sin_nombre(orden_ia)
+                orden_lower = orden_limpia.lower().strip()
+                intencion = (registro.resolver(orden_lower, origen="texto")
+                             if registro is not None else None)
+                if intencion and intencion.id in permitidas:
+                    self.terminal_signal.emit(
+                        f">>> [SISTEMA] 🔁 IA redirigió a acción local "
+                        f"({intencion.id}): {orden_limpia}")
+                    self.ultima_intencion = intencion.id
+                    try:
+                        resultado = intencion.handler(orden_limpia, orden_lower)
+                    except Exception as e:
+                        self._responder(
+                            f">>> [ERROR] La intención '{intencion.id}' falló: {e}",
+                            "Algo falló al ejecutar ese comando.")
+                        return False
+                    return resultado is not False
+                # Si la IA devolvió una etiqueta fuera de la lista segura,
+                # nunca se ejecuta ni se lee la marca en voz alta.
+                respuesta = texto_sin_marca or (
+                    "Para esa acción dime la orden directamente y la ejecuto.")
 
             limpio = respuesta
             self._responder(f"[KALIX]: {respuesta}",
