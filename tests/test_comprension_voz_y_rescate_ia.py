@@ -26,11 +26,14 @@ def test_spotify_tolera_transcripcion_imperfecta_y_cortesia(nucleo, frase, busqu
 
 @pytest.mark.parametrize("frase,esperada,metodo,argumento", [
     ("reproduzco lofi hip hop en youtube", "youtube", "reproducir_en_youtube", "lofi hip hop"),
+    ("Pon Spotify Lo-Fi en YouTube", "youtube", "reproducir_en_youtube", "spotify lo-fi"),
     ("ábreme discord", "abrir_programa", "abrir_programa", "discord"),
     ("abro notepad", "abrir_programa", "abrir_programa", "notepad"),
     ("oye, me puedes abrir calculadora", "abrir_programa", "abrir_programa", "calculadora"),
+    ("Oye, ¿me puedes abrir Discord", "abrir_programa", "abrir_programa", "discord"),
     ("ciérrame chrome", "cerrar_programa", "cerrar_programa", "chrome"),
     ("cierro el excel", "cerrar_programa", "cerrar_programa", "excel"),
+    ("Sierra Chrome", "cerrar_programa", "cerrar_programa", "chrome"),
 ])
 def test_variantes_naturales_de_youtube_y_programas(nucleo, frase, esperada, metodo, argumento):
     assert intencion_de(nucleo, frase) == esperada
@@ -144,3 +147,31 @@ def test_voice_engine_acepta_large_v3_turbo():
     voz.aplicar_config(config)
     assert voz.whisper_modelo == "large-v3-turbo"
     assert voz._whisper is None
+
+
+def test_google_stt_usa_whisper_solo_ante_fallo_de_red():
+    import speech_recognition as sr
+    from voice_engine import VoiceEngine
+
+    voz = VoiceEngine.__new__(VoiceEngine)
+    voz.motor_stt = "google"
+    voz._whisper_roto = False
+    voz.recognizer = Mock()
+    voz._transcribir_con_whisper = Mock(return_value="abre spotify")
+
+    # 1. Google funciona: no toca Whisper.
+    voz.recognizer.recognize_google.return_value = "pon bad bunny en spotify"
+    assert voz._transcribir(object()) == "pon bad bunny en spotify"
+    voz._transcribir_con_whisper.assert_not_called()
+
+    # 2. Silencio / ininteligible (UnknownValueError): NO llama a Whisper.
+    voz.recognizer.recognize_google.side_effect = sr.UnknownValueError()
+    with pytest.raises(sr.UnknownValueError):
+        voz._transcribir(object())
+    voz._transcribir_con_whisper.assert_not_called()
+
+    # 3. Error de red / servicio (RequestError): cae a Whisper local.
+    voz.recognizer.recognize_google.side_effect = sr.RequestError("sin conexión")
+    assert voz._transcribir(object()) == "abre spotify"
+    voz._transcribir_con_whisper.assert_called_once()
+

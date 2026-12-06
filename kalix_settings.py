@@ -1500,13 +1500,13 @@ class SettingsWindow(QDialog):
         tarjeta_stt = TarjetaAjustes("Cómo convierte tu voz en texto")
         self.combo_motor_stt = QComboBox()
         self.combo_motor_stt.addItem("Whisper (en este equipo)", "whisper")
-        self.combo_motor_stt.addItem("Google (por internet)", "google")
+        self.combo_motor_stt.addItem("Google (rápido + respaldo Whisper)", "google")
         motor_actual = (self.config.get("Voice", "motor_stt") or "whisper").lower()
         posicion = self.combo_motor_stt.findData(motor_actual)
         self.combo_motor_stt.setCurrentIndex(posicion if posicion >= 0 else 0)
         tarjeta_stt.agregar_fila(
             "Motor",
-            "Whisper funciona sin conexión y tu audio no sale de aquí. Google necesita internet y manda cada frase a un tercero.",
+            "Whisper funciona 100% en tu equipo. Google es mucho más rápido (~0,6 s) y cae automáticamente a Whisper local si no hay internet.",
             self.combo_motor_stt,
         )
 
@@ -1579,9 +1579,10 @@ class SettingsWindow(QDialog):
 
     def _refrescar_filas_stt(self):
         """Los ajustes de Whisper no pintan nada si el motor elegido es Google."""
-        es_whisper = self.combo_motor_stt.currentData() == "whisper"
-        self.fila_whisper_modelo.setEnabled(es_whisper)
-        self.fila_whisper_computo.setEnabled(es_whisper)
+        # Mantener disponibles modelo y precisión también con Google, porque
+        # definen el respaldo local de Whisper cuando no hay internet.
+        self.fila_whisper_modelo.setEnabled(True)
+        self.fila_whisper_computo.setEnabled(True)
 
     def _medir_ruido(self):
         """

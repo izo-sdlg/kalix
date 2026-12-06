@@ -1433,19 +1433,30 @@ class VoiceEngine:
 
     def _transcribir(self, audio):
         """
-        Convierte audio en texto con el motor configurado.
+        Convierte audio en texto con el motor configurado y respaldo cruzado.
 
-        Whisper es el predeterminado, pero nunca deja a KALIX mudo: si el
-        modelo no carga o la transcripción falla, se recurre a Google.
-        Google, en cambio, no tiene respaldo: si no hay internet no hay
-        nada que hacer, y es justamente lo que Whisper viene a arreglar.
+        - Con `whisper`: transcribe en local y cae a Google si Whisper falla.
+        - Con `google`: transcribe rápido por red (~0,6 s) y cae a Whisper
+          local ante errores de conexión/servicio (`RequestError`, timeout),
+          nunca ante silencio (`UnknownValueError`).
         """
         if self.motor_stt == "whisper" and not self._whisper_roto:
             texto = self._transcribir_con_whisper(audio)
             if texto is not None:
                 return texto
+            return self.recognizer.recognize_google(audio, language="es-ES")
 
-        return self.recognizer.recognize_google(audio, language="es-ES")
+        try:
+            return self.recognizer.recognize_google(audio, language="es-ES")
+        except sr.UnknownValueError:
+            raise
+        except Exception as e:
+            if not getattr(self, "_whisper_roto", False):
+                print(f"[VOZ] ⚠️ Google STT falló ({e}); usando respaldo Whisper local.")
+                texto = self._transcribir_con_whisper(audio)
+                if texto is not None:
+                    return texto
+            raise
 
     # ==========================================================
     # 👂 PALABRA DE ACTIVACIÓN (FASE 8.5)

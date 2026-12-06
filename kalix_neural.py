@@ -1270,7 +1270,8 @@ class NeuralThread(QThread):
                 # Ninguna frase del corpus cambia de destino: las cinco que
                 # hay con "cierra" empiezan por ella.
                 modo="empieza",
-                frases=["cerrar", "cierra", "ciérrame", "cierro", "cierre", "mata"],
+                frases=["cerrar", "cierra", "ciérrame", "cierro", "cierre",
+                        "sierra", "sierro", "mata"],
                 descripcion="Cierra un programa por su nombre.",
             ),
             Intencion(
@@ -1337,6 +1338,7 @@ class NeuralThread(QThread):
                 prioridad=3450,
                 handler=self._h_spotify,
                 frases=["spotify"],
+                excluye=["en youtube", "de youtube", "por youtube"],
                 descripcion="Reproduce una búsqueda en Spotify.",
             ),
             Intencion(
@@ -1736,7 +1738,7 @@ class NeuralThread(QThread):
         llamada, resto = separar_llamada_kalix(texto.strip())
         if not llamada:
             resto = self._recortar_prefijo(texto.strip().lstrip("¿¡"), texto.lower(), [nombre])
-        resto = resto.lstrip(" \t.,;:")
+        resto = resto.lstrip(" \t.,;:¿¡")
         for _ in range(3):
             nuevo = self._recortar_prefijo(resto, resto.lower(), [
                 "por favor", "porfa", "oye", "hey", "ey",
@@ -1746,7 +1748,7 @@ class NeuralThread(QThread):
             ])
             if nuevo == resto:
                 break
-            resto = nuevo.lstrip(" \t.,;:")
+            resto = nuevo.lstrip(" \t.,;:¿¡")
         return resto
 
     def _h_activa_el_modo_estudiante(self, texto, texto_lower):
@@ -2950,7 +2952,7 @@ class NeuralThread(QThread):
     def _h_cerrar_programa(self, texto, texto_lower):
         programa = quitar_palabras(
             texto_lower, ["cerrar", "cierra", "ciérrame", "cierrame", "cierro",
-                          "cierre", "mata", "el", "la", "los", "las"])
+                          "cierre", "sierra", "sierro", "mata", "el", "la", "los", "las"])
         if programa:
             self.terminal_signal.emit(
                 f"[KALIX]: {self.manos.cerrar_programa(programa)}")

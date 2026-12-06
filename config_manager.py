@@ -110,6 +110,9 @@ class ConfigManager:
                 "whisper_modelo": "small",
                 # int8 en CPU, float16 si algún día hay GPU.
                 "whisper_computo": "int8",
+                # 0 = valor por defecto de faster-whisper (4 hilos). En CPUs
+                # de 8+ núcleos conviene fijarlo a 8.
+                "whisper_hilos": 0,
                 # Se selecciona aec_continuo en este equipo ya comprobado;
                 # instalaciones nuevas mantienen normal hasta configurarlo.
                 "audio_backend": "normal",

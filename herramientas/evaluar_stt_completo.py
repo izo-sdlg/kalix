@@ -118,11 +118,13 @@ PERFILES_POR_DEFECTO = (
 
 
 def parsear_perfil(spec: str) -> PerfilSTT:
-    """Parsea `modelo[:beam[:hilos]]`, ej. `small:5:8` o `large-v3-turbo:1:8`."""
+    """Parsea `google` o `modelo[:beam[:hilos]]`, ej. `small:5:8` o `large-v3-turbo:1:8`."""
     partes = [p.strip() for p in spec.split(":") if p.strip()]
     if not partes:
         raise ValueError(f"Perfil vacío: {spec!r}")
     modelo = partes[0]
+    if modelo.lower() == "google":
+        return PerfilSTT("google (online es-ES)", "google", 0, 0, "online")
     beam = int(partes[1]) if len(partes) >= 2 else 5
     hilos = int(partes[2]) if len(partes) >= 3 else 4
     return PerfilSTT(f"{modelo} (beam={beam}, {hilos}h)", modelo, beam, hilos)
@@ -258,19 +260,26 @@ def grabar_bateria(carpeta: Path, casos=BATERIA_CASOS, umbral_forzado=None) -> l
 
 
 def evaluar_perfil(perfil: PerfilSTT, carpeta: Path, casos, esqueleto) -> dict:
-    motor = motor_hueco(perfil.modelo, perfil.computo, con_segunda_pasada=True)
-    motor.WHISPER_BEAM = perfil.beam_size
-    motor.whisper_hilos = perfil.hilos
+    es_google = perfil.modelo.lower() == "google"
+    if es_google:
+        rec_google = sr.Recognizer()
+        motor = None
+        carga_ms = 0
+    else:
+        rec_google = None
+        motor = motor_hueco(perfil.modelo, perfil.computo, con_segunda_pasada=True)
+        motor.WHISPER_BEAM = perfil.beam_size
+        motor.whisper_hilos = perfil.hilos
 
-    t_carga_0 = time.perf_counter()
-    cargado = motor._cargar_whisper()
-    carga_ms = round((time.perf_counter() - t_carga_0) * 1000)
-    if cargado is None:
-        return {
-            "perfil": asdict(perfil),
-            "error": f"No se pudo cargar Whisper '{perfil.modelo}'",
-            "resultados": [],
-        }
+        t_carga_0 = time.perf_counter()
+        cargado = motor._cargar_whisper()
+        carga_ms = round((time.perf_counter() - t_carga_0) * 1000)
+        if cargado is None:
+            return {
+                "perfil": asdict(perfil),
+                "error": f"No se pudo cargar Whisper '{perfil.modelo}'",
+                "resultados": [],
+            }
 
     resultados = []
     for caso in casos:
@@ -279,10 +288,20 @@ def evaluar_perfil(perfil: PerfilSTT, carpeta: Path, casos, esqueleto) -> dict:
             continue
         audio = cargar_audio_wav(ruta)
         t0 = time.perf_counter()
-        texto = motor._transcribir_con_whisper(audio) or ""
+        if es_google:
+            try:
+                texto = rec_google.recognize_google(audio, language="es-ES") or ""
+            except sr.UnknownValueError:
+                texto = ""
+            except Exception as exc:
+                texto = f"[error: {exc}]"
+            primario = texto
+            uso_segunda_pasada = False
+        else:
+            texto = motor._transcribir_con_whisper(audio) or ""
+            primario = str(getattr(audio, "_kalix_texto_primario", "") or "")
+            uso_segunda_pasada = bool(primario and texto and primario != texto)
         latencia_ms = round((time.perf_counter() - t0) * 1000)
-        primario = str(getattr(audio, "_kalix_texto_primario", "") or "")
-        uso_segunda_pasada = bool(primario and texto and primario != texto)
 
         intencion_real, arg_spotify = resolver_intencion_real(esqueleto, texto)
         intencion_ok = (intencion_real == caso.intencion_esperada)
@@ -309,7 +328,8 @@ def evaluar_perfil(perfil: PerfilSTT, carpeta: Path, casos, esqueleto) -> dict:
         })
 
     # Liberar memoria del modelo antes de cargar el siguiente.
-    motor._whisper = None
+    if motor is not None:
+        motor._whisper = None
 
     total = len(resultados)
     aciertos = sum(1 for r in resultados if r["acierto"])
