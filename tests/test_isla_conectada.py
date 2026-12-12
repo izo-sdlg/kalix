@@ -516,43 +516,38 @@ def test_interfaz_principal_completa_dentro_de_isla(app, ventana, monkeypatch, t
     assert {w for w in app.topLevelWidgets() if w.isVisible()} == {isla}
 
 
-def test_isla_sigue_la_ventana_y_se_cierra_por_separado(ventana, monkeypatch):
+def test_isla_principal_refleja_actividad_metricas_y_alterna_desde_bandeja(ventana, monkeypatch):
     from disenos.isla.spotify import SpotifySession
     from kalix_neural import Estado
     monkeypatch.setattr(SpotifySession, "start", lambda self: None)
     ventana._on_estado_de_comando("c1", "mi primera orden", Estado.EJECUTANDO)
     ventana._update_monitor_ui({"cpu": 19, "ram": 43})
-    ventana.accion_isla.trigger()
+    ventana.iniciar_isla()
     isla = ventana.isla
-    try:
-        assert isla.connected and isla.cards["Equipo"].value == "19 % CPU"
-        assert isla.cards["Spotify"].title == "Sin reproducción"
-        for _ in range(2):
-            isla.expand(True)
-            QTest.qWait(isla.animation.duration() + 35)
-            isla.detail("Actividad")
-            assert "mi primera orden" in isla.detail_text.text() and not isla.action_buttons
-            isla.expand(False)
-        ventana._on_estado_de_comando("c2", "otra orden", Estado.ENCOLADO)
-        assert "1 en cola" in isla.activity_detail
-        ventana._on_estado_de_comando("c1", "mi primera orden", Estado.TERMINADO)
-        assert isla.activity_summary == "En cola" and isla.notice == "Listo"
-        ventana._on_estado_de_comando("c2", "otra orden", Estado.FALLIDO)
-        assert isla.activity_summary == "Fallido"
-        ventana._set_estado_visual("hablando")
-        assert isla.state == 3
-        ventana._update_monitor_ui({"cpu": 7, "ram": 38})
-        assert isla.cards["Equipo"].value == "7 % CPU"
-        assert ventana.neural.comandos == []
-    finally:
-        isla.close()
-    assert ventana.isla is None and ventana.accion_isla.text() == "Abrir isla de Kalix"
-    ventana._on_estado_de_comando("c3", "siguiente", Estado.EJECUTANDO)
+    isla.motion = False
+    assert isla.connected and isla.cards["Equipo"].value == "19 % CPU"
+    assert isla.cards["Spotify"].title == "Sin reproducción"
+    for _ in range(2):
+        isla.expand(True)
+        isla.detail("Actividad")
+        assert "mi primera orden" in isla.detail_text.text() and not isla.action_buttons
+        isla.expand(False)
+    ventana._on_estado_de_comando("c2", "otra orden", Estado.ENCOLADO)
+    assert "1 en cola" in isla.activity_detail
+    ventana._on_estado_de_comando("c1", "mi primera orden", Estado.TERMINADO)
+    assert isla.activity_summary == "En cola" and isla.notice == "Listo"
+    ventana._on_estado_de_comando("c2", "otra orden", Estado.FALLIDO)
+    assert isla.activity_summary == "Fallido"
+    ventana._set_estado_visual("hablando")
+    assert isla.state == 3
+    ventana._update_monitor_ui({"cpu": 7, "ram": 38})
+    assert isla.cards["Equipo"].value == "7 % CPU"
+    assert ventana.neural.comandos == []
+    assert ventana.accion_isla.text() == "Mostrar / plegar isla"
     ventana.accion_isla.trigger()
-    try:
-        assert ventana.isla.activity_detail == "siguiente"
-    finally:
-        ventana.isla.close()
+    assert isla.opened is True
+    ventana.accion_isla.trigger()
+    assert isla.opened is False
 
 @pytest.mark.parametrize("ventana", [True], indirect=True)
 def test_portapapeles_acompana_la_geometria_y_se_puede_invertir(app, ventana, monkeypatch):
@@ -786,3 +781,140 @@ def test_contorno_interpola_fracciones_y_conserva_trazo_al_asentar(app, ventana,
     assert isla.geometry() == isla.target() and isla._marco_animado is None
     _, reposo = contorno()
     assert ultimo_movimiento == reposo
+
+
+@pytest.mark.parametrize("ventana", [True], indirect=True)
+def test_conversacion_con_ia_y_notificaciones_no_muestra_barras_ni_recortes(app, ventana, monkeypatch):
+    from disenos.isla.spotify import SpotifySession
+
+    monkeypatch.setattr(SpotifySession, "start", lambda self: None)
+    ventana.iniciar_isla()
+    isla = ventana.isla
+    isla.motion = False
+    isla.abrir("Conversación")
+    app.processEvents()
+
+    def verificar_sin_barras():
+        app.processEvents()
+        pag0 = ventana.espacio.paginas.widget(0)
+        assert not isla.espacio.horizontalScrollBar().isVisible()
+        assert not isla.espacio.verticalScrollBar().isVisible()
+        assert not pag0.horizontalScrollBar().isVisible()
+        assert not pag0.verticalScrollBar().isVisible()
+        assert not ventana.area_mensajes.horizontalScrollBar().isVisible()
+        assert not ventana.area_mensajes.verticalScrollBar().isVisible()
+
+    alto_vacio = isla.height()
+    ventana._on_estado_ia("trabajando", "Trabajando en la tarea")
+    ventana.show_dynamic_widget("Agente IA", "Trabajando en la tarea", "🤖", 0)
+    aviso = ventana._widgets_activos["Agente IA"]
+    aviso.anim.setCurrentTime(aviso.anim.duration())
+    aviso._crecer.setCurrentTime(aviso._crecer.duration())
+    ventana._mostrar_tarjeta_tu("crea un word sobre tres datos curiosos de marte y ponlo en mi escritorio y ábrelo")
+    ventana._mostrar_respuesta_kalix("Dame un momento, estoy trabajando en eso.", con_karaoke=False)
+    verificar_sin_barras()
+
+    assert aviso.modo_isla and aviso._acento_hex == "#e69f45"
+    assert isla.height() > alto_vacio
+    # El botón de enviar nunca se recorta fuera del área visible de la isla
+    assert ventana.btn_send_command.mapTo(isla, ventana.btn_send_command.rect().bottomRight()).x() <= isla.width() - 8
+
+    # Una respuesta multilínea de IA hace crecer la conversación sin sacar barras
+    alto_corto = isla.height()
+    ventana.show_dynamic_widget("Agente IA", "Tarea completada.", "✅", 5000)
+    ventana._mostrar_respuesta_kalix(
+        "Listo, creé el archivo en tu escritorio.\n\n"
+        "• Primer dato curioso sobre Marte.\n"
+        "• Segundo dato curioso sobre Marte.\n"
+        "• Tercer dato curioso sobre Marte.",
+        con_karaoke=False,
+    )
+    verificar_sin_barras()
+    assert aviso._acento_hex == "#4fd18b"
+    assert isla.height() > alto_corto
+
+    # Una respuesta muy larga sigue sin barras y permite desplazar internamente
+    largo = "\n".join(f"{i}. Línea extensa de respuesta generada por IA sobre Marte y astronomía." for i in range(1, 22))
+    ventana._mostrar_respuesta_kalix(largo, con_karaoke=False)
+    verificar_sin_barras()
+    bar = ventana.area_mensajes.verticalScrollBar()
+    assert bar.maximum() > 0
+    bar.setValue(min(40, bar.maximum()))
+    assert bar.value() > 0
+
+
+@pytest.mark.parametrize("ventana", [True], indirect=True)
+def test_subetapa_1c_isla_timers_ajustes_glaciar_mimo_opacidad_y_gestos(app, ventana, monkeypatch):
+    from disenos.isla.spotify import SpotifySession
+    from PyQt6.QtCore import QMargins
+    from gestos_menu import MenuDeGestos
+
+    monkeypatch.setattr(SpotifySession, "start", lambda self: None)
+
+    # Guardas de self.isla is None antes de iniciar_isla()
+    assert ventana.isla is None
+    ventana.mostrar_ventana()
+    ventana.toggle_hud()
+    ventana.alternar_cajon()
+    ventana._open_settings()
+    ventana.toggle_window()
+
+    ventana.iniciar_isla()
+    isla = ventana.isla
+    isla.motion = False
+
+    # 1. Cambiar de vista desde Ajustes no dispara doble animación (sin salto intermedio a "")
+    isla.abrir("Ajustes de Kalix")
+    assert isla.edicion is not None
+    secciones_expand = []
+    expand_orig = isla.expand
+
+    def rastrear_expand(*args, **kwargs):
+        secciones_expand.append(isla.seccion)
+        return expand_orig(*args, **kwargs)
+
+    monkeypatch.setattr(isla, "expand", rastrear_expand)
+    isla.abrir("Conversación")
+    assert secciones_expand == ["Conversación"]
+    monkeypatch.setattr(isla, "expand", expand_orig)
+
+    # 2. Opacidad en isla (Voz y gestos) aplica el alfa al fondo del panel
+    isla.abrir("Voz y gestos")
+    ventana.overlay.setWindowOpacity(0.35)
+    assert ventana.overlay._opacidad_fondo_isla == pytest.approx(0.35)
+    assert "rgba(18, 18, 26, 0.350)" in ventana.overlay.panel.styleSheet()
+
+    # 3. Redimensionar a Mimo ajusta el ancho del escenario
+    ventana.config.set("Mascota", "tamano", 170)
+    ventana.mascota.aplicar_config()
+    assert ventana.mascota.barra.escenario.width() >= 170 + 34
+
+    # 4. Paleta Glaciar en modo isla mantiene texto claro y preserva márgenes (0,0,0,0) en Conversación
+    isla.abrir("Conversación")
+    ventana.config.set("GUI", "paleta", "glaciar")
+    ventana.aplicar_config_visual()
+    assert "#f5f5f7" in ventana.lbl_cifra.styleSheet()
+    assert ventana.cuerpo.contentsMargins() == QMargins(0, 0, 0, 0)
+
+    # 5. MenuDeGestos.__init__ no programa escritura de configuración al construirse
+    menu = MenuDeGestos(config=ventana.config)
+    try:
+        assert not menu.guardar_timer.isActive()
+    finally:
+        menu.close()
+        menu.deleteLater()
+
+    # 6. Cerrar la isla detiene también los 6 timers/animaciones adicionales
+    isla._timer_asomar_trabajo.start(5000)
+    isla._timer_salida_hover.start(5000)
+    isla._timer_trabajo_listo.start(5000)
+    isla._ritmo_trabajo.start(50)
+    isla._ritmo_mirada.start(50)
+    isla._forma_arrastre.start()
+    isla.finalizar()
+    assert not isla._timer_asomar_trabajo.isActive()
+    assert not isla._timer_salida_hover.isActive()
+    assert not isla._timer_trabajo_listo.isActive()
+    assert not isla._ritmo_trabajo.isActive()
+    assert not isla._ritmo_mirada.isActive()
+    assert isla._forma_arrastre.state() != isla._forma_arrastre.State.Running

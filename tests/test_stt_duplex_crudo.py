@@ -77,3 +77,59 @@ def test_no_empeora_lectura_residual_con_una_cruda_menos_fiable(confianza_crudo)
         return texto
     voz._transcribir = transcribir
     assert voz.listen(continuous=True) == "quién fue marie curie"
+
+
+def test_google_no_hace_doble_llamada_http_con_duplex():
+    voz, llamadas = preparar("abre spotify", "abre spotify")
+    voz.motor_stt = "google"
+    assert voz.listen(continuous=True) == "abre spotify"
+    assert len(llamadas) == 1
+
+
+def test_fallo_en_relectura_cruda_no_descarta_comando_residual_valido():
+    voz, llamadas = preparar("abre spotify", "")
+
+    def transcribir(datos):
+        if len(llamadas) >= 1:
+            llamadas.append(datos)
+            raise RuntimeError("fallo temporal en crudo")
+        llamadas.append(datos)
+        datos._kalix_confianza = -1.
+        return "abre spotify"
+
+    voz._transcribir = transcribir
+    texto = voz.listen(continuous=True)
+    assert texto == "abre spotify"
+    assert texto.interrumpio
+    assert len(llamadas) == 2
+
+
+def test_microfono_se_cierra_antes_de_transcribir():
+    voz, _ = preparar("qué hora es", "qué hora es")
+    estados_micro = []
+
+    class MicroEstricto:
+        def __init__(self):
+            self.abierto = False
+            self.stream = SimpleNamespace(crudo_de_captura=lambda datos: datos)
+
+        def __enter__(self):
+            assert not self.abierto
+            self.abierto = True
+            return self
+
+        def __exit__(self, *args):
+            self.abierto = False
+            return False
+
+    micro = MicroEstricto()
+    voz.microphone = micro
+
+    def transcribir(datos):
+        estados_micro.append(micro.abierto)
+        datos._kalix_confianza = -1.
+        return "qué hora es"
+
+    voz._transcribir = transcribir
+    assert voz.listen(continuous=True) == "qué hora es"
+    assert estados_micro == [False, False]

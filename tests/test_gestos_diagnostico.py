@@ -107,3 +107,43 @@ def test_atajos_de_pestanas_con_foco_en_fixture(monkeypatch):
         assert tabs.currentIndex() == 0
     finally:
         tabs.close()
+
+
+def test_diagnostico_con_lectura_concurrente_no_falla_ni_muta():
+    import threading
+    from tests.test_gestos import mano
+
+    i = InterpreteDeGestos(exigir_candado=False, puntero_continuo=True)
+    errores = []
+    parar = threading.Event()
+    lector_activo = threading.Event()
+    fotos = []
+
+    def escritor():
+        try:
+            lector_activo.wait(timeout=2)
+            for k in range(2000):
+                m = mano(gesto="Pointing_Up", confianza=0.9)
+                i.observar([m], k * 0.01)
+        except Exception as exc:
+            errores.append(exc)
+        finally:
+            parar.set()
+
+    def lector():
+        try:
+            lector_activo.set()
+            while not parar.is_set():
+                d = i.diagnostico
+                fotos.append(dict(d))
+        except Exception as exc:
+            errores.append(exc)
+
+    h1 = threading.Thread(target=escritor)
+    h2 = threading.Thread(target=lector)
+    h2.start()
+    h1.start()
+    h1.join(timeout=5)
+    h2.join(timeout=5)
+    assert not errores
+    assert fotos

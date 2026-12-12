@@ -25,6 +25,7 @@ class IslaPrincipal(Island):
         self.en_menu = False
         self.terminando = False
         self.edicion = None
+        self._cambiando_desde_edicion = False
         self._preparando_vista = False
         self._extension_previa = None
         self._dialogo_materiales_pendiente = False
@@ -45,7 +46,7 @@ class IslaPrincipal(Island):
                 ("Archivos", self.elegir_archivos, "Añadir", "Materiales del encargo", "#5ec4a8", "#243e35"),
                 ("Portapapeles", lambda: self.abrir("Portapapeles"), "Textos copiados", "Historial de sesión", "#9d94bb", "#353044"),
                 ("Bandeja", lambda: self.abrir("Bandeja"), "Consultar", "Correo de Gmail", "#68a4df", "#243745")):
-            tarjeta = Card(nombre, accion, inicio=True)
+            tarjeta = Card(nombre, accion)
             tarjeta.content(titulo, detalle, color, fondo)
             tarjetas.addWidget(tarjeta, 1)
         self.page_map["Escritorio"] = self.pages.addWidget(escritorio)
@@ -137,10 +138,6 @@ class IslaPrincipal(Island):
         self.area.addWidget(self.panel_portapapeles)
         # Transferir la superficie conserva los borradores, señales y lectores existentes.
         central = nucleo.takeCentralWidget()
-        nucleo.espacio.menu.hide()
-        nucleo.lbl_marca.hide()
-        nucleo.lbl_invitacion.hide()
-        nucleo.espacio.btn_flotar.setText("Plegar junto al trabajo")
         self.espacio = self._alojar(central)
         self.margen_cuerpo = nucleo.cuerpo.contentsMargins()
         self.margen_espacio = nucleo.espacio.layout().contentsMargins()
@@ -150,24 +147,21 @@ class IslaPrincipal(Island):
         self.paginas_trabajo["Bitácora"] = self._alojar(nucleo.cajon)
         hud = nucleo.overlay
         self.paginas_trabajo["Voz y gestos"] = self._alojar(hud)
-        hud.integrar_en_isla()
         hud.set_estado(nucleo._estado_visual)
         hud.extension_por_cambiar.connect(lambda: self._preparar_extension("Voz y gestos"))
         hud.extension_cambiada.connect(lambda: self._ajustar_extension("Voz y gestos"))
         manos = hud.menu_gestos
         self.paginas_trabajo["Control de manos"] = self._alojar(manos)
-        manos.integrar_en_isla()
         manos.extension_por_cambiar.connect(lambda: self._preparar_extension("Control de manos"))
         manos.extension_cambiada.connect(lambda: self._ajustar_extension("Control de manos"))
         manos.apertura_solicitada.connect(lambda: self.abrir("Control de manos"))
-        manos.ocultar.clicked.disconnect(manos.hide)
         manos.ocultar.clicked.connect(lambda: self.abrir("Voz y gestos"))
         mascota = nucleo.mascota
         self.paginas_trabajo["Mimo"] = self._alojar(mascota.barra)
-        mascota.barra.integrar_en_isla()
         self.opacidad_hud = float(nucleo.config.get("Overlay", "opacity") or .95)
         self.mantener_encima(nucleo.config.get("Overlay", "always_on_top"))
         self.position()
+        self.actualizar_opacidad()
 
     @staticmethod
     def _boton_nav(texto, accion, icono):
@@ -268,10 +262,7 @@ class IslaPrincipal(Island):
                 else:
                     alto = 568 if manos._estado != "apagado" else 318
             elif self.seccion == "Conversación":
-                detalles = self.nucleo.espacio.ver_equipo.isChecked()
-                mensajes = not (self.nucleo.tarjeta_tu.isHidden() and self.nucleo.tarjeta_kalix.isHidden())
-                ancho, alto = ((660, 505) if detalles else
-                              (568, (334 if mensajes else 212) + self.nucleo.espectro.height()))
+                ancho, alto = self._tamano_conversacion(area)
             elif self.seccion == "Contexto":
                 hay_respuesta = not self.nucleo.espacio.contexto_resultado.document().isEmpty()
                 ancho, alto = 650, 560 if hay_respuesta else 436
@@ -293,6 +284,32 @@ class IslaPrincipal(Island):
             rect.setSize(area.size().boundedTo(QSize(ancho, alto)))
             rect.moveLeft(area.left() + (area.width() - rect.width()) // 2)
         return rect
+
+    def _tamano_conversacion(self, area):
+        espacio = self.nucleo.espacio
+        detalles = espacio.ver_equipo.isChecked()
+        ancho = 660 if detalles else 576
+        ancho_contenido = ancho - 48
+        cabecera_h = max(34, self.selector.sizeHint().height())
+        barra_h = (max(36, self.nucleo.barra_titulo.sizeHint().height())
+                   if detalles else 0)
+        ver_equipo_h = max(32, espacio.ver_equipo.sizeHint().height())
+        detalles_h = 0
+        if detalles:
+            detalles_h = 8 + max(
+                108,
+                self.nucleo.mini_maquina.sizeHint().height(),
+                self.nucleo.mini_red.sizeHint().height(),
+                self.nucleo.mini_atajos.sizeHint().height(),
+            )
+        fijo_arriba_abajo = 2 + 18 + cabecera_h + 8 + barra_h + 6 + 8 + ver_equipo_h + detalles_h + 6
+        max_alto_isla = max(360, min(int(area.height() * 0.84), area.height() - 32))
+        alto_disponible_escena = max(210, max_alto_isla - fijo_arriba_abajo)
+        escena_h = self.nucleo.altura_conversacion_isla(
+            ancho_contenido, alto_disponible=alto_disponible_escena
+        )
+        alto = max(296, min(max_alto_isla, fijo_arriba_abajo + escena_h))
+        return ancho, alto
 
     def _vista_abierta(self):
         return self.trabajo if self.seccion else self.body
@@ -439,6 +456,15 @@ class IslaPrincipal(Island):
         compacta = nombre in self.ESPACIO
         self.nucleo.barra_titulo.setVisible(not compacta or
                                             (nombre == "Conversación" and self.nucleo.espacio.ver_equipo.isChecked()))
+        if nombre == "Conversación":
+            self.espacio.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.espacio.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        elif compacta:
+            self.espacio.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.espacio.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        else:
+            self.espacio.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self.espacio.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         for layout, margen in ((self.nucleo.cuerpo, self.margen_cuerpo),
                                (self.nucleo.espacio.layout(), self.margen_espacio)):
             if compacta:
@@ -452,7 +478,11 @@ class IslaPrincipal(Island):
         previo = self._fotograma()
         cambio_de_seccion = nombre != self.seccion or self.en_menu
         if self.edicion and nombre != self.seccion:
-            self.edicion.reject()
+            self._cambiando_desde_edicion = True
+            try:
+                self.edicion.reject()
+            finally:
+                self._cambiando_desde_edicion = False
         self.trabajo.hide()
         self._seleccionar(nombre)
         if nombre in self.ESPACIO:
@@ -483,7 +513,7 @@ class IslaPrincipal(Island):
             self.finish_preferences(dialog, resultado)
         self.area.removeWidget(pagina)
         pagina.deleteLater()
-        if not self.terminando:
+        if not self.terminando and not self._cambiando_desde_edicion:
             self._seleccionar("")
             self.expand(True, previo, direccion=-1)
 

@@ -10,17 +10,7 @@ from kalix_paths import data_path
 
 
 class ConfigManager:
-    """
-    Gestor de configuración de KALIX (FASE 3).
-
-    Lee, guarda y mantiene la memoria base del sistema en un JSON local.
-
-    Detalle importante: si el archivo existe pero viene de una versión anterior
-    de KALIX, le faltarán claves nuevas. Antes eso hacía que get() devolviera
-    None y reventara la GUI (ej. setChecked(None) -> TypeError). Ahora, al
-    cargar, se hace una fusión profunda contra los valores de fábrica: se
-    añaden las claves que falten sin tocar jamás las que el usuario ya eligió.
-    """
+    """Gestor de configuración de KALIX en JSON local con fusión contra fábrica."""
 
     _locks = {}
     _locks_guard = threading.Lock()
@@ -32,11 +22,9 @@ class ConfigManager:
             self._write_lock = self._locks.setdefault(identidad, threading.RLock())
         self.config_data = {}
         self._snapshot_guardado = {}
+        self._defaults_cache = None
         self.load_config()
 
-    # ==========================================================
-    # 🏭 VALORES DE FÁBRICA
-    # ==========================================================
     def _default_config(self):
         """Diccionario completo con todas las preferencias que KALIX entiende."""
         home = os.path.expanduser("~")
@@ -50,7 +38,6 @@ class ConfigManager:
                 "panel_alpha": 0.75,
                 "text_color": "#cba6f7",
                 "accent_color": "#00ffcc",
-                "bg_image": "",
                 # --- Apariencia de la interfaz fusionada ---
                 "paleta": "nacar",
                 "espectro_forma": "enjambre",
@@ -59,7 +46,6 @@ class ConfigManager:
                 "movimiento": "entrada_pulso", # entrada_pulso | entrada | pulso | quieto
                 "densidad": "compacta",        # comoda | compacta
                 "tinte_estado": True,          # teñir el fondo según escucha/habla
-                "fondo_modo": "tenue",         # foto | tenue | solido
             },
             "Overlay": {
                 "opacity": 0.95,
@@ -98,11 +84,7 @@ class ConfigManager:
                 # y el orbe vuelve a su animación de siempre.
                 "mic_reactivo": True,
 
-                # FASE 8.4 - Motor de reconocimiento de voz.
-                #   whisper  faster-whisper en local: sin internet, sin cuota
-                #            y sin mandar tu audio a nadie.
-                #   google   el endpoint web de Google. Necesita conexión y
-                #            envía cada frase a un tercero.
+                # Motor de reconocimiento de voz ("whisper" local o "google" web).
                 "motor_stt": "whisper",
                 # tiny | base | small | medium | large-v3-turbo | large-v3
                 # small es el equilibrio ligero en CPU; large-v3-turbo ofrece
@@ -116,37 +98,19 @@ class ConfigManager:
                 # Se selecciona aec_continuo en este equipo ya comprobado;
                 # instalaciones nuevas mantienen normal hasta configurarlo.
                 "audio_backend": "normal",
-
-                # Compatibilidad con configuraciones antiguas. La palabra
-                # fue retirada por el usuario: preguntas y órdenes normales
-                # interrumpen sin exigir nombre (11/10/2026).
-                "palabra_clave_activa": False,
-                "palabra_clave_modelo": "",
-                # Cuánto tiene que parecerse para abrir la puerta. Súbelo si
-                # se despierta sola, bájalo si te ignora.
-                "palabra_clave_umbral": 0.5,
-                # Descarta lo que no sea voz humana antes de puntuar, para
-                # que un portazo o la música no la abran.
-                "palabra_clave_vad": 0.5,
             },
             "IA": {
-                "provider": "gemini_cli",  # gemini_cli | agy_cli | ollama | gemini | openai
-                "gemini_cli_model": "",    # vacío = modelo por defecto de Gemini CLI
-                "agy_model": "",           # vacío = modelo por defecto de Antigravity CLI
-                "agy_effort": "low",       # low | medium | high
-                "gemini_simple": True,
-                "auto_fallback": True,     # si el proveedor principal falla, probar los otros
-                "save_history": True,      # guardar conversaciones en la memoria vectorial
-                "memory_top_k": 2,         # cuántos recuerdos inyectar por consulta (0 = desactivar)
+                "provider": "agy_cli",                      # cerebro principal: Antigravity CLI (o "ollama" local)
+                "agy_fast_model": "gemini-4-hydrogen-low",  # chat / preguntas rápidas (mode=plan, effort=low)
+                "agy_model": "",                            # tareas de agente (vacío = automático de agy)
+                "agy_effort": "medium",                     # esfuerzo en tareas de agente: low | medium | high
+                "auto_fallback": False,                     # respaldo automático al otro cerebro si falla
+                "save_history": True,                       # guardar conversaciones en la memoria vectorial
+                "memory_top_k": 2,                          # cuántos recuerdos inyectar por consulta (0 = desactivar)
 
-                # FASE 8.6 - Cómo suena KALIX al contestar.
-                # Los ids salen de kalix_personalidades.PERSONALIDADES:
-                # kalix | seca | mentor | tecnica | cercana | personalizada.
-                # "kalix" es el de siempre, así que una instalación que
-                # nunca toque esto no nota que esta función existe.
+                # Personalidades en kalix_personalidades.PERSONALIDADES:
+                # kalix | borde | seca | mentor | tecnica | cercana | personalizada.
                 "personalidad": "kalix",
-                # Solo se usa con personalidad="personalizada". Vacío
-                # equivale a no haber elegido nada: se cae a "kalix".
                 "personalidad_texto": "",
             },
             "Automation": {
@@ -166,9 +130,6 @@ class ConfigManager:
             },
         }
 
-    # ==========================================================
-    # 💾 CARGA Y GUARDADO
-    # ==========================================================
     def _fusionar_defaults(self, base, defaults):
         """
         Fusión profunda: recorre los valores de fábrica y añade a 'base'
@@ -194,6 +155,7 @@ class ConfigManager:
 
     def _load_config_locked(self):
         defaults = self._default_config()
+        self._defaults_cache = copy.deepcopy(defaults)
 
         if not os.path.exists(self.config_file):
             print(f"[KALIX SYS] Configuración no encontrada. Creando {self.config_file}...")
@@ -304,35 +266,26 @@ class ConfigManager:
         devuelve 'default'. Gracias a la fusión de arranque, en la práctica
         siempre hay un valor real detrás de cada clave conocida.
         """
-        valor = self.config_data.get(category, {}).get(key)
+        categoria = self.config_data.get(category)
+        valor = categoria.get(key) if isinstance(categoria, dict) else None
         if valor is not None:
             return valor
         if default is not None:
             return default
-        return self._default_config().get(category, {}).get(key)
+        defaults = getattr(self, "_defaults_cache", None)
+        if defaults is None:
+            defaults = self._default_config()
+            self._defaults_cache = defaults
+        return defaults.get(category, {}).get(key)
 
     def set(self, category, key, value):
         """Actualiza un valor y devuelve si logró persistir el archivo."""
         with self._write_lock:
-            if category not in self.config_data:
-                self.config_data[category] = {}
-            self.config_data[category][key] = value
             return self.save_config(cambios={category: {key: value}})
 
     def set_many(self, cambios):
-        """
-        Aplica varios cambios y guarda UNA sola vez.
-        Útil en el Panel de Control, donde antes cada set() reescribía el
-        archivo completo (más de 20 escrituras a disco por cada 'Guardar').
-        Devuelve True solo si los cambios se publicaron en disco.
-
-        cambios: {"GUI": {"opacity": 0.9}, "Voice": {"tts_rate": 10}}
-        """
+        """Aplica varios cambios y guarda una sola vez."""
         with self._write_lock:
-            for categoria, valores in cambios.items():
-                if categoria not in self.config_data:
-                    self.config_data[categoria] = {}
-                self.config_data[categoria].update(valores)
             return self.save_config(cambios=cambios)
 
     def reset_category(self, category):
@@ -340,7 +293,6 @@ class ConfigManager:
         defaults = self._default_config()
         if category in defaults:
             with self._write_lock:
-                self.config_data[category] = dict(defaults[category])
                 return self.save_config(reemplazos={category: defaults[category]})
         return False
 

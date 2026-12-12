@@ -375,3 +375,29 @@ class _MicroFalso:
 
     def __exit__(self, *a):
         return False
+
+
+def test_subir_umbral_en_aplicar_config_rearma_fusible(monkeypatch):
+    import types
+    voz = VozSinHardware()
+    voz.recognizer = _ReconocedorFalso()
+    voz.umbral_manual = 300
+    voz.fusible_saltado = True
+    voz._sospechas = 5
+    voz.salida_audio = object()
+    voz.seleccionar_microfono = lambda idx: True
+    voz._whisper_config_lock = threading.Lock()
+    voz.whisper_modelo, voz.whisper_computo, voz.whisper_hilos = "small", "int8", 0
+    voz._whisper_generacion = 0
+    voz._aplicar_palabra_clave = lambda cfg: None
+
+    valores = {("Voice", "energy_threshold"): 300, ("Voice", "mic_index"): -1, ("System", "voice_enabled"): True}
+    cfg = types.SimpleNamespace(get=lambda sec, clv, default=None: valores.get((sec, clv), default))
+
+    voz.aplicar_config(cfg)
+    assert voz.fusible_saltado is True
+
+    valores[("Voice", "energy_threshold")] = 500
+    voz.aplicar_config(cfg)
+    assert voz.fusible_saltado is False
+    assert voz._sospechas == 0

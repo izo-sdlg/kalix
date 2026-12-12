@@ -1,7 +1,7 @@
 import os
 import threading
 import tempfile
-import time # <--- NUEVO: Para pausar milisegundos
+import time
 import mss
 import mss.tools
 import cv2
@@ -17,21 +17,7 @@ warnings.filterwarnings("ignore", category=UserWarning)
 
 
 def _avisar(mensaje):
-    """
-    Imprime sin poder matar a quien llama.
-
-    kalix_console deja stdout en UTF-8 con errors="replace" al importarse,
-    así que dentro de KALIX estos mensajes con emoji salen bien. Pero el
-    hilo que los imprime es el DUEÑO ÚNICO de la webcam, y ahí la cuenta
-    cambia: si un print revienta -stdout redirigido a una tubería en
-    cp1252, capturado por pytest, cerrado en un empaquetado con
-    pythonw.exe-, el hilo muere, la cámara se queda tomada y el centinela
-    deja de ver sin que nadie se entere.
-
-    Pasó de verdad al escribir los tests de esta clase, y de forma
-    intermitente, que es la peor variante. Un diagnóstico no puede costar
-    la vigilancia.
-    """
+    """Imprime sin propagar errores de salida en hilos de cámara."""
     try:
         print(mensaje)
     except Exception:
@@ -39,45 +25,7 @@ def _avisar(mensaje):
 
 
 class CamaraCompartida:
-    """
-    El dueño único de la webcam (PLAN_GESTOS.md, Fase 1).
-
-    El problema que resuelve
-    ------------------------
-    Hasta ahora, quien quería la cámara la abría: VisionEngine hacía su
-    `cv2.VideoCapture(0)` y el Modo Centinela la retenía mientras vigilaba.
-    Eso funcionó porque el centinela era el único interesado.
-
-    En Windows con DirectShow, dos consumidores NO pueden abrir la misma
-    webcam. En cuanto un segundo módulo -el de gestos- pida fotogramas, uno
-    de los dos se queda ciego, y cuál depende de quién arranque primero. Es
-    el peor tipo de fallo: intermitente, silencioso y distinto en cada
-    arranque.
-
-    Aquí la cámara se abre una sola vez, en un hilo propio que va guardando
-    el último fotograma. Los interesados se suscriben y leen. Se abre con el
-    primero que llega y se cierra con el último que se va.
-
-    Sobre la cadencia
-    -----------------
-    Cada suscriptor declara a cuántos fotogramas por segundo necesita mirar,
-    y el hilo va al máximo pedido. El centinela mira cada tres segundos y le
-    sobra con 5 fps; los gestos pedirán 15. Capturar siempre a 30 costaría
-    un tercio de núcleo para que el centinela tire 89 de cada 90 fotogramas,
-    y ese núcleo lo quieren Whisper y EasyOCR.
-
-    De propina, esto borra un apaño: `check_presence()` hacía cinco `grab()`
-    seguidos para vaciar el búfer de la cámara, porque entre lectura y
-    lectura pasaban tres segundos y lo que salía era un fotograma viejo. Con
-    un hilo drenando de continuo, el último fotograma siempre es reciente.
-
-    Sobre `abrir`
-    -------------
-    El constructor acepta una función que devuelve el capturador. En
-    producción no se toca; en los tests se le pasa una cámara de mentira,
-    porque una suite que necesita una webcam conectada no se ejecuta en
-    ningún sitio.
-    """
+    """Dueño único de la webcam: mantiene una captura compartida para todos los consumidores."""
 
     def __init__(self, indice=0, fps_minimo=5, calentamiento=1.5, abrir=None):
         self.indice = indice
@@ -259,11 +207,10 @@ class CamaraCompartida:
 
 
 class VisionEngine:
+    _reader_roto = False
+
     def __init__(self, precargar_ocr=True, camara=None):
         self._captura_local = threading.local()
-        # La webcam ya no se abre desde aquí: la posee el bus, que la
-        # reparte entre el centinela y -a partir de la Fase 2- los gestos.
-        # Construirlo no abre nada; el dispositivo se toca al suscribirse.
         self.camara = camara or CamaraCompartida()
         self.cascade_path = str(project_root() / "haarcascade_frontalface_default.xml")
         if not os.path.exists(self.cascade_path):
@@ -272,15 +219,9 @@ class VisionEngine:
             urllib.request.urlretrieve(url, self.cascade_path)
         self.face_cascade = cv2.CascadeClassifier(self.cascade_path)
 
-        # --- Carga del córtex de lectura (EasyOCR) ---
-        # FIX #19 lo hacía en el constructor para que la primera lectura no
-        # fuera lenta. El problema: VisionEngine se construye desde el hilo
-        # principal, así que la GUI de KALIX se congelaba varios segundos al
-        # arrancar mientras se cargaban los modelos de PyTorch.
-        # Ahora se precarga IGUAL, pero en un hilo de fondo: la ventana aparece
-        # al instante y _get_reader() espera con un lock si alguien pide leer
-        # antes de que termine la carga. Se conserva el beneficio sin el bloqueo.
+        # Precarga en segundo plano para no congelar la GUI al arrancar.
         self.reader = None
+        self._reader_roto = False
         self._reader_lock = threading.Lock()
         if precargar_ocr:
             threading.Thread(target=self._cargar_reader, daemon=True).start()
@@ -288,7 +229,7 @@ class VisionEngine:
     def _cargar_reader(self):
         """Inicializa EasyOCR una sola vez, de forma segura entre hilos."""
         with self._reader_lock:
-            if self.reader is not None:
+            if self.reader is not None or self._reader_roto:
                 return self.reader
             print("[KALIX VISIÓN] Despertando el Córtex Visual de lectura (EasyOCR)...")
             try:
@@ -297,39 +238,22 @@ class VisionEngine:
                 import easyocr
 
                 self.reader = easyocr.Reader(['es', 'en'])
-                print("[KALIX VISIÓN] ✅ Córtex Visual listo.")
+                if self.reader is None:
+                    self._reader_roto = True
+                else:
+                    print("[KALIX VISIÓN] ✅ Córtex Visual listo.")
             except Exception as e:
+                self._reader_roto = True
                 print(f"[KALIX VISIÓN] ❌ No pude cargar EasyOCR: {e}")
             return self.reader
 
     def _get_reader(self):
         """Devuelve el lector OCR, esperando a que termine de cargar si hace falta."""
-        if self.reader is None:
+        if self.reader is None and not self._reader_roto:
             self._cargar_reader()
         return self.reader
 
-    # ==========================================
-    # LECTURA DE PANTALLA (OCR & MULTI-MONITOR)
-    # ==========================================
-    def listar_monitores(self):
-        """
-        Devuelve [(indice, descripcion), ...] de las pantallas conectadas.
-        El índice 0 de mss es la unión virtual de todas; las pantallas reales
-        empiezan en 1, que es el criterio que usa el resto de KALIX.
-        """
-        try:
-            with mss.mss() as sct:
-                monitores = []
-                for indice, m in enumerate(sct.monitors):
-                    if indice == 0:
-                        monitores.append((0, f"Todas las pantallas ({m['width']}x{m['height']})"))
-                    else:
-                        monitores.append((indice, f"Pantalla {indice} ({m['width']}x{m['height']})"))
-                return monitores
-        except Exception as e:
-            print(f"[ERROR VISIÓN]: No pude listar monitores: {e}")
-            return []
-
+    # Lectura de pantalla (OCR y multi-monitor)
     def capture_screen(self, screen_index=1):
         ruta = None
         try:
@@ -472,14 +396,7 @@ class VisionEngine:
         except Exception:
             return True, firma_actual
 
-    # ==========================================
-    # MODO CENTINELA (CAMERA BUS)
-    # ==========================================
-    # start_camera() y stop_camera() conservan su nombre y su firma a
-    # propósito: kalix_neural las llama en tres sitios y el Modo Centinela
-    # tiene que seguir comportándose exactamente igual que antes de la
-    # Fase 1. Lo que cambia por debajo es quién es el dueño del
-    # dispositivo, no lo que ve quien vigila.
+    # Modo Centinela (bus de cámara compartida)
     #: Nombre con el que el centinela figura en la cámara compartida.
     CONSUMIDOR_CENTINELA = "centinela"
 
@@ -492,18 +409,7 @@ class VisionEngine:
         self.camara.cancelar(self.CONSUMIDOR_CENTINELA)
 
     def check_presence(self):
-        """
-        ¿Hay alguien delante de la cámara?
-
-        La detección es la misma de siempre -escala de grises, ecualizado
-        de histograma y el cascade de rostros con los mismos parámetros-.
-        Lo único que cambió es de dónde sale el fotograma: antes se leía
-        del dispositivo aquí mismo, ahora lo sirve la cámara compartida.
-
-        Ya no hacen falta los cinco grab() de vaciado: existían porque
-        entre dos comprobaciones pasaban tres segundos y el búfer devolvía
-        una imagen vieja. El hilo del bus drena de continuo.
-        """
+        """Devuelve True si detecta un rostro en el fotograma reciente de la cámara."""
         try:
             if not self.camara.activa:
                 self.start_camera()

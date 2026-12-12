@@ -1,6 +1,6 @@
 """
-KALIX - Agente de Terminal (FASE 7.2)
-=====================================
+KALIX - Agente de Terminal
+==========================
 Ejecuta comandos de consola de Windows con una capa de seguridad por niveles.
 
 El problema que resuelve
@@ -90,16 +90,16 @@ class TerminalAgent:
 
     # Nunca, bajo ninguna circunstancia. Ni con confirmación.
     PATRONES_PROHIBIDOS = [
-        (r'\bformat\s+[a-z]:', "formatear una unidad"),
-        (r'\bdiskpart\b', "reparticionar discos"),
-        (r'\bdel\b.*[a-z]:\\\\?\s*(/[sq]\s*)*$', "borrar la raíz de una unidad"),
-        (r'\brmdir\s+/s\s+/q\s+[a-z]:\\?\s*$', "borrar la raíz de una unidad"),
-        (r'\brm\s+-rf\s+/\s*$', "borrar la raíz del sistema"),
-        (r'\bcipher\s+/w', "sobrescribir el espacio libre del disco"),
-        (r'\bvssadmin\s+delete\s+shadows', "borrar las copias de seguridad de Windows"),
-        (r'\bwbadmin\s+delete\b', "borrar las copias de seguridad de Windows"),
+        (r'\bformat(?:\.(?:com|exe))?\b[^\r\n&|;]*\s[a-z]:', "formatear una unidad"),
+        (r'\bdiskpart(?:\.exe)?\b', "reparticionar discos"),
+        (r'\b(?:del|erase)\b[^\r\n&|;]*\s[a-z]:[\\/]+(?:\*(?:\.\*)?)?(?:\s|$|[&|;])', "borrar la raíz de una unidad"),
+        (r'\b(?:rmdir|rd)\b[^\r\n&|;]*\s[a-z]:[\\/]*(?:\s|$|[&|;])', "borrar la raíz de una unidad"),
+        (r'\brm\b(?=[^\r\n&|;]*(?:-(?:rf|fr)\b|(?=-r\b).*-f\b|(?=-f\b).*-r\b))[^\r\n&|;]*\s/(?:\s|$|[&|;])', "borrar la raíz del sistema"),
+        (r'\bcipher(?:\.exe)?\b[^\r\n&|;]*/w\b', "sobrescribir el espacio libre del disco"),
+        (r'\bvssadmin(?:\.exe)?\s+delete\s+shadows', "borrar las copias de seguridad de Windows"),
+        (r'\bwbadmin(?:\.exe)?\s+delete\b', "borrar las copias de seguridad de Windows"),
         (r':\(\)\{.*\};:', "fork bomb"),
-        (r'\bshutdown\b.*\/f.*\/t\s*0', "apagado forzado inmediato sin margen"),
+        (r'\bshutdown(?:\.exe)?\b(?=[^\r\n&|;]*[/-]f\b)(?=[^\r\n&|;]*[/-]t[\s:]*0+(?!\d))', "apagado forzado inmediato sin margen"),
     ]
 
     def __init__(self, directorio_trabajo=None, nivel_seguridad="normal"):
@@ -122,10 +122,13 @@ class TerminalAgent:
             return "PROHIBIDO", "comando vacío"
 
         minusculas = texto.lower()
+        # En cmd.exe '^' escapa cualquier carácter y las comillas pueden partir tokens
+        # (ej. for^mat C:, f"or"mat C:). Desofuscamos para que nunca evadan lo PROHIBIDO.
+        desofuscado = re.sub(r'[\^"]', '', minusculas)
 
         # 1. Lo prohibido gana sobre todo lo demás
         for patron, motivo in self.PATRONES_PROHIBIDOS:
-            if re.search(patron, minusculas):
+            if re.search(patron, minusculas) or re.search(patron, desofuscado):
                 return "PROHIBIDO", motivo
 
         # 2. Encadenar comandos (&, &&, ||, |, ; o varias líneas) oculta intenciones:
@@ -134,25 +137,25 @@ class TerminalAgent:
         # con estos caracteres requieren revisión y no pasan como consulta.
         if re.search(r'[&|;\r\n]', minusculas):
             for patron, motivo in self.PATRONES_PELIGROSOS:
-                if re.search(patron, minusculas):
+                if re.search(patron, minusculas) or re.search(patron, desofuscado):
                     return "PELIGROSO", f"{motivo} (dentro de comandos encadenados)"
             return "PELIGROSO", "varios comandos encadenados"
 
         # 3. Patrones destructivos
         for patron, motivo in self.PATRONES_PELIGROSOS:
-            if re.search(patron, minusculas):
+            if re.search(patron, minusculas) or re.search(patron, desofuscado):
                 return "PELIGROSO", motivo
 
         if re.search(r'[<>^%!()]', texto):
             return "PELIGROSO", "sintaxis de shell, redirección o expansión que requiere revisión"
 
         # 4. Separar el ejecutable y sus parámetros. Los nombres simples
-        # entre comillas y la extensión .exe reciben la misma política.
+        # entre comillas y la extensión .exe/.com reciben la misma política.
         partes = re.match(r'^(?:"([^"/\\]+)"|([^\s/\\"]+))(.*)$', texto)
         if not partes:
             return "NORMAL", "comando no catalogado"
         base = (partes.group(1) or partes.group(2)).lower()
-        if base.endswith(".exe"):
+        if base.endswith((".exe", ".com")):
             base = base[:-4]
         argumentos = re.findall(r'"[^"]*"|\S+', partes.group(3))
         argumentos = [argumento.strip('"').lower() for argumento in argumentos]
@@ -319,9 +322,8 @@ class TerminalAgent:
                 text=True,
                 timeout=limite,
                 cwd=self.directorio,
-                # La consola de Windows habla cp850/cp1252, no UTF-8: sin
-                # errors="replace" un acento en la salida lanza excepción.
-                encoding="utf-8",
+                # La consola de Windows habla página OEM (cp850/cp437), no UTF-8.
+                encoding="oem" if os.name == "nt" else "utf-8",
                 errors="replace",
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
@@ -369,9 +371,6 @@ class TerminalAgent:
             return f"Directorio de trabajo: {destino}"
         except Exception as e:
             return f"No pude cambiar de directorio: {e}"
-
-    def directorio_actual(self):
-        return f"Estoy trabajando en: {self.directorio}"
 
     def ver_historial(self, ultimos=10):
         """Últimos comandos ejecutados, para auditoría."""

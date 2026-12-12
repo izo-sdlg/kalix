@@ -49,15 +49,12 @@ def llm(monkeypatch):
     return modulo
 
 
-def router_simulado(llm, disponibles=("openai", "ollama")):
+def router_simulado(llm, disponibles=("agy_cli", "ollama")):
     router = object.__new__(llm.LLMRouter)
-    router.default_provider = "openai"
+    router.default_provider = "agy_cli"
     router.ultimo_proveedor = None
+    router.ultimo_error_respaldo = ""
     router._limitados_hasta = {}
-    router._historial_openai = []
-    router.openai_key = "clave-simulada"
-    router.openai_model = "gpt-6-luna"
-    router._openai_lock = threading.RLock()
     router.ollama_url = "http://localhost.invalid:11434"
     router.ollama_model = "modelo-local"
     router.personalidad = "Texto de sistema de prueba"
@@ -134,63 +131,38 @@ def test_config_save_directo_persiste_solo_cambios_locales(tmp_path):
     assert datos.get("GUI", "opacity") == 0.8
 
 
-@pytest.mark.parametrize("contenido", [None, "", "  ", 12, ["texto"]])
-def test_openai_sin_texto_valido_prueba_respaldo(llm, monkeypatch, contenido):
-    router = router_simulado(llm)
-    respuesta = Mock(status_code=200)
-    respuesta.json.return_value = {"output": [{"type": "message", "content": [{"type": "output_text", "text": contenido}]}]}
-    monkeypatch.setattr(requests, "post", Mock(return_value=respuesta))
-    router.query_ollama = Mock(return_value="respuesta local")
-
-    assert router.generate("consulta") == "respuesta local"
-    router.query_ollama.assert_called_once_with("consulta", None)
-    assert router._historial_openai == []
-    assert router.ultimo_proveedor == "ollama"
-
-
-def test_openai_texto_valido_conserva_historial(llm, monkeypatch):
-    router = router_simulado(llm)
-    respuesta = Mock(status_code=200)
-    respuesta.json.return_value = {"output": [{"type": "message", "content": [{"type": "output_text", "text": " hola "}]}]}
-    monkeypatch.setattr(requests, "post", Mock(return_value=respuesta))
-
-    assert router.generate("consulta") == "hola"
-    assert router._historial_openai[-1] == {"role": "assistant", "content": "hola"}
-
-
 def test_ollama_json_ilegible_activa_respaldo(llm, monkeypatch):
-    router = router_simulado(llm, disponibles=("ollama", "gemini"))
+    router = router_simulado(llm, disponibles=("ollama", "agy_cli"))
     respuesta = Mock(status_code=200)
     respuesta.json.side_effect = ValueError("JSON inválido simulado")
     monkeypatch.setattr(requests, "post", Mock(return_value=respuesta))
-    router.query_gemini = Mock(return_value="respuesta de respaldo")
+    router.query_agy_chat = Mock(return_value="respuesta de respaldo")
 
     assert router.generate("consulta", provider="ollama") == "respuesta de respaldo"
-    assert router.ultimo_proveedor == "gemini"
+    assert router.ultimo_proveedor == "agy_cli"
 
 
 def test_reintento_alternativo_no_usa_modelo_del_principal(llm):
-    router = router_simulado(llm, disponibles=("gemini", "openai", "ollama"))
+    router = router_simulado(llm, disponibles=("ollama", "agy_cli"))
     llamadas = []
 
     def despachar(proveedor, consulta, modelo):
         llamadas.append((proveedor, modelo))
-        if proveedor == "gemini":
+        if proveedor == "ollama":
             raise llm.ErrorProveedor("caído", proveedor)
-        if proveedor == "openai" and llamadas.count((proveedor, None)) == 1:
+        if proveedor == "agy_cli" and llamadas.count((proveedor, None)) == 1:
             raise llm.LimiteExcedido("espera", proveedor)
         return "rescatado"
 
     router._despachar = despachar
 
-    assert router.generate("consulta", provider="gemini", model="gemini-exclusivo") == "rescatado"
-    assert llamadas == [("gemini", "gemini-exclusivo"), ("openai", None),
-                        ("openai", None)]
+    assert router.generate("consulta", provider="ollama", model="modelo-ollama") == "rescatado"
+    assert llamadas == [("ollama", "modelo-ollama"), ("agy_cli", None), ("agy_cli", None)]
     assert router._limitados_hasta == {}
 
 
 def test_reintento_principal_preserva_modelo_explicitado(llm):
-    router = router_simulado(llm, disponibles=("openai",))
+    router = router_simulado(llm, disponibles=("agy_cli",))
     modelos = []
 
     def despachar(proveedor, consulta, modelo):
@@ -204,25 +176,8 @@ def test_reintento_principal_preserva_modelo_explicitado(llm):
     assert modelos == ["modelo-elegido", "modelo-elegido"]
 
 
-@pytest.mark.parametrize("principal,alternativo", [("gemini", "openai"),
-                                                   ("openai", "gemini")])
-def test_timeout_endpoint_no_descarta_otra_nube(llm, principal, alternativo):
-    router = router_simulado(llm, disponibles=(principal, alternativo, "ollama"))
-    llamados = []
-
-    def despachar(proveedor, consulta, modelo):
-        llamados.append(proveedor)
-        if proveedor == principal:
-            raise llm.SinConexion("timeout simulado", proveedor)
-        return "respuesta alternativa"
-
-    router._despachar = despachar
-    assert router.generate("consulta", provider=principal) == "respuesta alternativa"
-    assert llamados == [principal, alternativo]
-
-
-def test_ambas_nubes_caidas_conservan_respaldo_local(llm):
-    router = router_simulado(llm, disponibles=("gemini", "openai", "ollama"))
+def test_agy_caido_conserva_respaldo_local_ollama(llm):
+    router = router_simulado(llm, disponibles=("agy_cli", "ollama"))
     llamados = []
 
     def despachar(proveedor, consulta, modelo):
@@ -232,8 +187,8 @@ def test_ambas_nubes_caidas_conservan_respaldo_local(llm):
         return "local"
 
     router._despachar = despachar
-    assert router.generate("consulta", provider="gemini") == "local"
-    assert llamados == ["gemini", "openai", "ollama"]
+    assert router.generate("consulta", provider="agy_cli") == "local"
+    assert llamados == ["agy_cli", "ollama"]
 
 
 @pytest.fixture
@@ -402,7 +357,7 @@ def test_verify_env_error_router_es_salida_fallida(monkeypatch, capsys):
 
 
 def test_verify_env_respaldo_cloud_permite_arrancar_sin_ollama(monkeypatch, capsys):
-    diagnostico_simulado(monkeypatch, activos=("openai", "ollama"))
+    diagnostico_simulado(monkeypatch, activos=("agy_cli", "ollama"))
     assert verify_env.main() == 0
     assert "ENTORNO COMPLETO Y FUNCIONAL" in capsys.readouterr().out
 
@@ -451,3 +406,207 @@ def test_rutas_explicitas_de_los_callers_se_conservan(tmp_path, monkeypatch):
     agente = GoogleAgent("creds-elegidas.json", "token-elegido.json")
     assert agente.creds_file == "creds-elegidas.json"
     assert agente.token_file == "token-elegido.json"
+
+
+def test_olvidar_tolera_negativo_infimo_de_coma_flotante(memoria):
+    memoria.collection.query.return_value = {
+        "ids": [["exacto"]],
+        "documents": [["Mi clave es azul"]],
+        "distances": [[-1e-5]],
+    }
+    exito, mensaje = memoria.olvidar("mi clave es azul")
+    assert exito is True
+    assert "Mi clave es azul" in mensaje
+    memoria.collection.delete.assert_called_once_with(ids=["exacto"])
+
+
+def test_recall_sin_conversaciones_filtra_por_hecho_en_chroma(memoria):
+    memoria.collection.count.return_value = 4
+    memoria.collection.query.return_value = {
+        "documents": [["Vivo en Lima"]],
+        "metadatas": [[{"tipo": "hecho", "fecha": "2026-10-01 10:00:00"}]],
+        "distances": [[0.1]],
+    }
+
+    texto = memoria.recall("dónde vivo", top_k=2, incluir_conversaciones=False)
+    assert "Vivo en Lima" in texto
+    assert memoria.collection.query.call_args.kwargs.get("where") == {"tipo": "hecho"}
+
+    memoria.collection.query.reset_mock()
+    memoria.recall("dónde vivo", top_k=2, incluir_conversaciones=True)
+    assert "where" not in memoria.collection.query.call_args.kwargs
+
+
+@pytest.mark.parametrize("top_k", [0, -1, -5, "invalido"])
+def test_memoria_top_k_no_positivo_no_consulta_chroma(memoria, top_k):
+    assert memoria.recall("algo", top_k=top_k) == ""
+    exito, _ = memoria.olvidar("algo", top_k=top_k)
+    assert exito is False
+    memoria.collection.query.assert_not_called()
+    memoria.collection.delete.assert_not_called()
+
+
+def test_database_cierra_conexion_incluso_si_falla_consulta_y_usa_timeout(tmp_path, monkeypatch):
+    ruta = tmp_path / "prueba_db.db"
+    db = KalixDatabase(ruta)
+    cerradas = []
+    timeouts = []
+    conectar_real = kalix_database.sqlite3.connect
+
+    class ConexionRastreada:
+        def __init__(self, real, fallar=False):
+            self._real = real
+            self._fallar = fallar
+
+        def __enter__(self):
+            self._real.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._real.__exit__(*args)
+
+        def cursor(self):
+            if self._fallar:
+                raise kalix_database.sqlite3.OperationalError("fallo simulado")
+            return self._real.cursor()
+
+        def close(self):
+            cerradas.append(True)
+            self._real.close()
+
+    def conectar_ok(path, **kwargs):
+        timeouts.append(kwargs.get("timeout"))
+        return ConexionRastreada(conectar_real(path, **kwargs), fallar=False)
+
+    monkeypatch.setattr(kalix_database.sqlite3, "connect", conectar_ok)
+    db.guardar_macro("m1", [{"tecla": "a"}])
+    assert db.cargar_macro("m1") is not None
+    assert timeouts == [10, 10]
+    assert len(cerradas) == 2
+
+    def conectar_falla(path, **kwargs):
+        return ConexionRastreada(conectar_real(path, **kwargs), fallar=True)
+
+    monkeypatch.setattr(kalix_database.sqlite3, "connect", conectar_falla)
+    with pytest.raises(kalix_database.sqlite3.OperationalError):
+        db.guardar_macro("m2", [{"tecla": "b"}])
+    assert len(cerradas) == 3
+
+
+def test_consola_preserva_modo_existente_al_activar_vt(monkeypatch):
+    import ctypes
+    import kalix_console
+
+    modos_aplicados = []
+
+    class FakeKernel32:
+        def __init__(self, handle=42, ok_get=1, modo_actual=0x0003):
+            self._handle = handle
+            self._ok_get = ok_get
+            self._modo_actual = modo_actual
+
+        def GetStdHandle(self, _n):
+            return self._handle
+
+        def GetConsoleMode(self, handle, modo_ptr):
+            assert handle == self._handle
+            if not self._ok_get:
+                return 0
+            modo_ptr._obj.value = self._modo_actual
+            return 1
+
+        def SetConsoleMode(self, handle, nuevo_modo):
+            modos_aplicados.append((handle, nuevo_modo))
+            return 1
+
+    monkeypatch.setattr(kalix_console.os, "name", "nt")
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=FakeKernel32(42, 1, 0x0003)), raising=False)
+    kalix_console.configurar_consola()
+    assert modos_aplicados == [(42, 0x0007)]
+
+    # Si GetConsoleMode falla o el handle es inválido (-1), no sobrescribe modo.
+    modos_aplicados.clear()
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=FakeKernel32(42, 0, 0x0003)), raising=False)
+    kalix_console.configurar_consola()
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=FakeKernel32(-1, 1, 0x0003)), raising=False)
+    kalix_console.configurar_consola()
+    assert modos_aplicados == []
+
+
+def test_comms_whatsapp_offline_y_parentesis_en_numero(monkeypatch):
+    gestor = CommsManager()
+    assert gestor.preparar_envio("whatsapp", "+52 (55) 1234-5678", "hola")[0] is True
+
+    # Sin internet al importar pywhatkit -> no crashea
+    import builtins
+    import_real = builtins.__import__
+
+    def importar_offline(name, *args, **kwargs):
+        if name == "pywhatkit":
+            raise RuntimeError("Sin internet (InternetException simulada)")
+        return import_real(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "pywhatkit", raising=False)
+    monkeypatch.setattr(builtins, "__import__", importar_offline)
+    resp = gestor.confirmar_envio()
+    assert "conexión" in resp.lower() or "inicializar" in resp.lower()
+
+    # Con pywhatkit disponible, limpia paréntesis y guiones
+    enviados = []
+    evento = threading.Event()
+
+    def send_fake(**kwargs):
+        enviados.append(kwargs)
+        evento.set()
+
+    monkeypatch.setattr(builtins, "__import__", import_real)
+    monkeypatch.setitem(sys.modules, "pywhatkit", SimpleNamespace(sendwhatmsg_instantly=send_fake))
+    assert gestor.preparar_envio("whatsapp", "+52 (55) 1234-5678", "hola")[0] is True
+    resp_ok = gestor.confirmar_envio()
+    assert "+525512345678" in resp_ok
+    assert evento.wait(timeout=2)
+    assert enviados[0]["phone_no"] == "+525512345678"
+
+
+def test_inventory_validaciones_like_escape_y_cierre_sqlite(tmp_path):
+    from inventory_manager import InventoryManager
+    inv = InventoryManager(str(tmp_path / "inv.db"))
+    with pytest.raises(ValueError):
+        inv.agregar_item("", 1)
+    with pytest.raises(ValueError):
+        inv.agregar_item("cables", 0)
+    with pytest.raises(ValueError):
+        inv.quitar_item("cables", -2)
+
+    assert inv.agregar_item("batería 100%", 2) == 2
+    assert inv.agregar_item("cable usb", 3) == 3
+    assert len(inv.buscar_item("%")) == 1
+    assert inv.buscar_item("%")[0][0] == "batería 100%"
+    assert inv.buscar_item("") == []
+
+
+def test_iot_recarga_clave_y_media_downloader_resiste_respuestas_vacias(tmp_path, monkeypatch):
+    import iot_controller
+    import media_downloader
+    monkeypatch.setattr(iot_controller, "data_path", lambda n: str(tmp_path / n))
+    iot = iot_controller.IoTController()
+    assert "falta configurar" in iot.control_device("luces", "on")
+    (tmp_path / "iot_secrets.json").write_text(json.dumps({"ifttt_key": "k{1}/2"}), encoding="utf-8")
+    iot.reload_devices()
+    assert iot.webhook_key == "k{1}/2"
+    urls = []
+    monkeypatch.setattr(iot_controller.requests, "get", lambda url, timeout=5: (urls.append(url) or SimpleNamespace(status_code=200)))
+    iot._send_trigger("evento {x}")
+    assert urls and "%7B1%7D" in urls[0] and "%7Bx%7D" in urls[0]
+
+    dl = media_downloader.MediaDownloader(str(tmp_path / "dl"))
+
+    class FakeYDL:
+        def __init__(self, opts): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def extract_info(self, target, download=False): return None
+
+    monkeypatch.setattr(media_downloader.yt_dlp, "YoutubeDL", FakeYDL)
+    ok, msg = dl.descargar_audio("tema inexistente")
+    assert ok is False and "No encontré" in msg

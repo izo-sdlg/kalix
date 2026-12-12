@@ -51,6 +51,8 @@ def test_despachador_solo_resume_contenido_valido(nombre, fallo):
     clase = next(n for n in arbol.body if isinstance(n, ast.ClassDef) and n.name == "NeuralThread")
     metodo = next(n for n in clase.body if isinstance(n, ast.FunctionDef) and n.name == nombre)
     entorno = dict(es_error_archivo=es_error_archivo, es_error_visual=es_error_visual,
+                   normalizar_intencion=lambda texto: texto,
+                   CanceladoPorUsuario=type("CanceladoPorUsuario", (Exception,), {}),
                    quitar_palabras=lambda texto, palabras: "notas.txt", COMANDOS_ARCHIVO=[])
     exec(compile(ast.Module(body=[metodo], type_ignores=[]), "kalix_neural.py", "exec"), entorno)
     contenido = "Este texto explica Error: medición y No detecté fallos."
@@ -61,7 +63,12 @@ def test_despachador_solo_resume_contenido_valido(nombre, fallo):
         file_reader=SimpleNamespace(extract_text=lambda _: contenido),
         vision=SimpleNamespace(read_screen=lambda _: contenido),
         brain=SimpleNamespace(generate=generar), terminal_signal=Mock(), widget_signal=Mock(),
-        _responder=Mock(), _pensando_con_ia=lambda: nullcontext(0),
+        _responder=Mock(), _pensando_con_ia=lambda *a, **kw: nullcontext(0),
+        _parsear_objetivo_archivo=lambda t, texto_original=None: ("notas.txt", None, None),
+        _resolver_ubicacion_busqueda=lambda carpeta: (None, None),
+        _obtener_carpeta_reciente=lambda incluir_fallback_archivo=False: None,
+        _resolver_pantalla_objetivo=lambda t: (1, "pantalla principal"),
+        _es_error_tipo=lambda e, cls: isinstance(e, cls),
         _turno_vigente=lambda turno: True, _excusa_de_ia=lambda error: "Fallo simulado")
 
     entorno[nombre](nucleo, "lee archivo notas.txt", "lee archivo notas.txt")
@@ -97,3 +104,12 @@ def test_lector_continuo_aplica_el_mismo_protocolo(contenido, valido):
     assert nucleo._responder.call_count == int(valido)
     if valido:
         assert contenido in nucleo._responder.call_args.args[0]
+
+
+@pytest.mark.parametrize("mensaje,esperado", [
+    ("Error: no pude leer la pantalla: fallo de EasyOCR", True),
+    ("Error: no pude leer la región: fallo de EasyOCR", True),
+    ("Error: definición de error experimental.", False),
+])
+def test_errores_dinamicos_ocr_son_detectados(mensaje, esperado):
+    assert es_error_visual(mensaje) is esperado

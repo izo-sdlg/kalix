@@ -61,7 +61,6 @@ intérprete entero-, porque una herramienta de medida con su propia copia de
 lo que mide se desincroniza y da números con aspecto de verdad.
 """
 import argparse
-import io
 import statistics
 import sys
 import time

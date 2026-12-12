@@ -417,7 +417,8 @@ def test_senal_apagado_se_conecta_al_cierre_antes_de_arrancar_neural():
                             QTimer=Mock(return_value=timer))
     for nombre in ("_update_terminal", "close_application", "show_dynamic_widget", "_actualizar_estado_gestos",
                    "_update_widget_progress", "_on_estado_de_comando", "_vigilar_voz",
-                   "_arrancar_lector_nivel", "_refrescar_chips", "_actualizar_vista_gestos"):
+                   "_arrancar_lector_nivel", "_refrescar_chips", "_actualizar_vista_gestos",
+                   "_ocultar_barra_trabajo", "_on_estado_ia", "_on_progreso_trabajo"):
         setattr(ventana, nombre, Mock())
 
     def arrancar():
@@ -432,7 +433,6 @@ def test_senal_apagado_se_conecta_al_cierre_antes_de_arrancar_neural():
 def test_cierre_ventana_corta_los_tres_motores_antes_de_cualquier_espera(fallo_freno):
     orden = []
     ventana = metodos_reales("kalix_window.py", "KalixWindow", ["_liberar_recursos"])
-    ventana._guardar_tamano_ventana = Mock()
     ventana._detener_lector_nivel = lambda: orden.append("hardware")
     motores = [Mock(grabando=True) for _ in range(3)]
     for indice, motor in enumerate(motores):

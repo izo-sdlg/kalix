@@ -2,46 +2,43 @@ import contextlib
 import os
 import re
 import sys
-import json
 import queue
 import threading
 import time
 from dataclasses import dataclass, field
-import pyautogui # <--- IMPORTANTE: Para pausar la música
+import pyautogui
 from PyQt6.QtCore import QThread, pyqtSignal
 
-# Importamos los módulos originales
 from voice_engine import VoiceEngine
-from llm_router import (CanceladoPorUsuario, CuotaOpenAI, LLMRouter,
+from llm_router import (CanceladoPorUsuario, LLMRouter,
                         LimiteExcedido, SinConexion, SinCredenciales)
 from system_controller import SystemController
 from dev_agent import DevAgent
 from file_reader import FileReader
 from vision_engine import VisionEngine
-from google_agent import GoogleAgent # <--- Agente Cloud
+from google_agent import GoogleAgent
 from iot_controller import IoTController
 from datetime import datetime
-from kalix_database import KalixDatabase # Necesario para interactuar con la DB
-from macro_engine import MacroEngine # <--- FASE 5: El Córtex Motor
-from rgb_controller import RGBController # <--- FASE 2: Control estético RGB
-from file_controller import FileController # <--- FASE 2: CRUD de archivos
-from inventory_manager import InventoryManager # <--- FASE 2: Inventario local
-from media_downloader import MediaDownloader # <--- FASE 6: Descarga de video/audio
-from file_processor import FileProcessor # <--- FASE 6: Conversión multimedia
-from autopilot_engine import AutopilotEngine # <--- FASE 6: Piloto automático (bucle de macros)
-from retroarch_controller import RetroArchController # <--- FASE 6: Puente hacia RetroArch
-from config_manager import ConfigManager # <--- FASE 6.6: Carpeta de descargas configurable
+from kalix_database import KalixDatabase
+from macro_engine import MacroEngine
+from rgb_controller import RGBController
+from file_controller import FileController
+from inventory_manager import InventoryManager
+from media_downloader import MediaDownloader
+from file_processor import FileProcessor
+from autopilot_engine import AutopilotEngine
+from retroarch_controller import RetroArchController
+from config_manager import ConfigManager
 
-# --- Módulos nuevos (Fases 3, 5 y 7) ---
-from comms_manager import CommsManager        # <--- FASE 3.4: Mensajería unificada
-from student_mode import StudentMode          # <--- FASE 3.5: Suite académica
+from comms_manager import CommsManager
+from student_mode import StudentMode
 from kalix_lectura import es_error_archivo, es_error_visual
-from task_simplifier import TaskSimplifier    # <--- FASE 5.3: Simplificación de tareas
-from terminal_agent import TerminalAgent      # <--- FASE 7.2: Consola controlada
-from native_ui import NativeUI                # <--- FASE 7.2: Control de ventanas
-from kalix_scan_ip import SecurityAuditor     # <--- FASE 7.3: Auditoría de exposición
-from kalix_heart import SystemMonitor         # <--- FASE 7.3: Reporte puntual del núcleo
-from kalix_intenciones import (Intencion, Registro, coincide_por_raices,  # FASE 8.0
+from task_simplifier import TaskSimplifier
+from terminal_agent import TerminalAgent
+from native_ui import NativeUI
+from kalix_scan_ip import SecurityAuditor
+from kalix_heart import SystemMonitor
+from kalix_intenciones import (Intencion, Registro, coincide_por_raices,
                                normalizar as normalizar_intencion)
 
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
@@ -65,8 +62,13 @@ PATRON_ENVIO_ORIGINAL = re.compile(PATRON_ENVIO.pattern, re.IGNORECASE)
 # El control de ventanas admite "de" y la contracción "del".
 # El manejador recorta primero el prefijo más largo para conservar el objetivo.
 COMANDOS_ARCHIVO = (
-    "lee el archivo", "resumen del archivo", "abre el archivo",
-    "analiza el archivo",
+    "lee el archivo", "lee el documento",
+    "resumen del archivo", "resume el archivo", "resume el documento",
+    "abre el archivo", "abre el documento",
+    "ábreme el archivo", "ábreme el documento",
+    "abrir el archivo", "abrir el documento",
+    "abre mi archivo", "abre mi documento",
+    "analiza el archivo", "analiza el documento",
 )
 
 PREFIJOS_VENTANA = {
@@ -241,11 +243,13 @@ class Comando:
 
 class NeuralThread(QThread):
     _bloqueo_confirmacion = threading.RLock()
+    _bloqueo_estado = threading.RLock()
+    _hilo_centinela = None
+    _hilo_lector_continuo = None
     terminal_signal = pyqtSignal(str)
     widget_signal = pyqtSignal(str, str, str, int)
     progress_signal = pyqtSignal(str, int)  # (título del widget, porcentaje 0-100)
-    #: (identificador, texto, estado) -- FASE 8.3, para que la GUI pueda
-    #: reflejar qué está pasando en vez de adivinarlo por el espectro.
+    #: (identificador, texto, estado) para que la GUI refleje el estado de la orden.
     comando_signal = pyqtSignal(str, str, str)
     #: Un gesto reconocido, por su id de intención. Existe porque el bucle
     #: de gestos corre en su propio hilo y los manejadores tocan la interfaz:
@@ -255,6 +259,8 @@ class NeuralThread(QThread):
     estado_gestos_signal = pyqtSignal(str)
     #: (estado, detalle) -- estado de IA para animaciones: "inactivo" | "pensando" | "trabajando"
     ia_estado_signal = pyqtSignal(str, str)
+    #: (porcentaje, detalle, categoria) -- -2 inactivo, -1 indeterminado, 0..100 porcentaje
+    trabajo_progreso_signal = pyqtSignal(int, str, str)
     tarea_resultado_signal = pyqtSignal(int, bool, str)
     apagado_signal = pyqtSignal()
 
@@ -262,55 +268,54 @@ class NeuralThread(QThread):
         super().__init__()
         self.config = ConfigManager()  # se crea primero: los demás módulos leen de él
 
-        self.voice = VoiceEngine(config=self.config)  # FASE 3: voz configurable
+        self.voice = VoiceEngine(config=self.config)
         self.voice.aviso_de_voz = self.terminal_signal.emit
-        self.voice.al_interrumpir_palabra = self.cancelar_en_curso
-        self.brain = LLMRouter(config=self.config)  # lee IA/memory_top_k
+        self.brain = LLMRouter(config=self.config)
         #: Qué cerebro de respaldo está contestando en lugar del que se
-        #: pidió, o None si responde el titular. Es lo que evita repetir
-        #: el aviso de voz en cada respuesta. Ver _aviso_de_cerebro().
+        #: pidió, o None si responde el titular. Ver _aviso_de_cerebro().
         self._cerebro_degradado = None
         self.manos = SystemController()
 
         self.dev_agent = DevAgent(
-            # Paths/scripts_folder se guardaba en el Panel de Control y no lo
-            # leía nadie: los scripts iban siempre a "kalix_scripts".
             scripts_dir=self.config.get("Paths", "scripts_folder") or "kalix_scripts",
             timeout=int(self.config.get("Automation", "script_timeout") or 15))
         self.file_reader = FileReader()
         self.vision = VisionEngine()
         self.google = GoogleAgent()
-        self.iot = IoTController() # <--- NUEVA LÍNEA: Puente al mundo físico
-        self.db = KalixDatabase() # <--- INYECTAMOS LA BASE DE DATOS
-        self.motor_macros = MacroEngine() # <--- FASE 5: Control de teclado/ratón avanzado
-        self.rgb = RGBController() # <--- FASE 2: Puente hacia OpenRGB
-        self.file_controller = FileController() # <--- FASE 2: CRUD de archivos
-        self.inventory = InventoryManager() # <--- FASE 2: Inventario local
+        self.iot = IoTController()
+        self.db = KalixDatabase()
+        self.motor_macros = MacroEngine()
+        self.rgb = RGBController()
+        self.file_controller = FileController()
+        self.inventory = InventoryManager()
         carpeta_descargas_config = self.config.get("Paths", "download_folder") or None
-        self.media_downloader = MediaDownloader(carpeta_descargas=carpeta_descargas_config) # <--- FASE 6: Descarga de video/audio
-        self.file_processor = FileProcessor() # <--- FASE 6: Conversión multimedia
+        self.media_downloader = MediaDownloader(carpeta_descargas=carpeta_descargas_config)
+        self.file_processor = FileProcessor()
         self.autopilot = AutopilotEngine(
             self.motor_macros,
             tope_seguridad=int(self.config.get("Automation", "autopilot_max_loops") or 100)
-        )  # <--- FASE 6: Piloto automático
-        self.retroarch = RetroArchController() # <--- FASE 6: Puente hacia RetroArch
+        )
+        self.retroarch = RetroArchController()
 
-        # --- Módulos nuevos ---
-        self.comms = CommsManager(google_agent=self.google)          # FASE 3.4
-        self.estudiante = StudentMode(                               # FASE 3.5
+        self.comms = CommsManager(google_agent=self.google)
+        self.estudiante = StudentMode(
             brain=self.brain, file_reader=self.file_reader, vision_engine=self.vision
         )
-        self.simplificador = TaskSimplifier(brain=self.brain, db=self.db)  # FASE 5.3
-        self.terminal = TerminalAgent(                               # FASE 7.2
+        self.simplificador = TaskSimplifier(brain=self.brain, db=self.db)
+        self.terminal = TerminalAgent(
             nivel_seguridad=self.config.get("System", "security_level") or "normal"
         )
-        self.ui_nativa = NativeUI()                                  # FASE 7.2
-        self.auditor = SecurityAuditor()                             # FASE 7.3
+        self.ui_nativa = NativeUI()
+        self.auditor = SecurityAuditor()
 
         self.running = True
         self.modo_silencio = False
-        self.centinela_activo = False # <--- Estado del Modo Centinela
-        self.lector_continuo_activo = False  # FASE 4: blind reader en bucle
+        self.centinela_activo = False
+        self.lector_continuo_activo = False
+        self._bloqueo_confirmacion = threading.RLock()
+        self._bloqueo_estado = threading.RLock()
+        self._hilo_centinela = None
+        self._hilo_lector_continuo = None
         # Control por gestos: apagado por defecto y sin construir nada. El
         # bucle se monta la primera vez que se enciende, así que si nunca se
         # usa, MediaPipe ni se importa.
@@ -327,8 +332,6 @@ class NeuralThread(QThread):
         # confirma de viva voz. Ver _pedir_confirmacion() y _confirmar().
         self._confirmacion_pendiente = None
 
-        # FASE 8.0: tabla de intenciones. Sustituye poco a poco a la cascada
-        # de condicionales; ver _construir_registro().
         self.ultima_intencion = None
         self.registro = self._construir_registro()
 
@@ -344,8 +347,7 @@ class NeuralThread(QThread):
         # error que hizo falta medir para encontrar la primera vez.
         self.voice.aviso_de_bucle = self.terminal_signal.emit
 
-        # FASE 8.3: cola de comandos. Escuchar y ejecutar dejan de ser lo
-        # mismo, así que KALIX sigue oyendo mientras responde.
+        # Cola de comandos: escuchar y ejecutar corren en hilos separados.
         self._cola = queue.Queue()
         self._comando_en_curso = None
         self._comandos_creados = 0
@@ -408,28 +410,9 @@ class NeuralThread(QThread):
         cortas = (p.strip() for p in palabras if len(p.split()) <= 2)
         return " ".join(dict.fromkeys(cortas))
 
-    # ============================================================
-    # 🗂️ REGISTRO DE INTENCIONES (FASE 8.0)
-    # ============================================================
+    # Registro de intenciones
     def _construir_registro(self):
-        """
-        La tabla de intenciones, en migración desde la cascada.
-
-        Sobre las prioridades: son el orden de ejecución del despachador
-        original, no el número de línea. No coinciden, y la diferencia
-        importa — el kill switch está escrito en la línea 839 pero se
-        ejecuta antes que las 49 ramas de _despachar_modulos_nuevos, que
-        empiezan en la 293. Se codificó así:
-
-            1000 + línea   lo que iba antes de la delegación
-            2000 + línea   las ramas de _despachar_modulos_nuevos
-            3000 + línea   el resto de procesar_comando
-
-        Mientras queden ramas sin migrar, el registro se consulta en el
-        punto exacto donde estaba la llamada a _despachar_modulos_nuevos,
-        y se migra en orden de ejecución. Así lo migrado siempre precede
-        a lo que queda, y el comportamiento no cambia por el camino.
-        """
+        """Tabla declarativa de intenciones ordenadas por prioridad."""
         registro = Registro([
             # --- Confirmación y cancelación (lo primero de todo) ---
             Intencion(
@@ -732,7 +715,7 @@ class NeuralThread(QThread):
                 handler=self._h_resume_texto,
                 modo="empieza",
                 frases=["resume", "resúmeme"],
-                excluye=["archivo"],  # "resume el archivo X" es otra intención
+                excluye=["archivo", "documento"],  # "resume el archivo/documento X" es otra intención
                 descripcion="Resume un texto o lo que hay en pantalla.",
             ),
             Intencion(
@@ -973,8 +956,12 @@ class NeuralThread(QThread):
                 id="ver_macros",
                 prioridad=3110,
                 handler=self._h_ver_macros,
-                condicion=lambda t: (coincide_por_raices(t, ["ver", "macro"])
-                                     or coincide_por_raices(t, ["macro", "tengo"])),
+                condicion=lambda t: (
+                    coincide_por_raices(normalizar_intencion(t), ["ver", "macro"])
+                    or coincide_por_raices(normalizar_intencion(t), ["macro", "tengo"])
+                    or coincide_por_raices(normalizar_intencion(t), ["mis", "macro"])
+                    or coincide_por_raices(normalizar_intencion(t), ["que", "macro"])
+                ),
                 descripcion="Lista las macros agendadas.",
             ),
             Intencion(
@@ -1003,11 +990,9 @@ class NeuralThread(QThread):
                 descripcion="Vigila con la cámara y pausa la música si te vas.",
             ),
 
-            # --- Control por gestos (FASE 2 de PLAN_GESTOS.md) ---
-            # El interruptor sí se dice en voz alta; los gestos no. Las
-            # cinco de abajo llevan solo_gesto y son inalcanzables por
-            # texto: sin eso, decir "haz clic ahí" o "para" en mitad de
-            # una frase dispararía el gesto correspondiente.
+            # --- Control por gestos ---
+            # El interruptor sí se dice en voz alta; los gestos llevan solo_gesto
+            # para evitar disparos accidentales por texto.
             Intencion(
                 id="activa_los_gestos",
                 prioridad=3141,
@@ -1057,16 +1042,37 @@ class NeuralThread(QThread):
                 id="mira_mi_pantalla",
                 prioridad=3150,
                 handler=self._h_mira_mi_pantalla,
-                frases=["mira mi pantalla", "qué hay en la pantalla", "que ves",
-                        "analiza mi pantalla"],
-                descripcion="Describe con visión IA lo que hay en pantalla.",
+                frases=[
+                    "mira mi pantalla", "mira la pantalla",
+                    "mira mi segunda pantalla", "mira la segunda pantalla",
+                    "mira mi primera pantalla", "mira la primera pantalla",
+                    "mira el segundo monitor", "mira mi segundo monitor",
+                    "mira mi otra pantalla", "mira la otra pantalla",
+                    "mira todas las pantallas", "mira ambas pantallas",
+                    "qué hay en la pantalla", "qué hay en mi pantalla",
+                    "qué hay en mi segunda pantalla", "qué hay en la segunda pantalla",
+                    "qué hay en el segundo monitor",
+                    "qué tengo en la pantalla", "qué tengo en mi pantalla",
+                    "qué tengo en mi segunda pantalla", "qué tengo en la segunda pantalla",
+                    "que ves",
+                    "analiza mi pantalla", "analiza la pantalla",
+                    "analiza mi segunda pantalla", "analiza la segunda pantalla",
+                ],
+                descripcion="Describe con visión IA lo que hay en la pantalla indicada.",
             ),
             Intencion(
                 id="lee_mi_pantalla",
                 prioridad=3160,
                 handler=self._h_lee_mi_pantalla,
-                frases=["lee mi pantalla", "lee la pantalla",
-                        "qué dice la pantalla", "extrae el texto"],
+                frases=[
+                    "lee mi pantalla", "lee la pantalla",
+                    "lee mi segunda pantalla", "lee la segunda pantalla",
+                    "lee el segundo monitor", "lee mi segundo monitor",
+                    "lee mi otra pantalla", "lee la otra pantalla",
+                    "qué dice la pantalla", "qué dice mi pantalla",
+                    "qué dice mi segunda pantalla", "qué dice la segunda pantalla",
+                    "extrae el texto",
+                ],
                 descripcion="Extrae el texto de la pantalla por OCR y lo resume.",
             ),
 
@@ -1093,7 +1099,8 @@ class NeuralThread(QThread):
                 prioridad=3190,
                 handler=self._h_busca_en_internet,
                 frases=["busca en internet", "busca en google", "búscame"],
-                excluye=["en spotify", "de spotify", "por spotify"],
+                excluye=["en spotify", "de spotify", "por spotify",
+                         "en youtube", "de youtube", "por youtube"],
                 descripcion="Busca en la web y abre los resultados.",
             ),
             Intencion(
@@ -1270,9 +1277,10 @@ class NeuralThread(QThread):
                 # Ninguna frase del corpus cambia de destino: las cinco que
                 # hay con "cierra" empiezan por ella.
                 modo="empieza",
-                frases=["cerrar", "cierra", "ciérrame", "cierro", "cierre",
+                frases=["cerrar", "cierra", "ciérrame", "ciérralo", "ciérrala",
+                        "ciérramelo", "ciérramela", "cierro", "cierre",
                         "sierra", "sierro", "mata"],
-                descripcion="Cierra un programa por su nombre.",
+                descripcion="Cierra un programa o el último archivo/programa abierto.",
             ),
             Intencion(
                 id="abrir_programa",
@@ -1390,7 +1398,7 @@ class NeuralThread(QThread):
                 "buscar", "busco", "escucha", "escuchar", "quiero ver", "quiero escuchar",
             ],
             "nueva_pestana": ["nueva pestaña", "cerrar ventana", "cierra esta ventana",
-                              "cerrar pestaña", "escritorio", "muestra el escritorio"],
+                              "cerrar pestaña", "escritorio"],
         }
         for intencion in registro:
             if not intencion.solo_gesto:
@@ -1536,8 +1544,9 @@ class NeuralThread(QThread):
         self.widget_signal.emit("Seguridad", "Auditando exposición...", "🔐", 0)
 
         def auditar():
-            reporte = self.auditor.reporte_legible("127.0.0.1")
-            resumen = self.auditor.resumen_hablado("127.0.0.1")
+            datos = self.auditor.analizar_exposicion("127.0.0.1")
+            reporte = self.auditor.reporte_legible("127.0.0.1", reporte=datos)
+            resumen = self.auditor.resumen_hablado("127.0.0.1", reporte=datos)
             self._responder(
                 f"[KALIX (Seguridad)]:\n{reporte}", resumen,
                 widget=("Seguridad", "Auditoría completada", "✅", 5000),
@@ -1860,21 +1869,20 @@ class NeuralThread(QThread):
         self._trabajo_en_turno(lambda: self.simplificador.iniciar_guia(tarea), mostrar)
 
     def _h_simplificador_en_curso(self, texto, texto_lower):
-        t = texto_lower
-        if any(f in t for f in ["siguiente paso", "siguiente", "ya lo hice",
-                                "listo el paso"]):
+        t = normalizar_intencion(texto_lower)
+        if any(f in t for f in ("siguiente paso", "siguiente", "ya lo hice",
+                                "listo el paso")):
             self._responder(f"[KALIX]: {self.simplificador.siguiente_paso()}")
-        elif any(f in t for f in ["paso anterior", "vuelve atrás", "vuelve atras",
-                                  "el anterior"]):
+        elif any(f in t for f in ("paso anterior", "vuelve atras",
+                                  "el anterior")):
             self._responder(f"[KALIX]: {self.simplificador.paso_anterior()}")
-        elif any(f in t for f in ["repite el paso", "repíteme el paso",
-                                  "repiteme el paso", "cuál era el paso"]):
+        elif any(f in t for f in ("repite el paso", "repiteme el paso",
+                                  "cual era el paso")):
             self._responder(f"[KALIX]: {self.simplificador.repetir_paso()}")
-        elif any(f in t for f in ["cómo voy", "como voy", "cuánto falta",
-                                  "cuanto falta"]):
+        elif any(f in t for f in ("como voy", "cuanto falta")):
             self._responder(f"[KALIX]: {self.simplificador.progreso()}")
-        elif any(f in t for f in ["cancela la tarea", "deja la tarea",
-                                  "termina la guía", "termina la guia"]):
+        elif any(f in t for f in ("cancela la tarea", "deja la tarea",
+                                  "termina la guia")):
             self.simplificador.finalizar()
             self._responder("[KALIX]: Guía de tarea cerrada.")
 
@@ -1882,33 +1890,62 @@ class NeuralThread(QThread):
     # Manejadores: lector continuo
     # ------------------------------------------------------------
     def _h_lectura_continua(self, texto, texto_lower):
-        if not self.lector_continuo_activo:
-            self.lector_continuo_activo = True
+        with self._bloqueo_estado:
+            if not self.lector_continuo_activo:
+                self.lector_continuo_activo = True
+                activado = True
+                hilo = getattr(self, "_hilo_lector_continuo", None)
+                if hilo is None or not hilo.is_alive():
+                    self._hilo_lector_continuo = threading.Thread(
+                        target=self._lector_continuo_worker, daemon=True)
+                    self._hilo_lector_continuo.start()
+            else:
+                self.lector_continuo_activo = False
+                activado = False
+
+        if activado:
             self._responder(
                 ">>> [LECTOR CONTINUO] 📖 Activado.",
                 "Lector continuo activado. Te leeré la pantalla cada vez que cambie.",
                 widget=("Lector Continuo", "Vigilando cambios en pantalla", "📖", 5000)
             )
-            threading.Thread(target=self._lector_continuo_worker, daemon=True).start()
         else:
-            self.lector_continuo_activo = False
             self._responder(">>> [LECTOR CONTINUO] ⏹️ Desactivado.",
                             "Lector continuo desactivado.")
 
     def _h_deten_el_lector(self, texto, texto_lower):
-        self.lector_continuo_activo = False
+        with self._bloqueo_estado:
+            self.lector_continuo_activo = False
         self._responder("[KALIX]: Lector continuo detenido.")
+
+    def _finalizar_hilo_lector_continuo(self):
+        with self._bloqueo_estado:
+            if getattr(self, "_hilo_lector_continuo", None) is threading.current_thread():
+                self._hilo_lector_continuo = None
+            if self.lector_continuo_activo and self.running:
+                self._hilo_lector_continuo = threading.Thread(
+                    target=self._lector_continuo_worker, daemon=True)
+                self._hilo_lector_continuo.start()
 
     # ------------------------------------------------------------
     # Manejadores: auto-edición y código propio
     # ------------------------------------------------------------
     def _h_analiza_tu_codigo(self, texto, texto_lower):
         objetivo = ""
-        for basura in ["analiza tu código", "analiza tu codigo",
-                       "analiza el módulo", "analiza el modulo"]:
+        for basura in ("analiza el archivo de código", "analiza el archivo de codigo",
+                       "analiza tu código", "analiza tu codigo",
+                       "analiza el módulo", "analiza el modulo"):
             if basura in texto_lower:
-                objetivo = texto_lower.split(basura, 1)[1].strip()
+                objetivo = texto_lower.split(basura, 1)[1].strip(" .,;:¿?¡!")
                 break
+        if not objetivo:
+            normal = normalizar_intencion(texto_lower)
+            for basura in ("analiza el archivo de codigo",
+                           "analiza tu codigo",
+                           "analiza el modulo"):
+                if basura in normal:
+                    objetivo = normal.split(basura, 1)[1].strip(" .,;:¿?¡!")
+                    break
 
         if not objetivo:
             self._responder(
@@ -1950,11 +1987,18 @@ class NeuralThread(QThread):
         exito, mensaje = self.brain.memory.olvidar(dato)
         self._responder(f"[KALIX]: {mensaje}")
 
+    def _limpiar_historial_completo(self):
+        limpiar_corto = getattr(self.brain, "limpiar_historial_reciente", None)
+        if callable(limpiar_corto):
+            limpiar_corto()
+        self._ultimo_contexto_agente = None
+        return self.brain.memory.limpiar_conversaciones()[1]
+
     def _h_borra_el_historial_de_conversaciones(self, texto, texto_lower):
         self._pedir_confirmacion(
             "Voy a borrar todo el historial de conversaciones (los datos que "
             "me pediste guardar se conservan)",
-            lambda: self.brain.memory.limpiar_conversaciones()[1]
+            self._limpiar_historial_completo
         )
 
     # ------------------------------------------------------------
@@ -2011,11 +2055,12 @@ class NeuralThread(QThread):
         orden = normalizar_intencion(texto_lower).strip()
         if orden.startswith("apaga "):
             respuesta = self.rgb.apagar()
-        elif orden.startswith("enciende "):
+        elif orden.startswith(("enciende ", "prende ")):
             respuesta = self.rgb.encender()
         else:
+            colores = sorted(self.rgb.COLORES.keys(), key=len, reverse=True)
             color_pedido = next(
-                (color for color in self.rgb.COLORES.keys() if color in texto_lower),
+                (color for color in colores if normalizar_intencion(color) in orden),
                 None)
             respuesta = (self.rgb.set_color(color_pedido) if color_pedido
                          else "No entendí a qué color quieres cambiar las luces.")
@@ -2048,7 +2093,15 @@ class NeuralThread(QThread):
              "inicia el piloto automático con la macro",
              "inicia el piloto automatico con la macro",
              "inicia el piloto con la macro",
-             "activa el piloto con la macro"])
+             "activa el piloto con la macro",
+             "activa el piloto automático con",
+             "activa el piloto automatico con",
+             "inicia el piloto automático con",
+             "inicia el piloto automatico con",
+             "activa el piloto automático",
+             "activa el piloto automatico",
+             "inicia el piloto automático",
+             "inicia el piloto automatico"])
 
         numeros = re.findall(r'\d+', resto)
         repeticiones = int(numeros[0]) if numeros else None
@@ -2092,8 +2145,8 @@ class NeuralThread(QThread):
     def _h_agendar_macro(self, texto, texto_lower):
         try:
             coincidencia = re.search(
-                r"agenda\w* la macro (.+?) para las (\d{1,2}:\d{2})\s*"
-                r"(am|pm|a\.m\.|p\.m\.|de la tarde|de la noche|de la mañana)?",
+                r"ag[eé]nda\w*\s+(?:(?:la|una)\s+)?macro\s+(.+?)\s+para\s+las\s+(\d{1,2}:\d{2})\s*"
+                r"(am|pm|a\.m\.|p\.m\.|de la tarde|de la noche|de la mañana|de la manana)?",
                 texto, re.IGNORECASE)
 
             if not coincidencia:
@@ -2139,7 +2192,7 @@ class NeuralThread(QThread):
         self._responder(f"[KALIX]:\n{lineas}", dictado)
 
     def _h_eliminar_macro(self, texto, texto_lower):
-        numeros = [int(s) for s in texto.split() if s.isdigit()]
+        numeros = [int(s) for s in re.findall(r'\d+', texto)]
         if not numeros:
             self._responder(
                 "[KALIX]: Por favor, indícame el ID numérico exacto de la "
@@ -2169,9 +2222,7 @@ class NeuralThread(QThread):
         except Exception as e:
             self.terminal_signal.emit(f">>> [ERROR MODO TRABAJO]: {str(e)}")
 
-    # ------------------------------------------------------------
-    # 🖐️ CONTROL POR GESTOS (PLAN_GESTOS.md, Fase 2)
-    # ------------------------------------------------------------
+    # Control por gestos
     def _h_activa_los_gestos(self, texto, texto_lower):
         """
         El interruptor. Viene apagado y hay que pedirlo a propósito.
@@ -2371,10 +2422,8 @@ class NeuralThread(QThread):
         """
         Manda la ventana activa a la otra pantalla.
 
-        Win+Shift+flecha es lo que ya hace Windows, y hace falta un atajo y
-        no un puntero: en este equipo la segunda pantalla vive en X
-        negativa (de -1920 a 0), así que arrastrar con la mano exigiría el
-        mapeo contra el escritorio virtual que está archivado en la Fase 4.
+        Win+Shift+flecha es lo que ya hace Windows: en este equipo la segunda
+        pantalla vive en X negativa (de -1920 a 0).
         """
         pyautogui.hotkey("win", "shift", "left")
         self.terminal_signal.emit(">>> [GESTOS] ✌️ ventana a la otra pantalla")
@@ -2388,17 +2437,26 @@ class NeuralThread(QThread):
         self.terminal_signal.emit(">>> [GESTOS] 👈 pestaña anterior")
 
     def _h_activa_el_centinela(self, texto, texto_lower):
-        if not self.centinela_activo:
-            self.centinela_activo = True
+        with self._bloqueo_estado:
+            if not self.centinela_activo:
+                self.centinela_activo = True
+                activado = True
+                hilo = getattr(self, "_hilo_centinela", None)
+                if hilo is None or not hilo.is_alive():
+                    self._hilo_centinela = threading.Thread(
+                        target=self._sentinel_worker, daemon=True)
+                    self._hilo_centinela.start()
+            else:
+                self.centinela_activo = False
+                activado = False
+
+        if activado:
             self._responder(
                 texto_voz="Modo centinela activado. Vigilaré tu presencia.",
                 widget=("Modo Centinela",
                         "Cámara activa. Pausaré la música si te vas.",
                         "🛡️", 5000))
-            # El hilo de vigilancia aparte, para no congelar a KALIX
-            threading.Thread(target=self._sentinel_worker, daemon=True).start()
         else:
-            self.centinela_activo = False
             self._responder(
                 texto_voz="Modo centinela desactivado.",
                 widget=("Modo Centinela", "Vigilancia desactivada.", "🛑", 5000))
@@ -2406,19 +2464,47 @@ class NeuralThread(QThread):
     # ------------------------------------------------------------
     # Manejadores: visión y lectura de pantalla
     # ------------------------------------------------------------
+    @staticmethod
+    def _resolver_pantalla_objetivo(texto_lower):
+        """Identifica qué monitor pidió el usuario (0=todas, 1=principal, 2=segunda, 3=tercera)."""
+        normal = normalizar_intencion(texto_lower)
+        if any(p in normal for p in (
+            "todas las pantallas", "ambas pantallas", "las dos pantallas",
+            "todos los monitores", "ambos monitores",
+        )):
+            return 0, "todas las pantallas"
+        if any(p in normal for p in (
+            "segunda pantalla", "pantalla 2", "pantalla dos",
+            "segundo monitor", "monitor 2", "monitor dos",
+            "otra pantalla", "otro monitor",
+        )):
+            return 2, "la segunda pantalla"
+        if any(p in normal for p in (
+            "tercera pantalla", "pantalla 3", "pantalla tres",
+            "tercer monitor", "monitor 3", "monitor tres",
+        )):
+            return 3, "la tercera pantalla"
+        if any(p in normal for p in (
+            "primera pantalla", "pantalla 1", "pantalla uno",
+            "primer monitor", "monitor 1", "monitor uno",
+            "pantalla principal",
+        )):
+            return 1, "la pantalla principal"
+        return 1, "la pantalla principal"
+
     def _h_mira_mi_pantalla(self, texto, texto_lower):
+        screen_idx, pantalla_nom = self._resolver_pantalla_objetivo(texto_lower)
         self._responder(
-            ">>> [SISTEMA] 👁️ Activando Nervio Óptico...",
+            f">>> [SISTEMA] 👁️ Activando Nervio Óptico en {pantalla_nom}...",
             "Enfocando mi visión.",
-            widget=("Visión IA", "Analizando la pantalla...", "👁️", 5000))
+            widget=("Visión IA", f"Analizando {pantalla_nom}...", "👁️", 5000))
         try:
-            ruta_imagen = self.vision.capture_screen(1)
+            ruta_imagen = self.vision.capture_screen(screen_idx)
             if ruta_imagen:
                 # Con pocas palabras la frase es el disparador, no la pregunta.
                 prompt = (texto if len(texto_lower.split()) > 4
-                          else "Describe de forma concisa qué estás viendo en "
-                               "esta imagen.")
-                with self._pensando_con_ia(modo="pensando", detalle="Analizando pantalla...") as turno:
+                          else f"Describe de forma concisa qué estás viendo en {pantalla_nom}.")
+                with self._pensando_con_ia(modo="pensando", detalle=f"Analizando {pantalla_nom}...") as turno:
                     respuesta = self.brain.query_vision(prompt=prompt,
                                                         image_path=ruta_imagen)
                 self.vision.clean_vision()
@@ -2426,7 +2512,7 @@ class NeuralThread(QThread):
                     return
                 self._responder(f"[KALIX (Visión)]: {respuesta}")
             else:
-                self._responder("[KALIX]: No pude capturar la pantalla.")
+                self._responder(f"[KALIX]: No pude capturar {pantalla_nom}.")
         except Exception as e:
             if self._es_error_tipo(e, CanceladoPorUsuario):
                 return
@@ -2434,11 +2520,7 @@ class NeuralThread(QThread):
             self._responder(texto_voz=self._excusa_de_ia(e))
 
     def _h_lee_mi_pantalla(self, texto, texto_lower):
-        screen_idx, pantalla_nom = 1, "la pantalla principal"
-        if any(p in texto_lower for p in ["pantalla 1", "pantalla uno"]):
-            screen_idx, pantalla_nom = 1, "la pantalla 1"
-        elif any(p in texto_lower for p in ["pantalla 2", "pantalla dos"]):
-            screen_idx, pantalla_nom = 2, "la pantalla 2"
+        screen_idx, pantalla_nom = self._resolver_pantalla_objetivo(texto_lower)
 
         self.terminal_signal.emit(
             f">>> [SISTEMA] 📖 Activando Córtex Visual (OCR) en {pantalla_nom}...")
@@ -2454,7 +2536,7 @@ class NeuralThread(QThread):
                 return
 
             self.terminal_signal.emit(
-                ">>> [OCR] Texto extraído. Enviando a Gemini para resumen "
+                ">>> [OCR] Texto extraído. Enviando a Antigravity para resumen "
                 "contextual...")
             prompt = (
                 "He extraído este texto de mi pantalla usando OCR. Resúmelo de "
@@ -2538,16 +2620,32 @@ class NeuralThread(QThread):
                             "No pude guardar ese dato en mi memoria.")
 
     def _h_te_acuerdas(self, texto, texto_lower):
+        cfg = getattr(self, "config", None)
+        proveedor = ((cfg.get("IA", "provider") if cfg is not None else None) or "agy_cli").lower()
+        if proveedor not in ("agy_cli", "ollama"):
+            proveedor = "agy_cli"
+        disponible = getattr(self.brain, "proveedor_disponible", None)
+        if callable(disponible) and not disponible(proveedor):
+            proveedor = "ollama"
         self.terminal_signal.emit(
-            ">>> [SISTEMA] 🧠 Consultando Hipocampo Local (Ollama)...")
+            f">>> [SISTEMA] 🧠 Consultando memoria ({proveedor})...")
         try:
-            with self._pensando_con_ia() as turno:
-                respuesta = self.brain.generate(prompt=texto, provider="ollama")
+            con_respaldo = bool(
+                cfg.get("IA", "auto_fallback") if cfg is not None else False
+            )
+            with self._pensando_con_ia(modo="pensando", detalle="Consultando memoria...") as turno:
+                respuesta = self.brain.generate(
+                    prompt=texto,
+                    provider=proveedor,
+                    con_respaldo=con_respaldo,
+                )
             if not self._turno_vigente(turno):
                 return
             self._responder(f"[KALIX]: {respuesta}")
         except Exception as e:
-            self.terminal_signal.emit(f">>> [ERROR MEMORIA LOCAL]: {str(e)}")
+            if self._es_error_tipo(e, CanceladoPorUsuario):
+                return
+            self.terminal_signal.emit(f">>> [ERROR MEMORIA]: {str(e)}")
             self._responder(texto_voz=self._excusa_de_ia(e))
 
     # ------------------------------------------------------------
@@ -2588,32 +2686,139 @@ class NeuralThread(QThread):
     @staticmethod
     def _es_peticion_agente(texto_lower):
         """
-        Detecta peticiones que implican crear archivos reales, documentos Office
-        (Word/Excel/PowerPoint) o programas ejecutables, para enviarlas a `agy`.
+        Decide cuándo enviar una orden en modo CLI directamente a Antigravity
+        (`agy_cli`) en lugar de la vía conversacional rápida (`gemini_cli`).
+
+        Antigravity se encarga de tareas con efectos reales en disco o código:
+        crear/editar documentos (Word, Excel, PowerPoint, PDF), programar juegos,
+        páginas web (HTML/CSS/JS), scripts, proyectos o ejecutar/guardar archivos.
+        Preguntas puras o explicaciones ("qué es...", "explícame...") siguen
+        yendo a Gemini CLI.
         """
-        normal = normalizar_intencion(texto_lower)
-        verbos = ("genera", "crea", "hazme", "haz ", "elabora", "arma ", "redacta y guarda",
-                  "programa ", "escribe un programa", "construye ")
-        if not any(v in normal for v in verbos):
+        normal = normalizar_intencion(texto_lower).strip()
+        if not normal:
             return False
+
+        # Preguntas o explicaciones informativas puras van a Gemini CLI,
+        # salvo que explícitamente pidan crear/guardar un archivo real.
+        prefijos_pregunta = (
+            "que es ", "quien es ", "quien fue ", "como funciona ", "como se ",
+            "explicame ", "explica ", "dime ", "cual es ", "por que ",
+            "cuando ", "donde ", "cuanto ", "traduce ",
+        )
+        pide_guardar = any(
+            k in normal for k in (
+                "guardalo", "guarda en", "en mi escritorio", "en el escritorio",
+                "en un archivo", "en word", "en pdf", "en excel", "en html",
+            )
+        )
+        if normal.startswith(prefijos_pregunta) and not pide_guardar:
+            return False
+
+        # Verbos inequívocos de programación / desarrollo: bastan por sí solos
+        # cuando van seguidos de una orden concreta (ej. "programa el juego de snake").
+        if re.search(
+            r"\b(?:programa|programame|desarrolla|desarrollame|codifica|codificame)\b",
+            normal,
+        ):
+            if not normal.startswith(("que ", "como ", "por que ", "explicame ")):
+                return True
+
+        verbos_accion = (
+            "genera", "crea", "hazme", "haz ", "elabora", "arma ",
+            "redacta y guarda", "escribe un", "escribe una", "construye",
+            "edita", "modifica", "arregla", "corrige", "refactoriza",
+            "depura", "convierte", "exporta", "guarda", "guardalo",
+            "ejecuta", "corre ", "correrlo", "correlo",
+        )
+        if not any(v in normal for v in verbos_accion):
+            return False
+
         objetivos = (
+            # Documentos y oficina
             "documento word", "archivo word", "en word", ".docx", "docx",
-            "archivo excel", "hoja de calculo", ".xlsx", "xlsx",
-            "presentacion powerpoint", ".pptx", "pptx",
-            "documento pdf", "archivo pdf", ".pdf",
-            "script en python", "programa que", "programa en python",
-            "codigo en python", "guardalo en mi escritorio", "guarda en mi escritorio",
-            "guardalo en el escritorio", "en mi escritorio", "en el escritorio",
+            "archivo excel", "en excel", "hoja de calculo", ".xlsx", "xlsx",
+            "presentacion", "powerpoint", ".pptx", "pptx", "diapositivas",
+            "documento pdf", "archivo pdf", "en pdf", ".pdf",
+            "documento", "archivo", "fichero", "carpeta", "informe en", "guion en",
+            # Código, web, juegos y datos
+            "html", ".html", "pagina web", "sitio web", "css", "javascript",
+            "python", ".py", "script", "codigo", "programa", "aplicacion", "app ",
+            "juego", "interfaz", "servidor", "api", "sql", "json", "csv",
+            "markdown", ".md", "proyecto", "repositorio", "pruebas", "tests",
+            # Ubicaciones en disco o petición de abrir/ejecutar lo creado
+            "en mi escritorio", "en el escritorio", "en descargas",
+            "en mis documentos", "en documentos", "en el workspace",
+            "y correrlo", "y correlo", "y ejecutalo", "y abrelo",
         )
         return any(obj in normal for obj in objetivos)
 
+    @staticmethod
+    def _pide_abrir_resultado_agente(texto_lower):
+        """Detecta si el usuario pidió abrir, correr, mostrar o jugar lo que cree el agente."""
+        normal = normalizar_intencion(texto_lower)
+        patrones = (
+            r"\b(?:corre|correr|correrlo|correlo|correla)\b",
+            r"\b(?:ejecuta|ejecutar|ejecutalo|ejecutarlo|ejecutala)\b",
+            r"\b(?:abre|abrir|abrelo|abrirlo|abrela|abrirmelo)\b",
+            r"\b(?:muestra|mostrar|muestramelo|muestralo|ensenamelo)\b",
+            r"\b(?:juega|jugar|jugarlo|lanzalo|lanzar)\b",
+            r"\ben\s+(?:el|mi)\s+navegador\b",
+        )
+        return any(re.search(p, normal) for p in patrones)
+
+    @staticmethod
+    def _snapshot_carpeta(directorio):
+        """Foto rápida `{ruta_abs: mtime_ns}` de los archivos de primer nivel."""
+        if not directorio or not os.path.isdir(directorio):
+            return {}
+        foto = {}
+        try:
+            for nombre in os.listdir(directorio):
+                ruta = os.path.join(directorio, nombre)
+                if os.path.isfile(ruta):
+                    try:
+                        foto[os.path.abspath(ruta)] = os.stat(ruta).st_mtime_ns
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return foto
+
+    _EXTS_AUTOABRIR = frozenset({
+        ".html", ".htm", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
+        ".pdf", ".txt", ".md", ".png", ".jpg", ".jpeg", ".webp", ".svg",
+        ".mp3", ".mp4", ".wav",
+    })
+
+    @classmethod
+    def _archivos_creados_para_abrir(cls, directorio, snapshot_previo):
+        """Devuelve archivos nuevos/modificados lanzables ordenados por prioridad."""
+        actual = cls._snapshot_carpeta(directorio)
+        nuevos = []
+        for ruta, mtime in actual.items():
+            nombre = os.path.basename(ruta)
+            if nombre.startswith(("~$", ".")):
+                continue
+            ext = os.path.splitext(nombre)[1].lower()
+            if ext not in cls._EXTS_AUTOABRIR:
+                continue
+            prev = snapshot_previo.get(ruta)
+            if prev is None or mtime > prev:
+                prioridad = 0 if ext in (".html", ".htm") else (
+                    1 if ext in (".docx", ".pdf", ".xlsx", ".pptx") else 2
+                )
+                nuevos.append((prioridad, -mtime, ruta))
+        nuevos.sort()
+        return [ruta for _, _, ruta in nuevos]
+
     def _usa_cerebro_cli_agente(self):
-        """¿Está disponible Antigravity CLI y el usuario opera en modo CLI?"""
-        proveedor = (self.config.get("IA", "provider") or "gemini_cli").lower()
-        if proveedor not in ("gemini_cli", "agy_cli"):
-            return False
+        """¿Está disponible Antigravity CLI como cerebro de KALIX?"""
         disponible = getattr(self.brain, "proveedor_disponible", None)
-        return bool(callable(disponible) and disponible("agy_cli"))
+        if not callable(disponible) or not disponible("agy_cli"):
+            return False
+        proveedor = (self.config.get("IA", "provider") or "agy_cli").lower()
+        return proveedor != "ollama"
 
     def _resumir_busqueda_web(self, consulta):
         prompt = (
@@ -2622,7 +2827,9 @@ class NeuralThread(QThread):
             "en un párrafo breve listo para ser leído en voz alta, sin Markdown ni listas."
         )
         try:
-            proveedor = self.config.get("IA", "provider") or "gemini_cli"
+            proveedor = (self.config.get("IA", "provider") or "agy_cli").lower()
+            if proveedor not in ("agy_cli", "ollama"):
+                proveedor = "agy_cli"
             with self._pensando_con_ia(modo="pensando", detalle=f"Resumiendo {consulta[:32]}") as turno:
                 respuesta = self.brain.generate(
                     prompt=prompt,
@@ -2642,22 +2849,263 @@ class NeuralThread(QThread):
             self._responder(texto_voz=self._excusa_de_ia(e))
             return False
 
-    def _ejecutar_con_agente(self, texto, texto_lower):
+    @classmethod
+    def _archivos_tocados_agente(cls, directorio, snapshot_previo):
+        """Devuelve todos los archivos creados o modificados por el agente, más nuevos primero."""
+        actual = cls._snapshot_carpeta(directorio)
+        tocados = []
+        for ruta, mtime in actual.items():
+            nombre = os.path.basename(ruta)
+            if nombre.startswith(("~$", ".")):
+                continue
+            prev = snapshot_previo.get(ruta)
+            if prev is None or mtime > prev:
+                tocados.append((-mtime, ruta))
+        tocados.sort()
+        return [ruta for _, ruta in tocados]
+
+    def _obtener_contexto_agente_reciente(self, max_edad_segundos=3600):
+        """Devuelve la última tarea reciente del agente (desde el router o caché local)."""
+        obtener = getattr(getattr(self, "brain", None), "ultimo_contexto_agente", None)
+        if callable(obtener):
+            try:
+                ctx = obtener(max_edad_segundos=max_edad_segundos)
+                if isinstance(ctx, dict) and ctx.get("peticion"):
+                    return ctx
+            except Exception:
+                pass
+        local = getattr(self, "_ultimo_contexto_agente", None)
+        if isinstance(local, dict) and local.get("peticion"):
+            ts = float(local.get("timestamp") or 0.0)
+            if max_edad_segundos is None or ts <= 0 or (time.time() - ts) <= max_edad_segundos:
+                return dict(local)
+        return None
+
+    def _es_continuacion_agente(self, texto_lower):
+        """
+        Detecta correcciones, reportes de fallo o ajustes sobre la última tarea
+        del agente aunque el usuario no repita palabras como 'html' o 'archivo'
+        (p. ej. 'corrige los fantasmas, solo el rojo se mueve', 'arréglalo').
+        """
+        ctx = self._obtener_contexto_agente_reciente()
+        if not ctx:
+            return False
+
+        normal = normalizar_intencion(texto_lower).strip(" .,;:¿?¡!")
+        if not normal:
+            return False
+
+        prefijos_info = (
+            "que es ", "quien ", "como funciona ", "explicame ", "explica ",
+            "dime ", "cual es ", "por que ", "cuando ", "donde ", "cuanto ",
+            "traduce ", "que hiciste", "que creaste", "que archivo",
+            "como se llama", "te acuerdas", "recuerdas",
+        )
+        pide_accion = bool(re.search(
+            r"\b(?:corrig\w*|arregl\w*|solucion\w*|repar\w*|modific\w*|edit\w*|"
+            r"cambi\w*|agreg\w*|anad\w*|quit\w*|mejor\w*|ajust\w*|optimiz\w*|"
+            r"actualiz\w*|revis\w*|ponle|ponme|pon\s+que|hazlo|hazla|hazle|"
+            r"haz\s+que|subele|bajale|vuelve\s+a\s+(?:hacer|programar|generar|"
+            r"crear|ejecutar|correr))\b",
+            normal,
+        ))
+        if normal.startswith(prefijos_info) and not pide_accion:
+            return False
+
+        if pide_accion:
+            return True
+
+        reporta_fallo = bool(re.search(
+            r"\b(?:tuvo\s+un\s+error|tiene\s+un\s+error|hay\s+un\s+error|"
+            r"dio\s+(?:un\s+)?error|sale\s+(?:un\s+)?error|"
+            r"tiene\s+un\s+bug|hay\s+un\s+bug|"
+            r"no\s+funciona\w*|no\s+se\s+muev\w*|no\s+se\s+ve\w*|"
+            r"no\s+carg\w*|no\s+respond\w*|no\s+and\w*|"
+            r"se\s+queda\w*\s+quiet\w*|se\s+trab\w*|se\s+congel\w*|"
+            r"se\s+romp\w*|esta\s+rot[oa]|salio\s+mal|falla\w*|"
+            r"le\s+falta\w*|te\s+falto)\b",
+            normal,
+        ))
+        if reporta_fallo:
+            return True
+
+        # Referencia explícita al archivo reciente con alguna queja/ajuste
+        for ruta in ctx.get("archivos") or ():
+            base = normalizar_intencion(os.path.splitext(os.path.basename(ruta))[0]).replace("_", " ").replace("-", " ")
+            if base and len(base) >= 3 and base in normal:
+                if any(k in normal for k in ("error", "bug", "mal", "falta", "solo ", "ahora ", "pon ", "haz ")):
+                    return True
+        return False
+
+    def _menciona_archivo_reciente(self, texto_lower, ctx):
+        if not ctx:
+            return False
+        normal = normalizar_intencion(texto_lower)
+        for ruta in ctx.get("archivos") or ():
+            nombre = normalizar_intencion(os.path.basename(ruta))
+            base = normalizar_intencion(os.path.splitext(os.path.basename(ruta))[0]).replace("_", " ").replace("-", " ")
+            if (nombre and nombre in normal) or (base and len(base) >= 3 and base in normal):
+                return True
+        return False
+
+    def _intentar_reabrir_archivo_reciente(self, texto_lower):
+        """Abre de inmediato el último archivo del agente ante 'ábrelo', 'vuelve a abrirlo', etc."""
+        normal = normalizar_intencion(texto_lower).strip(" .,;:¿?¡!")
+        if normal not in (
+            "abrelo", "abrela", "abremelo", "abremela", "abrelo de nuevo",
+            "abrelo otra vez", "vuelve a abrirlo", "vuelvelo a abrir",
+            "abre eso", "abre ese archivo", "abre el ultimo archivo",
+        ):
+            return False
+
+        candidatos = []
+        ctx = self._obtener_contexto_agente_reciente()
+        if ctx:
+            candidatos.extend(ctx.get("archivos") or [])
+        ultimo = getattr(self, "_ultimo_abierto", None)
+        if isinstance(ultimo, dict) and ultimo.get("tipo") == "archivo" and ultimo.get("ruta"):
+            candidatos.append(ultimo["ruta"])
+
+        for ruta in candidatos:
+            if ruta and os.path.isfile(ruta):
+                try:
+                    os.startfile(ruta)
+                    self._registrar_abierto("archivo", ruta=ruta)
+                    self._responder(f"[KALIX]: Abriendo '{os.path.basename(ruta)}'.")
+                    return True
+                except Exception as e:
+                    self._responder(
+                        f"[KALIX]: No pude abrir '{os.path.basename(ruta)}': {e}",
+                        "No pude abrir ese archivo.",
+                    )
+                    return False
+        return False
+
+    def _intentar_abrir_en_carpeta_reciente(self, texto, texto_lower):
+        """
+        Resuelve al instante seguimientos naturales sin repetir 'abre' justo tras abrir
+        una carpeta, ej.: 'el archivo de esa carpeta llamado fritchii' o 'ahora el archivo notas'.
+
+        Devuelve `True`/`False` si reclamó la frase, o `None` si debe seguir hacia la IA.
+        """
+        carpeta_reciente = self._obtener_carpeta_reciente(incluir_fallback_archivo=False)
+        if not carpeta_reciente:
+            return None
+        if "?" in (texto or "") or "¿" in (texto or ""):
+            return None
+
+        normal = normalizar_intencion(texto_lower).strip(" .,;:¿?¡!")
+        if not normal:
+            return None
+
+        prefijos_excluidos = (
+            "que ", "como ", "cual ", "cuales ", "por que ", "donde ",
+            "quien ", "cuanto ", "para que ", "explica", "dime ",
+            "cuentame ", "de que ", "si ",
+        )
+        if normal.startswith(prefijos_excluidos):
+            return None
+        if re.search(
+            r"\b(?:lee|leer|resume|resumen|analiza|elimina|borra|renombra|"
+            r"mueve|crea|edita|modifica|copia|guarda)\b",
+            normal,
+        ):
+            return None
+
+        menciona_carpeta_actual = bool(self._PATRON_CARPETA_ACTUAL.search(normal))
+        inicia_con_archivo = bool(
+            re.match(
+                r"^(?:ahora\s+)?(?:el|la|un|una)\s+"
+                r"(?:archivo|documento|ejecutable|exe|pdf|word|excel|imagen|texto)\b",
+                normal,
+            )
+        )
+        menciona_llamado = bool(re.search(r"\b(?:llamado|llamada|que\s+se\s+llama)\b", normal))
+
+        es_seguimiento_explicito = menciona_carpeta_actual and (inicia_con_archivo or menciona_llamado)
+        es_seguimiento_inmediato = (
+            getattr(self, "ultima_intencion", None) in ("abrir_programa", "leer_o_abrir_archivo")
+            and bool(re.match(r"^(?:ahora\s+)?(?:el|la)\s+(?:archivo|documento|ejecutable)\s+", normal))
+        )
+        if not (es_seguimiento_explicito or es_seguimiento_inmediato):
+            return None
+
+        sin_ahora = re.sub(r"^\s*ahora\s+", "", (texto or "").strip(), flags=re.IGNORECASE)
+        frase_simulada = f"abre {sin_ahora}"
+        objetivo, carpeta, extensiones = self._parsear_objetivo_archivo(
+            frase_simulada.lower(), texto_original=frase_simulada
+        )
+        if not objetivo and not extensiones:
+            return None
+
+        ubicacion_objetivo = carpeta if carpeta is not None else carpeta_reciente
+        ok, msg = self._intentar_abrir_local(
+            objetivo,
+            ubicacion=ubicacion_objetivo,
+            extensiones=extensiones,
+            tipo_explicito="archivo",
+        )
+        if ok or msg:
+            self._responder(f"[KALIX]: {msg}")
+            return ok
+        return False
+
+    def _ejecutar_con_agente(self, texto, texto_lower, continuacion=False):
         """Ejecuta una tarea real en segundo plano usando Antigravity CLI (`agy`)."""
         normal = normalizar_intencion(texto_lower)
         en_escritorio = any(k in normal for k in ("escritorio", "desktop"))
+        ctx_previo = self._obtener_contexto_agente_reciente()
+        es_continuacion = bool(continuacion) or (
+            ctx_previo is not None and (
+                self._menciona_archivo_reciente(texto_lower, ctx_previo)
+                or self._es_continuacion_agente(texto_lower)
+            )
+        )
+
         cwd = self._ruta_escritorio_real() if en_escritorio else None
+        if not cwd and es_continuacion and ctx_previo:
+            cwd_previo = ctx_previo.get("cwd") or ""
+            if cwd_previo and os.path.isdir(cwd_previo):
+                cwd = cwd_previo
+
         python_exe = sys.executable if not getattr(sys, "frozen", False) else "python"
 
+        workdir_real = cwd
+        if not workdir_real:
+            runner = getattr(self.brain, "cli_runner", None)
+            if runner is not None and callable(getattr(runner, "workspace_agy", None)):
+                try:
+                    workdir_real = runner.workspace_agy()
+                except Exception:
+                    workdir_real = None
+        snapshot_previo = self._snapshot_carpeta(workdir_real)
+        quiere_abrir = self._pide_abrir_resultado_agente(texto_lower)
+
         instrucciones_extra = [
-            f"Directorio de trabajo actual: {cwd or 'workspace dedicado de KALIX'}.",
+            f"Directorio de trabajo actual: {workdir_real or 'workspace dedicado de KALIX'}.",
             "Si necesitas crear un documento Word (.docx), usa Python con la librería python-docx "
             f"(puedes ejecutar \"{python_exe}\"), guarda el archivo directamente en el directorio actual "
             "y elimina cualquier script temporal al terminar.",
+            "Si necesitas crear una página web o juego en HTML, guárdalo como archivo .html autocontenido "
+            "directamente en el directorio actual.",
             "Si necesitas crear y ejecutar un script de Python, hazlo en el directorio actual y verifica que funcione.",
+            "NO intentes abrir navegadores, Word ni ventanas gráficas desde la terminal en segundo plano: "
+            "KALIX abrirá el archivo resultante directamente en el escritorio del usuario cuando corresponda.",
             "Al finalizar, responde en una o dos frases cortas, en texto plano sin Markdown ni asteriscos, "
-            "confirmando qué hiciste y el nombre del archivo creado si aplica.",
+            "confirmando qué creaste o corregiste y el nombre exacto del archivo.",
         ]
+        if es_continuacion and ctx_previo:
+            archivos_previos = [a for a in (ctx_previo.get("archivos") or []) if a]
+            detalle_archivos = (
+                f" Archivos involucrados: {', '.join(archivos_previos[:5])}."
+                if archivos_previos else ""
+            )
+            instrucciones_extra.insert(
+                1,
+                "CONTINUACIÓN DE TAREA RECIENTE: el usuario está corrigiendo o ajustando la tarea "
+                f"anterior ('{ctx_previo.get('peticion', '')}').{detalle_archivos} "
+                "Inspecciona y edita el archivo existente en lugar de crear uno duplicado."
+            )
         prompt_agente = f"{texto.strip()}\n\n" + "\n".join(instrucciones_extra)
 
         self._responder(
@@ -2665,12 +3113,22 @@ class NeuralThread(QThread):
             "Dame un momento, estoy trabajando en eso.",
             widget=("Agente IA", "Preparando entorno...", "🤖", 0))
 
+        progreso_actual = 10
+
         def _al_progresar(step_type, etiqueta):
+            nonlocal progreso_actual
+            progreso_actual = self._estimar_progreso_agente(step_type, progreso_actual)
             self._emitir_estado_ia("trabajando", etiqueta)
+            self._emitir_progreso_trabajo(progreso_actual, etiqueta, "agente")
             self.widget_signal.emit("Agente IA", etiqueta, "🤖", 0)
 
         try:
-            with self._pensando_con_ia(modo="trabajando", detalle="Iniciando agente...") as turno:
+            with self._pensando_con_ia(
+                modo="trabajando",
+                detalle="Iniciando agente...",
+                progreso=progreso_actual,
+                categoria="agente",
+            ) as turno:
                 respuesta = self.brain.ejecutar_tarea_agente(
                     prompt=prompt_agente,
                     cwd=cwd,
@@ -2678,8 +3136,63 @@ class NeuralThread(QThread):
                     on_progreso=_al_progresar,
                 )
             if not self._turno_vigente(turno):
+                self._emitir_progreso_trabajo(-2, "", "")
                 self.terminal_signal.emit(">>> [AGENTE IA] 🗑️ Descartado: lo cancelaste.")
                 return False
+            self._emitir_progreso_trabajo(100, "Tarea completada", "listo")
+
+            tocados = self._archivos_tocados_agente(workdir_real, snapshot_previo) if workdir_real else []
+            if not tocados and es_continuacion and ctx_previo:
+                tocados = [a for a in (ctx_previo.get("archivos") or []) if os.path.isfile(a)]
+
+            if quiere_abrir and workdir_real:
+                creados = self._archivos_creados_para_abrir(workdir_real, snapshot_previo)
+                if not creados and tocados:
+                    creados = [
+                        r for r in tocados
+                        if os.path.splitext(r)[1].lower() in self._EXTS_AUTOABRIR
+                    ]
+                if creados:
+                    archivo_principal = creados[0]
+                    try:
+                        os.startfile(archivo_principal)
+                        self._registrar_abierto("archivo", ruta=archivo_principal)
+                        self.terminal_signal.emit(
+                            f">>> [AGENTE IA] 📂 Abriendo en tu equipo: "
+                            f"{os.path.basename(archivo_principal)}"
+                        )
+                    except Exception as err_abrir:
+                        self.terminal_signal.emit(
+                            f">>> [AGENTE IA] ⚠️ No pude abrir "
+                            f"{os.path.basename(archivo_principal)}: {err_abrir}"
+                        )
+
+            self._ultimo_contexto_agente = {
+                "peticion": texto.strip(),
+                "respuesta": respuesta,
+                "cwd": workdir_real or "",
+                "archivos": list(tocados),
+                "timestamp": time.time(),
+            }
+            registrar = getattr(self.brain, "registrar_tarea_agente", None)
+            if callable(registrar):
+                try:
+                    registrar(
+                        peticion=texto.strip(),
+                        respuesta=respuesta,
+                        cwd=workdir_real,
+                        archivos=tocados,
+                    )
+                except Exception:
+                    pass
+
+            if self.config.get("IA", "save_history"):
+                threading.Thread(
+                    target=self._guardar_tarea_agente_si_permitida,
+                    args=(texto.strip(), respuesta, list(tocados), workdir_real),
+                    daemon=True,
+                ).start()
+
             self._responder(
                 f"[KALIX (Agente)]: {respuesta}",
                 widget=("Agente IA", "Tarea completada.", "✅", 5000))
@@ -2785,26 +3298,631 @@ class NeuralThread(QThread):
         self._responder(
             f"[KALIX]: {self.file_controller.mover_archivo(consulta, destino)}")
 
+    _TIPOS_ARCHIVO_VOZ = {
+        "word": (".docx", ".doc"),
+        "docx": (".docx", ".doc"),
+        "doc": (".doc", ".docx"),
+        "excel": (".xlsx", ".xls", ".csv"),
+        "xlsx": (".xlsx", ".xls"),
+        "hoja de calculo": (".xlsx", ".xls", ".csv"),
+        "powerpoint": (".pptx", ".ppt"),
+        "pptx": (".pptx", ".ppt"),
+        "presentacion": (".pptx", ".ppt"),
+        "pdf": (".pdf",),
+        "html": (".html", ".htm"),
+        "python": (".py",),
+        "script": (".py", ".bat", ".cmd", ".ps1"),
+        "texto": (".txt", ".md"),
+        "txt": (".txt",),
+        "imagen": (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"),
+        "exe": (".exe",),
+        "ejecutable": (".exe", ".msi", ".bat", ".cmd"),
+    }
+
+    _UBICACION_CARPETA_ACTUAL = "__carpeta_actual__"
+
+    _RUTA_ABS_EN_FRASE_RE = re.compile(
+        r"(?:^|\s)(?:que\s+(?:est[aá]|tengo|hay|se\s+encuentra)\s+)?"
+        r"(?:dentro\s+de|en|de|del)\s+"
+        r"(?:(?:la|mi|esta|esa)\s+(?:carpeta|directorio|folder)\s+)?"
+        r'(?:"([a-zA-Z]:[\\/][^"]+)"|\'([a-zA-Z]:[\\/][^\']+)\'|([a-zA-Z]:[\\/].+?))\s*$',
+        re.IGNORECASE,
+    )
+
+    _PATRON_CARPETA_ACTUAL = re.compile(
+        r"\b(?:(?:que\s+(?:esta|tengo|hay|se\s+encuentra)\s+)?"
+        r"(?:(?:dentro\s+de|en|de)\s+(?:esa|esta|la\s+misma)\s+(?:carpeta|directorio|folder)"
+        r"|(?:de\s+|en\s+)?ahi(?:\s+dentro)?"
+        r"|(?:de\s+)?adentro))\b"
+    )
+
+    _CARPETAS_SISTEMA_DIRECTAS = frozenset({
+        "escritorio", "desktop", "descargas", "downloads",
+        "documentos", "documents", "imagenes", "videos",
+        "musica", "workspace",
+    })
+
+    _DOMINIO_WEB_RE = re.compile(
+        r"^(?:https?://\S+|www\.\S+|"
+        r"[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?"
+        r"(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)*"
+        r"\.(?:com|org|net|edu|gov|io|dev|app|ai|es|pe|mx|co|tv|gg|me|info|xyz|ar|cl|br|uk|de|fr|jp)"
+        r"(?:/\S*)?)$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _recortar_verbo_apertura(cls, texto):
+        """Quita el verbo inicial de apertura preservando mayúsculas y rutas reales."""
+        bruto = (texto or "").strip()
+        bruto_norm = normalizar_intencion(bruto)
+        prefijos = sorted(
+            [normalizar_intencion(p) for p in COMANDOS_ARCHIVO]
+            + ["abreme", "abrir", "abre", "abro", "abra", "inicia", "iniciar"],
+            key=len,
+            reverse=True,
+        )
+        for pref in prefijos:
+            if bruto_norm == pref:
+                return ""
+            if bruto_norm.startswith(pref + " "):
+                return bruto[len(pref):].strip()
+        return bruto
+
+    @classmethod
+    def _es_url_o_dominio(cls, texto):
+        candidato = (texto or "").strip().strip('"\'.,;:¿?¡!')
+        if not candidato or " " in candidato:
+            return None
+        if not cls._DOMINIO_WEB_RE.match(candidato):
+            return None
+        if not re.match(r"^https?://", candidato, re.IGNORECASE):
+            return "https://" + candidato
+        return candidato
+
+    @classmethod
+    def _parsear_objetivo_apertura(cls, texto_lower, texto_original=None):
+        """
+        Analiza una frase de apertura natural y devuelve:
+        `(tipo_explicito, objetivo, ubicacion, extensiones)`.
+
+        Ejemplos:
+          - "abre la carpeta fichi que está en mi escritorio"
+              -> ("carpeta", "fichi", "escritorio", None)
+          - "abre fichi que está en mi escritorio"
+              -> (None, "fichi", "escritorio", None)
+          - "abre la carpeta documentos"
+              -> ("carpeta", "", "documentos", None)
+          - "abre el archivo nikola tesla que está en mi escritorio"
+              -> ("archivo", "nikola tesla", "escritorio", None)
+          - "abre el archivo de esa carpeta llamado fritchii"
+              -> ("archivo", "fritchii", "__carpeta_actual__", None)
+          - "abre el archivo fritchii en C:\\Users\\...\\Fritchii-v5.8.4"
+              -> ("archivo", "fritchii", "C:\\Users\\...\\Fritchii-v5.8.4", None)
+        """
+        bruto = (texto_original if texto_original is not None else texto_lower) or ""
+        limpio = normalizar_intencion(texto_lower)
+        tipo_explicito = None
+        bruto_sin_pref = bruto.strip()
+
+        prefijos_archivo = sorted(
+            [normalizar_intencion(p) for p in COMANDOS_ARCHIVO],
+            key=len,
+            reverse=True,
+        )
+        for pref in prefijos_archivo:
+            if limpio == pref:
+                limpio = ""
+                bruto_sin_pref = ""
+                tipo_explicito = "archivo"
+                break
+            if limpio.startswith(pref + " "):
+                limpio = limpio[len(pref):].strip()
+                bruto_sin_pref = cls._recortar_prefijo(
+                    bruto, texto_lower, COMANDOS_ARCHIVO, por_defecto=limpio
+                )
+                tipo_explicito = "archivo"
+                break
+
+        prefijos_verbo = ("ábreme", "abreme", "iniciar", "inicia", "abrir", "abre", "abro", "abra")
+        if tipo_explicito is None:
+            for pref in ("abreme", "iniciar", "inicia", "abrir", "abre", "abro", "abra"):
+                if limpio == pref:
+                    limpio = ""
+                    bruto_sin_pref = ""
+                    break
+                if limpio.startswith(pref + " "):
+                    limpio = limpio[len(pref):].strip()
+                    bruto_sin_pref = cls._recortar_prefijo(
+                        bruto, texto_lower, prefijos_verbo, por_defecto=limpio
+                    )
+                    break
+
+        # 0) Proteger rutas absolutas de Windows/UNC ANTES de retirar palabras como
+        #    "kalix" o alias de sistema como "documents" que pueden aparecer dentro de la ruta.
+        candidato_ruta = re.sub(r"^\s*(?:por\s+favor|kalix)\s+", "", bruto_sin_pref, flags=re.IGNORECASE).strip()
+        candidato_ruta = re.sub(r"\s+(?:por\s+favor|kalix)\s*$", "", candidato_ruta, flags=re.IGNORECASE).strip()
+        candidato_sin_comillas = candidato_ruta.strip('"\'.,;:¿?¡!')
+        if re.match(r"^(?:[a-zA-Z]:[\\/]|\\\\)", candidato_sin_comillas):
+            return tipo_explicito, candidato_sin_comillas, None, None
+
+        ubicacion = None
+        m_ruta_abs = cls._RUTA_ABS_EN_FRASE_RE.search(bruto_sin_pref)
+        if m_ruta_abs:
+            ubicacion_abs = (
+                m_ruta_abs.group(1) or m_ruta_abs.group(2) or m_ruta_abs.group(3) or ""
+            ).strip()
+            ubicacion_abs = re.sub(
+                r"\s+(?:por\s+favor|kalix)\s*$", "", ubicacion_abs, flags=re.IGNORECASE
+            ).strip(' "\'.,;:¿?¡!')
+            if ubicacion_abs:
+                ubicacion = ubicacion_abs
+                limpio = normalizar_intencion(bruto_sin_pref[:m_ruta_abs.start()])
+
+        limpio = re.sub(r"\b(?:por favor|kalix)\b", " ", limpio)
+        limpio = re.sub(r"\s+", " ", limpio).strip(" .,;:¿?¡!")
+
+        # Caso especial "mis fotos" -> carpeta de imágenes (distinto de la app "fotos").
+        if ubicacion is None and re.fullmatch(r"mis\s+fotos", limpio):
+            return "carpeta", "", "fotos", None
+
+        # 1) Extraer cláusula de ubicación ANTES de detectar la palabra "carpeta",
+        #    para que "... que está en la carpeta universidad" o "... de esa carpeta"
+        #    fijen la ubicación sin confundir el objetivo con una carpeta.
+        if ubicacion is None:
+            m_actual = cls._PATRON_CARPETA_ACTUAL.search(limpio)
+            if m_actual:
+                ubicacion = cls._UBICACION_CARPETA_ACTUAL
+                limpio = (limpio[:m_actual.start()] + " " + limpio[m_actual.end():]).strip()
+
+        if ubicacion is None:
+            ubicacion_conocida = None
+            patron_carpeta_conocida = re.compile(
+                r"\b(?:que\s+(?:esta|tengo|hay|se\s+encuentra)\s+)?"
+                r"(?:(?:dentro\s+de|en|del|de)\s+(?:(?:la|mi)\s+carpeta\s+(?:de\s+)?)?(?:mi|el|la|mis|los|las)?\s*)?"
+                r"(escritorio|desktop|descargas|downloads|documentos|documents|"
+                r"imagenes|fotos|videos|musica|workspace)\b"
+            )
+            m_carpeta = patron_carpeta_conocida.search(limpio)
+            if m_carpeta:
+                ubicacion_conocida = m_carpeta.group(1)
+                limpio = (limpio[:m_carpeta.start()] + " " + limpio[m_carpeta.end():]).strip()
+
+            subcarpeta = None
+            # a) Carpeta nombrada en medio de la frase antes de "llamado / que se llama":
+            #    "de la carpeta fritchii llamado fritchii", "dentro de fritchii llamado fritchii"
+            patron_carpeta_antes_nombre = re.compile(
+                r"\b(?:(?:que\s+(?:esta|tengo|hay|se\s+encuentra)\s+(?:dentro\s+de|en)\s+"
+                r"(?:(?:la|mi|una)\s+(?:carpeta|directorio|folder)\s+(?:de\s+|llamada\s+)?|(?:la|el|mi)\s+)?)|"
+                r"(?:dentro\s+de\s+(?:(?:la|mi|una)\s+(?:carpeta|directorio|folder)\s+(?:de\s+|llamada\s+)?|(?:la|el|mi)\s+)?)|"
+                r"(?:(?:en|de)\s+(?:la|mi|una)\s+(?:carpeta|directorio|folder)\s+(?:de\s+|llamada\s+)?))"
+                r"([a-z0-9_\-. ]{2,45}?)"
+                r"(?=\s+(?:llamado|llamada|titulado|titulada|que\s+se\s+llama)\b)"
+            )
+            m_antes = patron_carpeta_antes_nombre.search(limpio)
+            if m_antes:
+                subcarpeta = m_antes.group(1).strip(" .,;:¿?¡!")
+                limpio = (limpio[:m_antes.start()] + " " + limpio[m_antes.end():]).strip()
+            else:
+                # b) Carpeta nombrada al final de la frase:
+                #    "dentro de la carpeta fritchii", "dentro de fritchii",
+                #    "en la carpeta fritchii", "de la carpeta fritchii",
+                #    "que está en la carpeta universidad"
+                patron_carpeta_libre = re.compile(
+                    r"\b(?:(?:que\s+(?:esta|tengo|hay|se\s+encuentra)\s+(?:dentro\s+de|en)\s+"
+                    r"(?:(?:la|mi|una)\s+(?:carpeta|directorio|folder)\s+(?:de\s+|llamada\s+)?|(?:la|el|mi)\s+)?)|"
+                    r"(?:dentro\s+de\s+(?:(?:la|mi|una)\s+(?:carpeta|directorio|folder)\s+(?:de\s+|llamada\s+)?|(?:la|el|mi)\s+)?)|"
+                    r"(?:(?:en|de)\s+(?:la|mi|una)\s+(?:carpeta|directorio|folder)\s+(?:de\s+|llamada\s+)?))"
+                    r"([a-z0-9_\-. ]{2,45}?)\s*$"
+                )
+                m_libre = patron_carpeta_libre.search(limpio)
+                if m_libre:
+                    subcarpeta = m_libre.group(1).strip(" .,;:¿?¡!")
+                    limpio = limpio[:m_libre.start()].strip()
+                elif tipo_explicito == "archivo" and ubicacion_conocida is None:
+                    # c) Forma corta "abre el archivo fritchii en fritchii"
+                    m_en = re.search(
+                        r"^(.+?)\s+en\s+(?:(?:el|la|mi)\s+)?([a-z0-9_\-. ]{2,45})\s*$",
+                        limpio,
+                    )
+                    if m_en:
+                        cand_carpeta = m_en.group(2).strip(" .,;:¿?¡!")
+                        if cand_carpeta and cand_carpeta not in cls._TIPOS_ARCHIVO_VOZ:
+                            subcarpeta = cand_carpeta
+                            limpio = m_en.group(1).strip()
+
+            if subcarpeta and ubicacion_conocida:
+                ubicacion = (subcarpeta, ubicacion_conocida)
+            else:
+                ubicacion = subcarpeta or ubicacion_conocida
+
+        # 2) Detectar si el objetivo restante menciona explícitamente carpeta/directorio.
+        if tipo_explicito is None and re.search(r"\b(?:carpeta|directorio|folder)\b", limpio):
+            tipo_explicito = "carpeta"
+            limpio = re.sub(
+                r"\b(?:(?:el|la|mi|una|esta|esa)\s+)?(?:carpeta|directorio|folder)\b(?:\s+(?:de|del))?",
+                " ",
+                limpio,
+                count=1,
+            )
+
+        # 3) Retirar conectores residuales que ensucian el nombre real.
+        limpio = re.sub(
+            r"\b(?:llamado|llamada|titulado|titulada|que\s+se\s+llama|"
+            r"que\s+esta|que\s+tengo|que\s+hay)\b",
+            " ",
+            limpio,
+        )
+        limpio = re.sub(r"^(?:el|la|los|las|un|una|mi|mis|de|del)\s+", "", limpio).strip()
+        limpio = re.sub(r"\s+(?:que|esta|en|mi|el|la|de|del|dentro)$", "", limpio).strip()
+        limpio = re.sub(r"\s+", " ", limpio).strip(" .,;:¿?¡!")
+        if re.fullmatch(r"(?:el|la|los|las|un|una|mi|mis|de|del)", limpio):
+            limpio = ""
+
+        # 4) Detectar mención de tipo de archivo ("word", "pdf", "excel", etc.)
+        #    solo si el usuario no pidió explícitamente una carpeta.
+        extensiones = None
+        if tipo_explicito != "carpeta":
+            for tipo, exts in sorted(cls._TIPOS_ARCHIVO_VOZ.items(), key=lambda kv: len(kv[0]), reverse=True):
+                patron_tipo = re.compile(rf"(?:^|\s)(?:(?:archivo|documento)\s+)?(?:de\s+)?{re.escape(tipo)}(?:\s|$)")
+                if patron_tipo.search(limpio):
+                    extensiones = exts
+                    limpio = patron_tipo.sub(" ", limpio, count=1)
+                    limpio = re.sub(r"^(?:de|del|el|la|un|una)\s+", "", limpio).strip()
+                    limpio = re.sub(r"\s+", " ", limpio).strip(" .,;:¿?¡!")
+                    break
+
+        return tipo_explicito, limpio, ubicacion, extensiones
+
+    @classmethod
+    def _parsear_objetivo_archivo(cls, texto_lower, texto_original=None):
+        """
+        Extrae `(objetivo, carpeta, extensiones)` de órdenes naturales como:
+          - "abre el archivo word que está en mi escritorio" -> ("", "escritorio", (".docx", ".doc"))
+          - "abre el archivo nikola tesla que está en mi escritorio" -> ("nikola tesla", "escritorio", None)
+          - "abre el archivo contrato" -> ("contrato", None, None)
+        """
+        _tipo, objetivo, carpeta, extensiones = cls._parsear_objetivo_apertura(
+            texto_lower, texto_original=texto_original
+        )
+        return objetivo, carpeta, extensiones
+
+    def _buscar_archivo_seguro(self, objetivo, carpeta=None, extensiones=None):
+        """Invoca `file_reader.find_file` soportando mocks de 1 solo argumento en tests."""
+        ruta = None
+        if carpeta is not None or extensiones is not None:
+            try:
+                ruta = self.file_reader.find_file(
+                    objetivo, carpeta=carpeta, extensiones=extensiones
+                )
+            except TypeError:
+                ruta = self.file_reader.find_file(objetivo)
+        else:
+            ruta = self.file_reader.find_file(objetivo)
+        if isinstance(ruta, (str, os.PathLike)):
+            ruta_str = os.fspath(ruta)
+            return ruta_str if ruta_str else None
+        return None
+
+    def _buscar_carpeta_segura(self, objetivo, carpeta_padre=None):
+        """Invoca `file_reader.find_folder` de forma segura frente a mocks."""
+        buscador = getattr(self.file_reader, "find_folder", None)
+        if not callable(buscador):
+            return None
+        try:
+            ruta = buscador(objetivo, carpeta_padre=carpeta_padre)
+        except TypeError:
+            ruta = buscador(objetivo)
+        if isinstance(ruta, (str, os.PathLike)):
+            ruta_str = os.fspath(ruta)
+            return ruta_str if ruta_str else None
+        return None
+
+    def _ultimo_error_file_reader(self):
+        detalle = getattr(self.file_reader, "ultimo_error", "")
+        return detalle if isinstance(detalle, str) and detalle.strip() else ""
+
+    def _registrar_abierto(self, tipo, ruta=None, nombre=None):
+        """Recuerda el último archivo, carpeta o programa abierto para poder responder a 'ciérralo' o 'esa carpeta'."""
+        brain = getattr(self, "brain", None)
+        reg_local = getattr(brain, "registrar_contexto_local", None)
+        if tipo == "archivo" and ruta:
+            basename = os.path.basename(ruta)
+            base, ext = os.path.splitext(basename)
+            self._ultimo_abierto = {
+                "tipo": "archivo",
+                "ruta": ruta,
+                "nombre": basename,
+                "base": base,
+                "ext": ext.lower(),
+            }
+            if callable(reg_local):
+                try:
+                    reg_local("archivo", ruta)
+                except Exception:
+                    pass
+        elif tipo == "carpeta" and ruta:
+            nombre_carp = os.path.basename(os.path.normpath(ruta)) or ruta
+            self._ultimo_abierto = {
+                "tipo": "carpeta",
+                "ruta": ruta,
+                "nombre": nombre_carp,
+                "base": nombre_carp,
+            }
+            self._ultima_carpeta_abierta = ruta
+            if callable(reg_local):
+                try:
+                    reg_local("carpeta", ruta)
+                except Exception:
+                    pass
+        elif tipo == "programa" and nombre:
+            self._ultimo_abierto = {
+                "tipo": "programa",
+                "nombre": str(nombre).strip(),
+            }
+
+    def _obtener_carpeta_reciente(self, incluir_fallback_archivo=True):
+        """Devuelve la ruta existente de la última carpeta abierta (o carpeta del último archivo/agente)."""
+        carpeta = getattr(self, "_ultima_carpeta_abierta", None)
+        if carpeta and os.path.isdir(carpeta):
+            return carpeta
+        ultimo = getattr(self, "_ultimo_abierto", None)
+        if isinstance(ultimo, dict):
+            ruta = ultimo.get("ruta") or ""
+            if ultimo.get("tipo") == "carpeta" and ruta and os.path.isdir(ruta):
+                return ruta
+            if incluir_fallback_archivo and ultimo.get("tipo") == "archivo" and ruta:
+                padre = os.path.dirname(ruta)
+                if padre and os.path.isdir(padre):
+                    return padre
+        if incluir_fallback_archivo:
+            obtener_ctx = getattr(self, "_obtener_contexto_agente_reciente", None)
+            if callable(obtener_ctx):
+                try:
+                    ctx = obtener_ctx()
+                except Exception:
+                    ctx = None
+                if isinstance(ctx, dict):
+                    cwd = ctx.get("cwd") or ""
+                    if cwd and os.path.isdir(cwd):
+                        return cwd
+        return None
+
+    @staticmethod
+    def _etiqueta_ubicacion(ubicacion):
+        """Convierte una ubicación o ruta en una etiqueta natural para mensajes de voz/texto."""
+        if not ubicacion:
+            return ""
+        txt = str(ubicacion).strip()
+        if os.path.isabs(txt):
+            nombre = os.path.basename(os.path.normpath(txt)) or txt
+            return f" en la carpeta '{nombre}'"
+        return f" en {txt}"
+
+    def _resolver_ubicacion_busqueda(self, ubicacion):
+        """
+        Resuelve marcadores de ubicación (`__carpeta_actual__` o `(subcarpeta, padre)`).
+        Devuelve `(ubicacion_resuelta, error_si_fallo)`.
+        """
+        if ubicacion == self._UBICACION_CARPETA_ACTUAL:
+            carpeta_reciente = self._obtener_carpeta_reciente()
+            if carpeta_reciente:
+                return carpeta_reciente, None
+            return None, "No tengo ninguna carpeta abierta recientemente. Dime en qué carpeta está el archivo."
+
+        if isinstance(ubicacion, tuple) and len(ubicacion) == 2:
+            subcarpeta, padre = ubicacion
+            ruta_dir = self._buscar_carpeta_segura(subcarpeta, carpeta_padre=padre)
+            if ruta_dir:
+                return ruta_dir, None
+            detalle = self._ultimo_error_file_reader()
+            if detalle:
+                return None, detalle
+            return None, f"No encontré ninguna carpeta llamada '{subcarpeta}' en {padre}."
+
+        return ubicacion, None
+
+    def _abrir_ruta_local(self, ruta, tipo=None):
+        """Abre un archivo o carpeta local con el sistema operativo y lo registra."""
+        tipo_real = tipo or ("carpeta" if os.path.isdir(ruta) else "archivo")
+        nombre = os.path.basename(os.path.normpath(ruta)) or ruta
+        try:
+            carpeta_trabajo = (
+                os.path.dirname(ruta)
+                if tipo_real == "archivo" and os.path.isfile(ruta)
+                else None
+            )
+            if carpeta_trabajo and os.path.isdir(carpeta_trabajo):
+                try:
+                    os.startfile(ruta, cwd=carpeta_trabajo)
+                except TypeError:
+                    os.startfile(ruta)
+            else:
+                os.startfile(ruta)
+        except Exception as e:
+            verbo = "la carpeta" if tipo_real == "carpeta" else "el archivo"
+            return False, f"Encontré {verbo} '{nombre}', pero no pude abrirlo: {e}"
+        self._registrar_abierto(tipo_real, ruta=ruta)
+        if tipo_real == "carpeta":
+            return True, f"Abriendo la carpeta '{nombre}'."
+        return True, f"Abriendo '{nombre}'."
+
+    @staticmethod
+    def _puntaje_coincidencia_local(ruta, objetivo, es_carpeta=False):
+        """Devuelve 2 si el nombre coincide exactamente, 1 si coincide parcialmente."""
+        nombre = os.path.basename(os.path.normpath(ruta))
+        if not es_carpeta:
+            nombre, _ = os.path.splitext(nombre)
+        norm_ruta = " ".join(normalizar_intencion(nombre).replace("_", " ").replace("-", " ").split())
+        norm_obj = " ".join(normalizar_intencion(objetivo).replace("_", " ").replace("-", " ").split())
+        return 2 if norm_obj and norm_ruta == norm_obj else 1
+
+    def _buscar_archivo_con_contexto_reciente(self, objetivo, carpeta=None, extensiones=None):
+        """Si no se indicó carpeta explícita, prueba primero la última carpeta abierta por el usuario."""
+        if carpeta is None and (objetivo or extensiones):
+            carpeta_reciente = self._obtener_carpeta_reciente(incluir_fallback_archivo=False)
+            if carpeta_reciente:
+                ruta_reciente = self._buscar_archivo_seguro(
+                    objetivo, carpeta=carpeta_reciente, extensiones=extensiones
+                )
+                if ruta_reciente:
+                    return ruta_reciente
+        return self._buscar_archivo_seguro(objetivo, carpeta=carpeta, extensiones=extensiones)
+
+    def _intentar_abrir_local(self, objetivo, *, ubicacion=None, extensiones=None, tipo_explicito=None):
+        """Resuelve y abre una carpeta y/o archivo local según las pistas de la frase."""
+        ubicacion_resuelta, err_ubic = self._resolver_ubicacion_busqueda(ubicacion)
+        if err_ubic:
+            return False, err_ubic
+        donde = self._etiqueta_ubicacion(ubicacion_resuelta)
+
+        if tipo_explicito == "carpeta":
+            ruta_dir = self._buscar_carpeta_segura(objetivo, carpeta_padre=ubicacion_resuelta)
+            if ruta_dir:
+                return self._abrir_ruta_local(ruta_dir, tipo="carpeta")
+            detalle = self._ultimo_error_file_reader()
+            if detalle:
+                return False, detalle
+            etiqueta = objetivo or ubicacion_resuelta or "pedida"
+            return False, f"No encontré ninguna carpeta llamada '{etiqueta}'{donde if objetivo else ''}."
+
+        if tipo_explicito == "archivo" or extensiones:
+            ruta_arch = self._buscar_archivo_con_contexto_reciente(
+                objetivo, carpeta=ubicacion_resuelta, extensiones=extensiones
+            )
+            if ruta_arch:
+                return self._abrir_ruta_local(ruta_arch, tipo="archivo")
+            detalle = self._ultimo_error_file_reader()
+            if detalle:
+                return False, detalle
+            etiqueta = objetivo or "de ese tipo"
+            return False, f"No encontré ningún archivo '{etiqueta}'{donde}."
+
+        if not objetivo and not ubicacion_resuelta:
+            return False, None
+
+        ruta_dir = self._buscar_carpeta_segura(objetivo, carpeta_padre=ubicacion_resuelta)
+        err_dir = self._ultimo_error_file_reader()
+
+        ruta_arch = None
+        err_arch = ""
+        if objetivo:
+            ruta_arch = self._buscar_archivo_con_contexto_reciente(
+                objetivo, carpeta=ubicacion_resuelta
+            )
+            err_arch = self._ultimo_error_file_reader()
+
+        if ruta_dir and ruta_arch:
+            # Si el usuario acaba de abrir esta misma carpeta y pide un nombre que
+            # coincide con un archivo dentro de ella, abre el archivo en vez de reabrir la carpeta.
+            carpeta_reciente = self._obtener_carpeta_reciente(incluir_fallback_archivo=False)
+            if (
+                carpeta_reciente
+                and os.path.normcase(os.path.abspath(ruta_dir))
+                == os.path.normcase(os.path.abspath(carpeta_reciente))
+                and os.path.normcase(os.path.abspath(ruta_arch)).startswith(
+                    os.path.normcase(os.path.abspath(ruta_dir)) + os.sep
+                )
+            ):
+                return self._abrir_ruta_local(ruta_arch, tipo="archivo")
+            p_dir = self._puntaje_coincidencia_local(ruta_dir, objetivo, es_carpeta=True)
+            p_arch = self._puntaje_coincidencia_local(ruta_arch, objetivo, es_carpeta=False)
+            if p_dir >= p_arch:
+                return self._abrir_ruta_local(ruta_dir, tipo="carpeta")
+            return self._abrir_ruta_local(ruta_arch, tipo="archivo")
+        if ruta_dir:
+            return self._abrir_ruta_local(ruta_dir, tipo="carpeta")
+        if ruta_arch:
+            return self._abrir_ruta_local(ruta_arch, tipo="archivo")
+
+        if err_dir:
+            return False, err_dir
+        if err_arch:
+            return False, err_arch
+        if ubicacion_resuelta:
+            return False, f"No encontré ninguna carpeta ni archivo llamado '{objetivo}'{donde}."
+        return False, None
+
     def _h_leer_o_abrir_archivo(self, texto, texto_lower):
-        abrir = "abre" in texto_lower
-        objetivo = quitar_palabras(
-            texto_lower,
-            list(COMANDOS_ARCHIVO) + ["llamado", "descargas", "documentos",
-                                      "escritorio", "por favor", "kalix"])
-        if not objetivo:
+        normal = normalizar_intencion(texto_lower)
+        abrir = any(v in normal for v in ("abre", "abreme", "abrir"))
+        objetivo, carpeta, extensiones = self._parsear_objetivo_archivo(
+            texto_lower, texto_original=texto
+        )
+        if not objetivo and not extensiones:
+            return False
+
+        carpeta_resuelta, err_ubic = self._resolver_ubicacion_busqueda(carpeta)
+        if err_ubic:
+            self._responder(f"[KALIX]: {err_ubic}")
             return False
 
         if abrir:
-            ruta = self.file_reader.find_file(objetivo)
+            if objetivo and os.path.isabs(objetivo) and os.path.isfile(objetivo):
+                ok, msg = self._abrir_ruta_local(objetivo, tipo="archivo")
+                self._responder(f"[KALIX]: {msg}")
+                return ok
+
+            ruta = self._buscar_archivo_con_contexto_reciente(
+                objetivo, carpeta=carpeta_resuelta, extensiones=extensiones
+            )
+            # Respaldo seguro para "abre el archivo notas en español" si "español" no es una carpeta real.
+            if (
+                not ruta
+                and isinstance(carpeta, str)
+                and carpeta != self._UBICACION_CARPETA_ACTUAL
+                and not os.path.isabs(carpeta)
+                and not re.search(r"\b(?:carpeta|directorio|folder|dentro\s+de)\b", normal)
+                and str(getattr(self.file_reader, "ultimo_error", "")).startswith(
+                    "No encontré ninguna carpeta llamada"
+                )
+            ):
+                consulta_compuesta = f"{objetivo} en {carpeta}".strip()
+                ruta = self._buscar_archivo_con_contexto_reciente(
+                    consulta_compuesta, carpeta=None, extensiones=extensiones
+                )
+                if ruta:
+                    carpeta_resuelta = None
+
             if ruta:
-                os.startfile(ruta)
-                return True
+                ok, msg = self._abrir_ruta_local(ruta, tipo="archivo")
+                self._responder(f"[KALIX]: {msg}")
+                return ok
+
+            detalle = getattr(self.file_reader, "ultimo_error", "")
+            if detalle:
+                self._responder(f"[KALIX]: {detalle}")
             else:
-                self._responder(f"[KALIX]: No encontré ningún archivo "
-                                f"llamado '{objetivo}'.")
+                etiqueta = objetivo or "de ese tipo"
+                donde = self._etiqueta_ubicacion(carpeta_resuelta)
+                self._responder(
+                    f"[KALIX]: No encontré ningún archivo '{etiqueta}'{donde}."
+                )
             return False
 
-        contenido = self.file_reader.extract_text(objetivo)
+        consulta_lectura = objetivo
+        if not consulta_lectura and extensiones:
+            ruta_encontrada = self._buscar_archivo_con_contexto_reciente(
+                "", carpeta=carpeta_resuelta, extensiones=extensiones
+            )
+            if ruta_encontrada:
+                consulta_lectura = ruta_encontrada
+        elif carpeta_resuelta or extensiones:
+            ruta_encontrada = self._buscar_archivo_con_contexto_reciente(
+                objetivo, carpeta=carpeta_resuelta, extensiones=extensiones
+            )
+            if ruta_encontrada:
+                consulta_lectura = ruta_encontrada
+        else:
+            carpeta_reciente = self._obtener_carpeta_reciente(incluir_fallback_archivo=False)
+            if carpeta_reciente:
+                ruta_encontrada = self._buscar_archivo_seguro(
+                    objetivo, carpeta=carpeta_reciente
+                )
+                if ruta_encontrada:
+                    consulta_lectura = ruta_encontrada
+
+        contenido = self.file_reader.extract_text(consulta_lectura or objetivo)
         if es_error_archivo(contenido):
             self._responder(f"[KALIX]: {contenido}",
                             "No pude leer ese archivo.")
@@ -2813,6 +3931,7 @@ class NeuralThread(QThread):
         # provider=None: se usa el que tenga puesto el usuario. Forzar Ollama
         # aquí dejaba la función muerta en cualquier equipo sin Ollama
         # levantado, aunque Gemini estuviera perfectamente configurado.
+        turno = getattr(self, "_turno", 0)
         try:
             with self._pensando_con_ia() as turno:
                 respuesta = self.brain.generate(prompt=f"Resume:\n{contenido}")
@@ -2836,6 +3955,9 @@ class NeuralThread(QThread):
         numeros = re.findall(r'\d+', resto)
         cantidad = int(numeros[0]) if numeros else 1
         nombre = re.sub(r'\d+', '', resto).strip()
+        if not nombre or cantidad <= 0:
+            self._responder("[KALIX]: No entendí qué objeto o qué cantidad quieres agregar al inventario.")
+            return
         total = self.inventory.agregar_item(nombre, cantidad)
         self._responder(
             f"[KALIX]: Añadidos {cantidad} de '{nombre}' al inventario. "
@@ -2949,13 +4071,139 @@ class NeuralThread(QThread):
             atajo = "mostrar escritorio"
         self.terminal_signal.emit(f"[KALIX]: {self.manos.ejecutar_atajo(atajo)}")
 
+    _EXT_A_APP_CIERRE = {
+        ".docx": "word",
+        ".doc": "word",
+        ".xlsx": "excel",
+        ".xls": "excel",
+        ".pptx": "powerpoint",
+        ".ppt": "powerpoint",
+        ".txt": "bloc de notas",
+        ".log": "bloc de notas",
+    }
+
+    def _cerrar_ultimo_abierto(self):
+        """Cierra limpiamente el último archivo o programa que abrió KALIX."""
+        ultimo = getattr(self, "_ultimo_abierto", None)
+        if not ultimo:
+            self._responder("[KALIX]: No tengo registrado ningún archivo o programa recién abierto.")
+            return False
+
+        if ultimo.get("tipo") == "archivo":
+            nombre = ultimo.get("nombre", "")
+            base = ultimo.get("base", "")
+            ext = ultimo.get("ext", "")
+            ui = getattr(self, "ui_nativa", None)
+
+            # Archivos HTML abiertos en una pestaña del navegador: cerrar solo la pestaña
+            # en vez de matar todo el navegador del usuario.
+            if ext in (".html", ".htm"):
+                if ui is not None and callable(getattr(ui, "enfocar_ventana", None)):
+                    res_foco = str(ui.enfocar_ventana(base) or "")
+                    if not res_foco.startswith("No encontré"):
+                        self.manos.ejecutar_atajo("cerrar pestaña")
+                        self._ultimo_abierto = None
+                        self._responder(f"[KALIX]: Cerrando '{nombre}'.")
+                        return True
+                self.manos.ejecutar_atajo("cerrar pestaña")
+                self._ultimo_abierto = None
+                self._responder(f"[KALIX]: Cerrando la pestaña de '{nombre}'.")
+                return True
+
+            # Documentos/archivos de escritorio: enviar WM_CLOSE directo a su ventana
+            # para cierre ordenado (así Word/Excel limpian su archivo oculto ~$*).
+            if ui is not None and base and callable(getattr(ui, "cerrar_ventana", None)):
+                res_win = str(ui.cerrar_ventana(base) or "")
+                if res_win.startswith("Cerrando"):
+                    self._ultimo_abierto = None
+                    self._responder(f"[KALIX]: {res_win}")
+                    return True
+
+            # Respaldo: cierre ordenado por nombre de aplicación asociada a la extensión.
+            app = self._EXT_A_APP_CIERRE.get(ext)
+            if app:
+                res_app = self.manos.cerrar_programa(app)
+                self._ultimo_abierto = None
+                self._responder(f"[KALIX]: {res_app}")
+                return not str(res_app).startswith(("No encontré", "Error"))
+
+            self._responder(f"[KALIX]: No encontré la ventana abierta de '{nombre}'.")
+            return False
+
+        if ultimo.get("tipo") == "carpeta":
+            nombre = ultimo.get("nombre", "")
+            ruta_cerrada = ultimo.get("ruta", "")
+            ui = getattr(self, "ui_nativa", None)
+            if ui is not None and nombre and callable(getattr(ui, "cerrar_ventana", None)):
+                res_win = str(ui.cerrar_ventana(nombre) or "")
+                if res_win.startswith("Cerrando"):
+                    self._ultimo_abierto = None
+                    if (
+                        ruta_cerrada
+                        and getattr(self, "_ultima_carpeta_abierta", None) == ruta_cerrada
+                    ):
+                        self._ultima_carpeta_abierta = None
+                        brain = getattr(self, "brain", None)
+                        limpiar_local = getattr(brain, "limpiar_carpeta_local", None)
+                        if callable(limpiar_local):
+                            try:
+                                limpiar_local(ruta_cerrada)
+                            except Exception:
+                                pass
+                    self._responder(f"[KALIX]: {res_win}")
+                    return True
+            self._responder(f"[KALIX]: No encontré la ventana abierta de la carpeta '{nombre}'.")
+            return False
+
+        nombre_prog = ultimo.get("nombre", "")
+        if nombre_prog:
+            res_prog = self.manos.cerrar_programa(nombre_prog)
+            self._ultimo_abierto = None
+            self._responder(f"[KALIX]: {res_prog}")
+            return not str(res_prog).startswith(("No encontré", "Error"))
+        return False
+
     def _h_cerrar_programa(self, texto, texto_lower):
+        normal = normalizar_intencion(texto_lower).strip(" .,;:¿?¡!")
+        # Referencia directa al último archivo, carpeta o programa recién abierto: "ciérralo", "cierra eso", etc.
+        if normal in (
+            "cierralo", "cierrala", "cierramelo", "cierramela",
+            "cierra eso", "cierra ese archivo", "cierra el archivo",
+            "cierra ese documento", "cierra el documento",
+            "cierra esa carpeta", "cierra la carpeta",
+            "cerrar eso", "cerrar ese archivo", "cerrar el archivo",
+            "cerrar esa carpeta", "cerrar la carpeta",
+        ):
+            return self._cerrar_ultimo_abierto()
+
+        # Cierre explícito de un archivo o carpeta por nombre: "cierra el archivo X", "cierra la carpeta fichi"
+        m_arch = re.match(
+            r"^(?:cierra|cerrar|cierrame)\s+(?:el\s+|la\s+|ese\s+|esa\s+)?(?:archivo|documento|carpeta|directorio)\s+(.+)$",
+            normal,
+        )
+        if m_arch:
+            objetivo_arch = m_arch.group(1).strip(" .,;:¿?¡!")
+            ui = getattr(self, "ui_nativa", None)
+            if objetivo_arch and ui is not None and callable(getattr(ui, "cerrar_ventana", None)):
+                res_win = str(ui.cerrar_ventana(objetivo_arch) or "")
+                if res_win.startswith("Cerrando"):
+                    self._responder(f"[KALIX]: {res_win}")
+                    return True
+
         programa = quitar_palabras(
-            texto_lower, ["cerrar", "cierra", "ciérrame", "cierrame", "cierro",
+            texto_lower, ["cerrar", "cierra", "ciérrame", "cierrame", "ciérralo", "cierralo",
+                          "ciérrala", "cierrala", "ciérramelo", "cierramelo",
+                          "ciérramela", "cierramela", "cierro",
                           "cierre", "sierra", "sierro", "mata", "el", "la", "los", "las"])
         if programa:
-            self.terminal_signal.emit(
-                f"[KALIX]: {self.manos.cerrar_programa(programa)}")
+            res = self.manos.cerrar_programa(programa)
+            if str(res).startswith("No encontré"):
+                ui = getattr(self, "ui_nativa", None)
+                if ui is not None and callable(getattr(ui, "cerrar_ventana", None)):
+                    res_win = str(ui.cerrar_ventana(programa) or "")
+                    if res_win.startswith("Cerrando"):
+                        res = res_win
+            self.terminal_signal.emit(f"[KALIX]: {res}")
 
     def _h_abrir_programa(self, texto, texto_lower):
         programa = quitar_palabras(
@@ -2964,18 +4212,96 @@ class NeuralThread(QThread):
         if not programa:
             return False
 
-        # abrir_url() en vez de os.system("start ..."): abre en el navegador
-        # predeterminado del usuario y no lanza una consola de por medio.
-        if "youtube" in programa:
-            respuesta = self.manos.abrir_url("https://www.youtube.com")
-        elif "google" in programa:
-            respuesta = self.manos.abrir_url("https://www.google.com")
-        else:
-            respuesta = self.manos.abrir_programa(programa)
+        # 1) Ruta literal existente en el equipo (archivo o carpeta), preservando mayúsculas.
+        crudo = self._recortar_verbo_apertura(texto)
+        ruta_literal = os.path.expanduser(crudo.strip().strip('"\''))
+        if ruta_literal and os.path.isabs(ruta_literal) and os.path.exists(ruta_literal):
+            ok, msg = self._abrir_ruta_local(ruta_literal)
+            self._responder(f"[KALIX]: {msg}")
+            return ok
 
+        tipo_explicito, objetivo, ubicacion, extensiones = self._parsear_objetivo_apertura(
+            texto_lower, texto_original=texto
+        )
+
+        # 2) URLs explícitas o atajos web conocidos (solo si no piden carpeta/ubicación local).
+        if tipo_explicito != "carpeta" and ubicacion is None:
+            prog_norm = normalizar_intencion(programa).strip(" .,;:¿?¡!")
+            if prog_norm in ("youtube", "youtube.com", "www.youtube.com"):
+                respuesta = self.manos.abrir_url("https://www.youtube.com")
+                exito = not str(respuesta).startswith(("No encontré", "No pude", "[Error del Sistema]:",
+                                                       "Error al abrir la URL:"))
+                if exito:
+                    self._registrar_abierto("programa", nombre=programa)
+                self._responder(f"[KALIX]: {respuesta}")
+                return exito
+            if prog_norm in ("google", "google.com", "www.google.com",
+                             "buscador de google", "buscador google"):
+                respuesta = self.manos.abrir_url("https://www.google.com")
+                exito = not str(respuesta).startswith(("No encontré", "No pude", "[Error del Sistema]:",
+                                                       "Error al abrir la URL:"))
+                if exito:
+                    self._registrar_abierto("programa", nombre=programa)
+                self._responder(f"[KALIX]: {respuesta}")
+                return exito
+            url_directa = self._es_url_o_dominio(crudo)
+            if url_directa:
+                respuesta = self.manos.abrir_url(url_directa)
+                exito = not str(respuesta).startswith(("No encontré", "No pude", "[Error del Sistema]:",
+                                                       "Error al abrir la URL:"))
+                if exito:
+                    self._registrar_abierto("programa", nombre=url_directa)
+                self._responder(f"[KALIX]: {respuesta}")
+                return exito
+
+        # 3) Petición explícita de carpeta ("abre la carpeta fichi que está en mi escritorio",
+        #    "abre la carpeta proyectos", "abre mis fotos", etc.).
+        if tipo_explicito == "carpeta":
+            ok, msg = self._intentar_abrir_local(
+                objetivo, ubicacion=ubicacion, tipo_explicito="carpeta"
+            )
+            self._responder(f"[KALIX]: {msg}")
+            return ok
+
+        # 4) Alias de carpeta del usuario sin ambigüedad ("abre documentos", "abre mi escritorio",
+        #    "abre descargas", "abre imágenes", "abre videos", "abre música").
+        if not objetivo and not extensiones and ubicacion in self._CARPETAS_SISTEMA_DIRECTAS:
+            ok, msg = self._intentar_abrir_local(
+                "", ubicacion=ubicacion, tipo_explicito="carpeta"
+            )
+            self._responder(f"[KALIX]: {msg}")
+            return ok
+
+        # 5) Petición con ubicación local explícita y objetivo/tipo ("abre fichi que está
+        #    en mi escritorio", "abre nikola tesla que está en mi escritorio",
+        #    "abre el word que está en mi escritorio").
+        if ubicacion is not None and (objetivo or extensiones):
+            ok, msg = self._intentar_abrir_local(
+                objetivo, ubicacion=ubicacion, extensiones=extensiones, tipo_explicito=tipo_explicito
+            )
+            if ok or msg:
+                self._responder(f"[KALIX]: {msg}")
+                return ok
+
+        # 6) Genérico: primero intentar aplicación del sistema; si no existe, buscar
+        #    archivo o carpeta local coincidente.
+        respuesta = self.manos.abrir_programa(programa)
+        if str(respuesta).startswith("No encontré"):
+            ok_local, msg_local = self._intentar_abrir_local(
+                objetivo if (objetivo or extensiones) else programa,
+                ubicacion=ubicacion,
+                extensiones=extensiones,
+            )
+            if ok_local or msg_local:
+                self._responder(f"[KALIX]: {msg_local}")
+                return ok_local
+
+        exito = not str(respuesta).startswith(("No encontré", "No pude", "[Error del Sistema]:",
+                                               "Error al abrir la URL:"))
+        if exito:
+            self._registrar_abierto("programa", nombre=programa)
         self._responder(f"[KALIX]: {respuesta}")
-        return not str(respuesta).startswith(("No encontré", "No pude", "[Error del Sistema]:",
-                                             "Error al abrir la URL:"))
+        return exito
 
     # ------------------------------------------------------------
     # Manejadores: descargas
@@ -3033,13 +4359,22 @@ class NeuralThread(QThread):
             "Iniciando descarga del video, esto puede tardar.",
             widget=("Descarga", f"Descargando video: {consulta}...", "⬇️", 0))
 
+        def _al_progresar_video(pct):
+            self.progress_signal.emit("Descarga", pct)
+            self._emitir_progreso_trabajo(int(pct), "Descargando video…", "descarga")
+
+        self._emitir_progreso_trabajo(0, "Descargando video…", "descarga")
         try:
             exito, respuesta = self.media_downloader.descargar_video(
                 consulta,
-                on_progreso=lambda pct: self.progress_signal.emit("Descarga", pct))
+                on_progreso=_al_progresar_video)
         except Exception as e:
             exito, respuesta = False, f"Error al descargar el video: {e}"
 
+        if exito:
+            self._emitir_progreso_trabajo(100, "Video descargado", "listo")
+        else:
+            self._emitir_progreso_trabajo(-2, "", "")
         self.widget_signal.emit("Descarga", respuesta,
                                 "✅" if exito else "❌", 6000)
         self._responder(f"[KALIX]: {respuesta}")
@@ -3058,12 +4393,22 @@ class NeuralThread(QThread):
             "Iniciando descarga del audio, esto puede tardar.",
             widget=("Descarga", f"Descargando audio: {consulta}...", "🎧", 0))
 
+        def _al_progresar_audio(pct):
+            self.progress_signal.emit("Descarga", pct)
+            self._emitir_progreso_trabajo(int(pct), "Descargando audio…", "descarga")
+
+        self._emitir_progreso_trabajo(0, "Descargando audio…", "descarga")
         try:
             exito, respuesta = self.media_downloader.descargar_audio(
                 consulta,
-                on_progreso=lambda pct: self.progress_signal.emit("Descarga", pct))
+                on_progreso=_al_progresar_audio)
         except Exception as e:
             exito, respuesta = False, f"Error al descargar el audio: {e}"
+
+        if exito:
+            self._emitir_progreso_trabajo(100, "Audio descargado", "listo")
+        else:
+            self._emitir_progreso_trabajo(-2, "", "")
 
         self.widget_signal.emit("Descarga", respuesta,
                                 "✅" if exito else "❌", 6000)
@@ -3107,33 +4452,17 @@ class NeuralThread(QThread):
         self.widget_signal.emit("YouTube", f"Reproduciendo: {busqueda}", "▶️", 6000)
         self._responder(f"[KALIX]: {self.manos.reproducir_en_youtube(busqueda)}")
 
-    def _coincide_intencion(self, texto, palabras_clave):
-        for raiz in palabras_clave:
-            if not re.search(r'\b' + re.escape(raiz) + r'\w*\b', texto):
-                return False
-        return True
-
-    # ============================================================
-    # 🗣️ SALIDA UNIFICADA
-    # ============================================================
+    # Salida unificada
     def _responder(self, texto_consola=None, texto_voz=None, widget=None,
                    bloqueante=False):
         """
-        Única salida de KALIX hacia el usuario (FASE 8.1).
-
-        Escribe en la consola visual, habla y opcionalmente muestra un
-        widget. Que todo pase por aquí es lo que permitirá cambiar el
-        dictado a streaming -empezar a hablar en la primera coma en vez de
-        esperar la respuesta entera- tocando un solo sitio.
+        Única salida de KALIX hacia el usuario (consola, voz y widget).
 
         texto_consola: qué se escribe. None para hablar sin escribir.
         texto_voz:     qué se dice, si difiere de lo escrito.
                        Cadena vacía para escribir sin hablar.
         widget:        (titulo, descripcion, icono, duracion_ms)
         bloqueante:    hablar en este hilo en vez de lanzar uno nuevo.
-                       Se usa desde tareas que YA corren en segundo plano:
-                       allí un hilo más solo consigue que el audio se
-                       solape con el paso siguiente.
         """
         if widget:
             self.widget_signal.emit(*widget)
@@ -3246,40 +4575,58 @@ class NeuralThread(QThread):
         self._responder("[KALIX]: Cancelado. No hice nada.", "Cancelado. No hice nada.")
         self.terminal_signal.emit(f">>> [SISTEMA] 🚫 Descartado: {descripcion}")
 
-    # ============================================================
-    # 🛡️ HILO EN SEGUNDO PLANO: MODO CENTINELA (CAMERA BUS)
-    # ============================================================
+    # Modo Centinela
     def _sentinel_worker(self):
         self.terminal_signal.emit(">>> [CENTINELA] 👁️ Vigilancia de presencia activada.")
-        self.vision.start_camera() 
+        camara_abierta = False
         ausente_previo = False
-        ausencia_contador = 0 # <--- NUEVO: Sistema de tolerancia
-        while self.centinela_activo and self.running:
-            presente = self.vision.check_presence()
-            if not presente:
-                ausencia_contador += 1 # Si no te ve, suma 1 al contador de sospecha
-            else:
-                ausencia_contador = 0  # Si te ve aunque sea un segundo, se relaja y vuelve a 0
-            # Si no te ve por 3 ciclos seguidos (9 segundos) y antes estabas -> Pausar música
-            if ausencia_contador >= 3 and not ausente_previo:
-                self.terminal_signal.emit(">>> [CENTINELA] Ausencia confirmada. Pausando multimedia...")
-                pyautogui.press('playpause')
-                ausente_previo = True
-            # Si te ve y estabas ausente -> Reanudar música al instante
-            elif presente and ausente_previo:
-                self.terminal_signal.emit(">>> [CENTINELA] Usuario regresó. Reanudando multimedia...")
-                pyautogui.press('playpause')
-                self._responder(
-                    texto_voz="Bienvenido de vuelta, Arquitecto.",
-                    widget=("Modo Centinela",
-                            "¡Bienvenido de vuelta! Reanudando sesión.", "👋", 4000))
-                ausente_previo = False
-            time.sleep(3)
-        self.vision.stop_camera()
+        ausencia_contador = 0
+        try:
+            self.vision.start_camera()
+            camara_abierta = True
+            while self.centinela_activo and self.running:
+                presente = self.vision.check_presence()
+                if not presente:
+                    ausencia_contador += 1  # Si no te ve, suma 1 al contador de sospecha
+                else:
+                    ausencia_contador = 0  # Si te ve aunque sea un segundo, se relaja y vuelve a 0
+                # Si no te ve por 3 ciclos seguidos (9 segundos) y antes estabas -> Pausar música
+                if ausencia_contador >= 3 and not ausente_previo:
+                    self.terminal_signal.emit(">>> [CENTINELA] Ausencia confirmada. Pausando multimedia...")
+                    pyautogui.press('playpause')
+                    ausente_previo = True
+                # Si te ve y estabas ausente -> Reanudar música al instante
+                elif presente and ausente_previo:
+                    self.terminal_signal.emit(">>> [CENTINELA] Usuario regresó. Reanudando multimedia...")
+                    pyautogui.press('playpause')
+                    self._responder(
+                        texto_voz="Bienvenido de vuelta, Arquitecto.",
+                        widget=("Modo Centinela",
+                                "¡Bienvenido de vuelta! Reanudando sesión.", "👋", 4000))
+                    ausente_previo = False
+                for _ in range(6):
+                    if not self.centinela_activo or not self.running:
+                        break
+                    time.sleep(0.5)
+        except Exception as e:
+            with self._bloqueo_estado:
+                self.centinela_activo = False
+            self.terminal_signal.emit(f">>> [ERROR CENTINELA]: {e}")
+        finally:
+            if camara_abierta:
+                try:
+                    self.vision.stop_camera()
+                except Exception:
+                    pass
+            with self._bloqueo_estado:
+                if getattr(self, "_hilo_centinela", None) is threading.current_thread():
+                    self._hilo_centinela = None
+                if self.centinela_activo and self.running:
+                    self._hilo_centinela = threading.Thread(
+                        target=self._sentinel_worker, daemon=True)
+                    self._hilo_centinela.start()
 
-    # ============================================================
-    # 📖 HILO EN SEGUNDO PLANO: BLIND READER CONTINUO (FASE 4.2)
-    # ============================================================
+    # Lector continuo
     def _lector_continuo_worker(self, intervalo=4):
         """
         Lee la pantalla en voz alta cada vez que su contenido cambia.
@@ -3293,36 +4640,44 @@ class NeuralThread(QThread):
         firma = None
         primera_pasada = True
 
-        while self.lector_continuo_activo and self.running:
+        try:
+            while self.lector_continuo_activo and self.running:
+                try:
+                    hubo_cambio, firma = self.vision.pantalla_cambio(firma)
+
+                    if hubo_cambio and not primera_pasada:
+                        texto = self.vision.read_screen(1)
+                        if texto and not es_error_visual(texto):
+                            # Solo el principio: leer una pantalla entera en voz
+                            # alta es interminable y el usuario pierde el hilo.
+                            fragmento = texto.strip()[:400]
+                            # Bloqueante: este bucle ya corre en su propio hilo, y
+                            # tiene que terminar de leer antes de mirar otra vez.
+                            self._responder(f">>> [LECTOR] {fragmento}",
+                                            bloqueante=True)
+
+                    primera_pasada = False
+                except Exception as e:
+                    try:
+                        self.terminal_signal.emit(f">>> [ERROR LECTOR CONTINUO]: {e}")
+                    except RuntimeError:
+                        break
+
+                # Espera troceada para que apagarlo sea inmediato
+                for _ in range(intervalo):
+                    if not self.lector_continuo_activo or not self.running:
+                        break
+                    time.sleep(1)
+        finally:
+            limpiar = getattr(self, "_finalizar_hilo_lector_continuo", None)
+            if callable(limpiar):
+                limpiar()
             try:
-                hubo_cambio, firma = self.vision.pantalla_cambio(firma)
+                self.terminal_signal.emit(">>> [LECTOR CONTINUO] ⏹️ Detenido.")
+            except RuntimeError:
+                pass
 
-                if hubo_cambio and not primera_pasada:
-                    texto = self.vision.read_screen(1)
-                    if texto and not es_error_visual(texto):
-                        # Solo el principio: leer una pantalla entera en voz
-                        # alta es interminable y el usuario pierde el hilo.
-                        fragmento = texto.strip()[:400]
-                        # Bloqueante: este bucle ya corre en su propio hilo, y
-                        # tiene que terminar de leer antes de mirar otra vez.
-                        self._responder(f">>> [LECTOR] {fragmento}",
-                                        bloqueante=True)
-
-                primera_pasada = False
-            except Exception as e:
-                self.terminal_signal.emit(f">>> [ERROR LECTOR CONTINUO]: {e}")
-
-            # Espera troceada para que apagarlo sea inmediato
-            for _ in range(intervalo):
-                if not self.lector_continuo_activo or not self.running:
-                    break
-                time.sleep(1)
-
-        self.terminal_signal.emit(">>> [LECTOR CONTINUO] ⏹️ Detenido.")
-
-    # ============================================================
-    # 📥 COLA DE COMANDOS (FASE 8.3)
-    # ============================================================
+    # Cola de comandos
     def encolar(self, texto, origen="voz", *, decision=None):
         """
         Punto de entrada de todo lo que pide el usuario.
@@ -3384,9 +4739,11 @@ class NeuralThread(QThread):
             # respuesta, no solo bajar el volumen.
             self._invalidar_turno()
 
-        self._comandos_creados += 1
+        with self._bloqueo_estado:
+            self._comandos_creados += 1
+            identificador = f"cmd{self._comandos_creados}"
         comando = Comando(texto=texto, origen=origen, decision=decision,
-                          identificador=f"cmd{self._comandos_creados}")
+                          identificador=identificador)
         self._anunciar(comando, Estado.ENCOLADO)
         self._cola.put(comando)
         return comando
@@ -3434,13 +4791,44 @@ class NeuralThread(QThread):
         pensando deja de ser el vigente y la puerta se abre, aunque la
         petición de antes siga en el aire.
         """
-        return (self._pensando_turno is not None
-                and self._pensando_turno == self._turno)
+        with self._bloqueo_estado:
+            return (self._pensando_turno is not None
+                    and self._pensando_turno == self._turno)
 
     @pensando.setter
     def pensando(self, valor):
         """Existe para poder montar el estado en los tests."""
-        self._pensando_turno = self._turno if valor else None
+        with self._bloqueo_estado:
+            self._pensando_turno = self._turno if valor else None
+
+    @staticmethod
+    def _estimar_progreso_agente(step_type, anterior=10):
+        """Convierte eventos del agente CLI en un porcentaje monotónico 10..96."""
+        clave = str(step_type or "").strip().lower()
+        if clave == "user_input":
+            return max(anterior, 14)
+        if clave in ("list_dir", "find_by_name", "grep_search", "view_file",
+                     "search_web", "read_url_content", "open_browser_url", "read_browser_page"):
+            return min(56, max(anterior + 7, 26))
+        if clave in ("write_to_file", "replace_file_content", "multi_replace_file_content",
+                     "generate_image") or any(k in clave for k in ("file", "write", "edit")):
+            return min(82, max(anterior + 9, 58))
+        if clave in ("run_command", "command_status") or "command" in clave or "terminal" in clave:
+            return min(88, max(anterior + 6, 74))
+        if clave == "agent_response":
+            return max(anterior, 92)
+        if clave == "finish":
+            return max(anterior, 96)
+        return min(86, max(anterior + 5, 22))
+
+    def _emitir_progreso_trabajo(self, porcentaje, detalle="", categoria=""):
+        """Emite el progreso de trabajo (-2 inactivo, -1 indeterminado, 0..100)."""
+        senal = getattr(self, "trabajo_progreso_signal", None)
+        if senal is not None and hasattr(senal, "emit"):
+            try:
+                senal.emit(int(porcentaje), detalle or "", categoria or "")
+            except Exception:
+                pass
 
     def _emitir_estado_ia(self, estado, detalle=""):
         """Emite el estado de pensamiento/trabajo hacia la ventana y animaciones."""
@@ -3456,10 +4844,14 @@ class NeuralThread(QThread):
         Da por caducado lo que la IA esté cocinando ahora mismo y aborta
         cualquier subproceso CLI activo (gemini / agy).
         """
-        if self.pensando:
+        with getattr(self, "_bloqueo_estado", contextlib.nullcontext()):
+            estaba_pensando = (self._pensando_turno is not None
+                               and self._pensando_turno == self._turno)
+            self._turno += 1
+            nuevo_turno = self._turno
+        if estaba_pensando:
             self.terminal_signal.emit(
                 ">>> [IA] 🗑️ Descarto lo que estaba preparando.")
-        self._turno += 1
         brain = getattr(self, "brain", None)
         cancelar = getattr(brain, "cancelar_activo", None) if brain is not None else None
         if callable(cancelar):
@@ -3468,33 +4860,49 @@ class NeuralThread(QThread):
             except Exception:
                 pass
         self._emitir_estado_ia("inactivo", "")
-        return self._turno
+        self._emitir_progreso_trabajo(-2, "", "")
+        return nuevo_turno
 
     def _turno_vigente(self, turno):
         """¿Sigue interesando la respuesta de este turno, o ya la cortaron?"""
-        return turno == self._turno
+        with getattr(self, "_bloqueo_estado", contextlib.nullcontext()):
+            return turno == self._turno
 
     @contextlib.contextmanager
-    def _pensando_con_ia(self, modo="pensando", detalle=""):
+    def _pensando_con_ia(self, modo="pensando", detalle="", *, progreso=-1, categoria=None):
         """
         Marca el rato en que KALIX espera a la IA y notifica el estado visual
         (`pensando` o `trabajando`) para que las animaciones reaccionen.
         """
-        turno = self._turno
-        self._pensando_turno = turno
+        with getattr(self, "_bloqueo_estado", contextlib.nullcontext()):
+            turno = self._turno
+            self._pensando_turno = turno
         emitir = getattr(self, "_emitir_estado_ia", None)
+        emitir_prog = getattr(self, "_emitir_progreso_trabajo", None)
+        cat = categoria or ("agente" if modo == "trabajando" else "pensando")
         if callable(emitir):
             emitir(modo, detalle)
+        if callable(emitir_prog):
+            emitir_prog(progreso, detalle, cat)
+        fallo = False
         try:
             yield turno
+        except BaseException:
+            fallo = True
+            raise
         finally:
             # Solo se suelta si nadie entró detrás. Sin esta guarda, una
             # petición vieja que termina tarde apagaría la puerta mientras
             # la pregunta NUEVA sigue esperando a la IA.
-            if self._pensando_turno == turno:
-                self._pensando_turno = None
+            with getattr(self, "_bloqueo_estado", contextlib.nullcontext()):
+                liberar = self._pensando_turno == turno
+                if liberar:
+                    self._pensando_turno = None
+            if liberar:
                 if callable(emitir):
                     emitir("inactivo", "")
+                if fallo and callable(emitir_prog):
+                    emitir_prog(-2, "", "")
 
     def cancelar_en_curso(self):
         """
@@ -3574,9 +4982,16 @@ class NeuralThread(QThread):
         except Exception:
             pass
 
-        if self.centinela_activo:
-            self.centinela_activo = False
-            detenido.append("el centinela")
+        bloqueo = getattr(self, "_bloqueo_estado", None)
+        if bloqueo is not None:
+            bloqueo.acquire()
+        try:
+            if self.centinela_activo:
+                self.centinela_activo = False
+                detenido.append("el centinela")
+        finally:
+            if bloqueo is not None:
+                bloqueo.release()
 
         # G3 del contrato: el freno de emergencia también desarma los
         # gestos. Es el único freno que funciona cuando KALIX ya te ha
@@ -3586,9 +5001,15 @@ class NeuralThread(QThread):
             self._parar_gestos()
             detenido.append("el control por gestos")
 
-        if self.lector_continuo_activo:
-            self.lector_continuo_activo = False
-            detenido.append("el lector continuo")
+        if bloqueo is not None:
+            bloqueo.acquire()
+        try:
+            if self.lector_continuo_activo:
+                self.lector_continuo_activo = False
+                detenido.append("el lector continuo")
+        finally:
+            if bloqueo is not None:
+                bloqueo.release()
 
         resumen = ("Detuve " + ", ".join(detenido) + "."
                    if detenido else "No había nada en marcha.")
@@ -3645,8 +5066,7 @@ class NeuralThread(QThread):
         se acaba culpando al modelo.
 
         Medido en este equipo: con 165 se acertaban 20 de 24 órdenes y con
-        500, las 24. Y en las mediciones de PLAN_ANTIECO.md, pasar de 179 a
-        500 llevó los falsos comandos de 2,9 por minuto a cero.
+        500, las 24 (reduciendo falsos comandos a cero).
 
         Todo va dentro de un try: esto se llama desde run(), que es el hilo
         que escucha. Que un mensaje de diagnóstico deje a KALIX sordo sería
@@ -3722,8 +5142,9 @@ class NeuralThread(QThread):
                 time.sleep(min(fallos_seguidos, 5))
     def _trabajo_en_turno(self, funcion, al_terminar):
         """Reserva el turno antes de lanzar el hilo y descarta resultados tardíos."""
-        turno = self._turno
-        self._pensando_turno = turno
+        with self._bloqueo_estado:
+            turno = self._turno
+            self._pensando_turno = turno
         comando = self._comando_en_curso
         tarea_id = getattr(comando, "tarea_id", None)
         if comando is not None:
@@ -3744,8 +5165,9 @@ class NeuralThread(QThread):
                 if self._turno_vigente(turno):
                     self._responder(f"[KALIX]: No pude completar la tarea: {e}")
             finally:
-                if self._pensando_turno == turno:
-                    self._pensando_turno = None
+                with self._bloqueo_estado:
+                    if self._pensando_turno == turno:
+                        self._pensando_turno = None
                 if comando is not None:
                     estado = (Estado.CANCELADO if not self._turno_vigente(turno)
                               else Estado.TERMINADO if exito else Estado.FALLIDO)
@@ -3786,7 +5208,7 @@ class NeuralThread(QThread):
         Motor central de interpretación de comandos de KALIX.
 
         Acepta tanto lo transcrito por voz como lo escrito en la barra de
-        comandos de la GUI (FASE 6.5), así KALIX no depende del micrófono.
+        comandos de la GUI, así KALIX no depende del micrófono.
 
         El cuerpo es corto a propósito. Lo que decide qué hace cada frase
         es la tabla de _construir_registro(), no el orden de este método:
@@ -3886,10 +5308,7 @@ class NeuralThread(QThread):
     #: no le dice nada a nadie; lo que importa no es la marca sino que es
     #: el de casa y rinde menos.
     CEREBROS_EN_VOZ = {
-        "gemini_cli": "Gemini",
         "agy_cli": "Antigravity",
-        "gemini": "Gemini",
-        "openai": "OpenAI",
         "ollama": "el cerebro local",
     }
 
@@ -3923,11 +5342,6 @@ class NeuralThread(QThread):
             return ""  # ya se avisó de este mismo salto
         self._cerebro_degradado = respondio
 
-        if getattr(self.brain, "motivo_enrutamiento", "") == "tarea sencilla":
-            self._cerebro_degradado = None
-            return ""
-        if getattr(self.brain, "motivo_enrutamiento", "") == "cuota de OpenAI":
-            return "OpenAI informó falta de saldo o un límite de facturación; te responde el cerebro de respaldo."
         nombre_pedido = self.CEREBROS_EN_VOZ.get(pedido, pedido)
         nombre_real = self.CEREBROS_EN_VOZ.get(respondio, respondio)
 
@@ -3951,6 +5365,7 @@ class NeuralThread(QThread):
         "youtube",
         "abrir_programa",
         "cerrar_programa",
+        "leer_o_abrir_archivo",
         "busca_en_internet",
         "navega_a",
         "sube_el_volumen",
@@ -3999,22 +5414,40 @@ class NeuralThread(QThread):
             if callable(handler_web):
                 return handler_web(texto, texto_lower)
 
+        reabrir = getattr(self, "_intentar_reabrir_archivo_reciente", None)
+        if callable(reabrir) and reabrir(texto_lower):
+            return True
+
+        abrir_en_carpeta = getattr(self, "_intentar_abrir_en_carpeta_reciente", None)
+        if callable(abrir_en_carpeta):
+            res_carpeta = abrir_en_carpeta(texto, texto_lower)
+            if res_carpeta is not None:
+                return res_carpeta
+
         usa_agente = getattr(self, "_usa_cerebro_cli_agente", None)
         es_agente = getattr(self, "_es_peticion_agente", None)
-        if callable(usa_agente) and callable(es_agente) and usa_agente() and es_agente(texto_lower):
-            return self._ejecutar_con_agente(texto, texto_lower)
+        es_continuacion = getattr(self, "_es_continuacion_agente", None)
+        if callable(usa_agente) and usa_agente():
+            if callable(es_agente) and es_agente(texto_lower):
+                return self._ejecutar_con_agente(texto, texto_lower)
+            if callable(es_continuacion) and es_continuacion(texto_lower):
+                return self._ejecutar_con_agente(texto, texto_lower, continuacion=True)
 
-        proveedor = self.config.get("IA", "provider") or "gemini_cli"
+        proveedor = (self.config.get("IA", "provider") or "agy_cli").lower()
+        if proveedor not in ("agy_cli", "ollama"):
+            proveedor = "agy_cli"
         personalidad = getattr(self.brain, "personalidad_nombre", "?")
         self.terminal_signal.emit(
             f">>> [SISTEMA] Procesando con IA ({proveedor} | {personalidad})...")
+        turno = getattr(self, "_turno", 0)
         try:
-            modo_visual = "trabajando" if proveedor == "agy_cli" else "pensando"
+            modo_visual = "pensando"
+            con_respaldo = bool(self.config.get("IA", "auto_fallback"))
             with self._pensando_con_ia(modo=modo_visual, detalle="Consultando IA...") as turno:
                 respuesta = self.brain.generate(
                     prompt=texto,
                     provider=proveedor,
-                    con_respaldo=bool(self.config.get("IA", "auto_fallback")),
+                    con_respaldo=con_respaldo,
                 )
 
             if not self._turno_vigente(turno):
@@ -4025,7 +5458,13 @@ class NeuralThread(QThread):
             respondio = getattr(self.brain, "ultimo_proveedor", None)
             aviso = self._aviso_de_cerebro(proveedor, respondio)
             if aviso:
-                self.terminal_signal.emit(f">>> [SISTEMA] ⚠️ {aviso}")
+                motivo_fallo = str(getattr(self.brain, "ultimo_error_respaldo", "") or "").strip()
+                if motivo_fallo:
+                    self.terminal_signal.emit(
+                        f">>> [SISTEMA] ⚠️ {aviso} (Motivo: {motivo_fallo[:220]})"
+                    )
+                else:
+                    self.terminal_signal.emit(f">>> [SISTEMA] ⚠️ {aviso}")
 
             extraer = getattr(self, "_extraer_rescate_ia", None)
             orden_ia, texto_sin_marca = (
@@ -4082,6 +5521,22 @@ class NeuralThread(QThread):
         if self.running and self.config.get("IA", "save_history"):
             self.brain.memory.guardar_conversacion(texto, respuesta)
 
+    def _guardar_tarea_agente_si_permitida(self, texto, respuesta, archivos=None, cwd=None):
+        """Archiva en el Hipocampo una tarea del agente junto con sus archivos."""
+        cfg = getattr(self, "config", None)
+        if not (getattr(self, "running", False) and cfg is not None and cfg.get("IA", "save_history")):
+            return
+        memoria = getattr(self.brain, "memory", None)
+        if memoria is None:
+            return
+        guardar_agente = getattr(memoria, "guardar_tarea_agente", None)
+        if callable(guardar_agente):
+            guardar_agente(texto, respuesta, archivos=archivos, cwd=cwd)
+        else:
+            guardar_conv = getattr(memoria, "guardar_conversacion", None)
+            if callable(guardar_conv):
+                guardar_conv(texto, respuesta)
+
     #: Qué se dice cuando la IA no puede contestar. Un mensaje por causa:
     #: "no tengo conexión" y "se acabó la cuota" piden cosas distintas del
     #: usuario, y con un único "algo falló" no hay forma de saber cuál es.
@@ -4091,39 +5546,38 @@ class NeuralThread(QThread):
         if self._es_error_tipo(error, SinCredenciales):
             return ("No hay ningún proveedor de IA configurado. Revisa el "
                     "cerebro o inicia sesión en tu CLI desde Preferencias.")
-        if self._es_error_tipo(error, LimiteExcedido) or self._es_error_tipo(error, CuotaOpenAI):
+        if self._es_error_tipo(error, LimiteExcedido):
             return "La cuota de la IA está agotada. Inténtalo en un rato."
         return "No pude contestar a eso."
 
     def procesar_comando_manual(self, texto):
-        """
-        Punto de entrada para lo escrito en la barra de comandos (FASE 6.5).
-
-        Va por la misma cola que la voz desde la FASE 8.3. Antes lanzaba su
-        propio hilo, así que un comando escrito y otro hablado podían
-        ejecutarse a la vez y pelearse por el micrófono y el dictado.
-        """
+        """Punto de entrada para lo escrito en la barra de comandos."""
         self.encolar(texto, origen="texto")
 
 
     def inyectar_pensamiento(self, comando, descripcion, tarea_id):
-        """
-        PUERTO DE INYECCIÓN NEURAL (FASE 5):
-        Recibe comandos autónomos del Scheduler y los procesa en segundo plano
-        sin interrumpir la escucha del micrófono.
-        """
+        """Recibe comandos autónomos del Scheduler en segundo plano sin interrumpir la escucha."""
         self.terminal_signal.emit(f"\n>>> [RELOJ BIOLÓGICO] ⏱️ HORA ALCANZADA: {descripcion}")
-        
-        self._comandos_creados += 1
+
+        with self._bloqueo_estado:
+            self._comandos_creados += 1
+            identificador = f"cmd{self._comandos_creados}"
         peticion = Comando(texto=comando.strip(), origen="programado",
-                          identificador=f"cmd{self._comandos_creados}", tarea_id=tarea_id)
+                          identificador=identificador, tarea_id=tarea_id)
         self._anunciar(peticion, Estado.ENCOLADO)
         self._cola.put(peticion)
 
     def stop(self):
-        self.running = False
-        self.centinela_activo = False  # Para matar el hilo de la cámara
-        self.lector_continuo_activo = False
+        bloqueo = getattr(self, "_bloqueo_estado", None)
+        if bloqueo is not None:
+            bloqueo.acquire()
+        try:
+            self.running = False
+            self.centinela_activo = False  # Para matar el hilo de la cámara
+            self.lector_continuo_activo = False
+        finally:
+            if bloqueo is not None:
+                bloqueo.release()
         if getattr(self, "bucle_gestos", None) is not None:
             self._parar_gestos()
         self._invalidar_turno()

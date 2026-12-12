@@ -3,7 +3,7 @@ import math
 
 from PyQt6.QtCore import QPointF, QRectF, QSize, Qt
 from PyQt6.QtGui import QColor, QFont, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPixmap, QPen, QPolygonF
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QSizePolicy, QVBoxLayout
 
 from .tema import icono_vector, pintar_tarjeta_luz
 
@@ -63,10 +63,6 @@ def transport_icon(action, dark=False):
             p.drawRoundedRect(QRectF(14.5, 4, 2.2, 12), .7, .7)
     p.end()
     return QIcon(pix)
-
-
-def tarjeta_luz(painter, shape, box, color):
-    pintar_tarjeta_luz(painter, shape, box, color)
 
 
 class Transport(QPushButton):
@@ -132,7 +128,7 @@ class MusicCard(QPushButton):
         shape = QPainterPath()
         shape.addRoundedRect(box, 16, 16)
         p.setClipPath(shape)
-        tarjeta_luz(p, shape, box, self.tint)
+        pintar_tarjeta_luz(p, shape, box, self.tint)
         if self.has_track and not self.art.isNull():
             portada = QRectF(box.right() - 49, box.top() + 9, 38, 38)
             recorte = QPainterPath()
@@ -283,7 +279,7 @@ class MusicPlayer(QFrame):
         box = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         shape = QPainterPath()
         shape.addRoundedRect(box, 13, 13)
-        tarjeta_luz(p, shape, box, self.tint)
+        pintar_tarjeta_luz(p, shape, box, self.tint)
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QColor(255, 255, 255, 38))
         p.drawPath(shape)

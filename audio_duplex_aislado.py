@@ -13,6 +13,10 @@ import sys
 import numpy as np
 
 
+def _texto_error(error):
+    return str(error) or type(error).__name__
+
+
 def _dueno_audio(conexion, entrada, errores, estado, opciones, simulado):
     from audio_duplex_experimental import AudioDuplexExperimental, MotorDuplex
     audio = None
@@ -64,7 +68,7 @@ def _dueno_audio(conexion, entrada, errores, estado, opciones, simulado):
                                      audio.fotogramas_con_salida, bool(audio.error), audio.cerrado]
                     conexion.send((True, resultado))
                 except Exception as error:
-                    conexion.send((False, str(error)))
+                    conexion.send((False, _texto_error(error)))
             if simulado and not audio.cerrado:
                 audio.procesar(bytes(640), 320)
             for _ in range(100):
@@ -72,7 +76,10 @@ def _dueno_audio(conexion, entrada, errores, estado, opciones, simulado):
                     bloque = audio._entrada.get_nowait()
                 except queue.Empty:
                     break
-                entrada.put_nowait((generacion, bloque))
+                try:
+                    entrada.put_nowait((generacion, bloque))
+                except queue.Full as exc:
+                    raise RuntimeError("Cola IPC de entrada duplex desbordada") from exc
             with estado.get_lock():
                 estado[:] = [float(audio._activo or time.monotonic() < audio._final_audible),
                              float(audio.get_pos()), audio.fotogramas,
@@ -81,11 +88,12 @@ def _dueno_audio(conexion, entrada, errores, estado, opciones, simulado):
                 errores.put(audio.error)
                 ultimo_error = audio.error
     except Exception as error:
-        errores.put(str(error))
+        mensaje = _texto_error(error)
+        errores.put(mensaje)
         with estado.get_lock():
             estado[4] = 1
         try:
-            conexion.send((False, str(error)))
+            conexion.send((False, mensaje))
         except Exception:
             pass
     finally:
@@ -98,6 +106,7 @@ def _dueno_audio(conexion, entrada, errores, estado, opciones, simulado):
 
 class AudioDuplexAislado:
     tasa = 16000
+    _cerrando = False
 
     def __init__(self, indice_microfono=None, directorio_registro=None, simulado=False):
         contexto = mp.get_context("spawn")
@@ -107,6 +116,7 @@ class AudioDuplexAislado:
         self._estado_compartido = contexto.Array("d", 6)
         self._lock_ipc = threading.Lock()
         self._cerrado = False
+        self._cerrando = False
         self._error = None
         self._diagnostico = {}
         self._pendiente = bytearray()
@@ -132,31 +142,42 @@ class AudioDuplexAislado:
             self.close()
             raise
 
-    def _rpc(self, metodo, argumento=None):
-        with self._lock_ipc:
-            if not self._proceso.is_alive():
-                raise RuntimeError(self.error or "Proceso de audio cerrado")
+    def _rpc_en_lock(self, metodo, argumento=None):
+        if self._cerrado:
+            raise RuntimeError(self._error or "Proceso de audio cerrado")
+        if not self._proceso.is_alive():
+            raise RuntimeError(self.error or "Proceso de audio cerrado")
+        try:
             self._conexion.send((metodo, argumento))
             if not self._conexion.poll(3.):
                 raise RuntimeError(f"Sin respuesta del audio: {metodo}")
             correcto, resultado = self._conexion.recv()
-            if not correcto:
-                raise RuntimeError(resultado)
-            return resultado
+        except (BrokenPipeError, EOFError, OSError, ValueError) as exc:
+            raise RuntimeError(self.error or f"Canal de audio cerrado ({metodo})") from exc
+        if not correcto:
+            raise RuntimeError(resultado or f"Fallo del proceso de audio ({metodo})")
+        return resultado
+
+    def _rpc(self, metodo, argumento=None):
+        with self._lock_ipc:
+            return self._rpc_en_lock(metodo, argumento)
 
     @property
     def error(self):
         if self._cerrado:
-            return self._error or self._diagnostico.get("error")
-        try:
-            self._error = self._errores.get_nowait()
-        except (queue.Empty, ValueError):
-            pass
-        if self._estado_compartido[4] and self._error is None:
+            return self._error or self._diagnostico.get("error") or None
+        while True:
+            try:
+                nuevo = self._errores.get_nowait()
+            except (queue.Empty, ValueError, OSError, EOFError):
+                break
+            if nuevo:
+                self._error = nuevo
+        if self._estado_compartido[4] and not self._error:
             return "Fallo del proceso de audio"
-        if not self._cerrado and not self._proceso.is_alive():
+        if not self._cerrado and not self._cerrando and not self._proceso.is_alive():
             return self._error or "Proceso de audio terminó inesperadamente"
-        return self._error
+        return self._error or None
 
     @property
     def cerrado(self): return self._cerrado or bool(self._estado_compartido[5])
@@ -169,7 +190,7 @@ class AudioDuplexAislado:
 
     def cargar_pcm(self, pcm): self._rpc("cargar", np.asarray(pcm, dtype=np.int16))
     def load(self, archivo):
-        from herramientas.evaluar_aec_grabado import decodificar
+        from audio_duplex_experimental import decodificar
         self.cargar_pcm(decodificar(archivo))
     def play(self): self._rpc("play")
     def stop(self): self._rpc("stop")
@@ -199,6 +220,8 @@ class AudioDuplexAislado:
                 generacion, bloque = self._entrada.get(timeout=.5)
             except queue.Empty:
                 raise RuntimeError("No llegan muestras del proceso de audio")
+            except (ValueError, OSError, EOFError) as exc:
+                raise RuntimeError(self.error or "Audio cerrado") from exc
             if generacion == self._generacion_lectura:
                 residual, crudo = bloque
                 self._pendiente.extend(residual)
@@ -218,14 +241,6 @@ class AudioDuplexAislado:
         del self._pendiente_crudo[:objetivo]
         return resultado
 
-    def read_para_palabra_clave(self, cantidad):
-        self.read(cantidad)
-        return self._ultimo_pcm_entregado_crudo
-
-    def read_pareado_para_palabra(self, cantidad):
-        residual = self.read(cantidad)
-        return self._ultimo_pcm_entregado_crudo, residual
-
     def crudo_de_captura(self, residual):
         """Solo devuelve pares inequívocos de la captura vigente."""
         if not residual or len(residual) % 2:
@@ -236,22 +251,31 @@ class AudioDuplexAislado:
         return bytes(self._pares_crudo[inicio:inicio + len(residual)])
 
     def close(self):
-        if self._cerrado: return
-        try:
-            if self._proceso.is_alive():
-                self._diagnostico = self._rpc("close")
-        except Exception as error:
-            self._error = str(error)
-        finally:
-            self._cerrado = True
-            self._proceso.join(timeout=3.)
-            if self._proceso.is_alive():
-                self._error = self._error or "El audio requirió terminación forzada"
-                self._proceso.terminate()
-                self._proceso.join(timeout=2.)
-            self._conexion.close()
-            self._entrada.close()
-            self._errores.close()
+        with self._lock_ipc:
+            if self._cerrado:
+                return
+            self._cerrando = True
+            try:
+                if self._proceso.is_alive():
+                    self._diagnostico = self._rpc_en_lock("close")
+            except Exception as error:
+                self._error = self._error or _texto_error(error)
+            finally:
+                self._cerrado = True
+                self._cerrando = False
+                try:
+                    self._proceso.join(timeout=3.)
+                    if self._proceso.is_alive():
+                        self._error = self._error or "El audio requirió terminación forzada"
+                        self._proceso.terminate()
+                        self._proceso.join(timeout=2.)
+                except Exception:
+                    pass
+                for recurso in (self._conexion, self._entrada, self._errores):
+                    try:
+                        recurso.close()
+                    except Exception:
+                        pass
 
     def diagnostico(self):
         if not self._cerrado:

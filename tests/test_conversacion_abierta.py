@@ -10,8 +10,6 @@ from tests.test_fusible_eco import VozSinHardware, AudioFalso, _ReconocedorFalso
 
 def preparar(texto):
     voz = VozSinHardware()
-    # Incluso una preferencia antigua activa debe quedar retirada al aplicar.
-    voz._aplicar_palabra_clave(SimpleNamespace(get=lambda *a: True))
     voz.umbral_manual = 500
     voz.recognizer = _ReconocedorFalso()
     voz.recognizer.audio = AudioFalso(segundos=2)
@@ -52,11 +50,11 @@ def test_para_sigue_cortando_con_el_fusible_activado():
     assert voz.listen(continuous=True) == "para" and not voz.is_speaking
 
 
-def test_ajuste_antiguo_no_reinstala_ningun_detector():
+def test_detectores_palabra_clave_retirados_y_helper_textual_conservado():
+    import wake_word
+    assert not hasattr(wake_word, "DetectorPalabraClave")
+    assert not hasattr(wake_word, "DetectorPalabraClavePareado")
     _, voz = preparar("")
-    voz._detector_palabra = object()
-    voz._palabra_por_texto = True
-    voz._palabra_hasta = time.time() + 8
-    voz._aplicar_palabra_clave(SimpleNamespace(get=lambda *a: True))
-    assert not voz.palabra_clave_activa and voz._detector_palabra is None
-    assert not voz._palabra_por_texto and voz._palabra_hasta == 0
+    assert not hasattr(voz, "_esperar_palabra_clave")
+    assert wake_word.separar_llamada_kalix("Hey Kalix, abre notas") == (True, "abre notas")
+    assert wake_word.separar_llamada_kalix("escribe Hey Kalix") == (False, "escribe Hey Kalix")

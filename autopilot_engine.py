@@ -1,6 +1,5 @@
 import json
 import threading
-import time
 
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
 
@@ -24,7 +23,7 @@ class AutopilotEngine:
         Ahora hay un techo configurable desde el Panel de Control.
         """
         self.motor_macros = motor_macros
-        self.tope_seguridad = int(tope_seguridad)
+        self.tope_seguridad = max(1, int(tope_seguridad))
         self.activo = False
         self.ciclos_completados = 0
         self.macro_actual = ""
@@ -50,8 +49,27 @@ class AutopilotEngine:
         if not resultado:
             return False, f"No encontré ninguna macro llamada '{nombre_macro}'."
 
-        limite = int(repeticiones) if repeticiones else self.tope_seguridad
-        limite = max(1, limite)
+        try:
+            eventos = json.loads(resultado[0])
+            if not isinstance(eventos, list):
+                return False, f"La macro '{nombre_macro}' contiene datos inválidos."
+        except (ValueError, TypeError):
+            return False, f"La macro '{nombre_macro}' contiene datos inválidos."
+
+        if repeticiones is not None:
+            try:
+                limite = int(repeticiones)
+            except (TypeError, ValueError):
+                return False, "El número de repeticiones debe ser un entero positivo."
+            if limite <= 0:
+                return False, "El número de repeticiones debe ser mayor que cero."
+        else:
+            limite = max(1, int(self.tope_seguridad))
+
+        try:
+            pausa = max(0.0, float(pausa_entre_ciclos))
+        except (TypeError, ValueError):
+            pausa = 1.0
 
         self.activo = True
         self.ciclos_completados = 0
@@ -59,7 +77,7 @@ class AutopilotEngine:
         self._cancelacion = threading.Event()
         self._hilo = threading.Thread(
             target=self._bucle,
-            args=(nombre_macro, limite, pausa_entre_ciclos, self._cancelacion),
+            args=(nombre_macro, limite, pausa, self._cancelacion, eventos),
             daemon=True
         )
         try:
@@ -69,19 +87,19 @@ class AutopilotEngine:
             self._hilo = None
             raise
 
-        detalle = f"{limite} veces" if repeticiones else f"hasta {limite} veces (tope de seguridad)"
+        detalle = f"{limite} veces" if repeticiones is not None else f"hasta {limite} veces (tope de seguridad)"
         return True, f"Piloto automático iniciado con la macro '{nombre_macro}', {detalle}."
 
-    def _bucle(self, nombre_macro, limite, pausa_entre_ciclos, cancelacion=None):
+    def _bucle(self, nombre_macro, limite, pausa_entre_ciclos, cancelacion=None, eventos=None):
         cancelacion = cancelacion if cancelacion is not None else self._cancelacion
         try:
-            # La macro se carga UNA vez, no en cada vuelta: antes se consultaba
-            # SQLite en cada ciclo, lo que añadía latencia inútil a un bucle
-            # que puede correr cientos de veces.
-            resultado = self.motor_macros.db.cargar_macro(nombre_macro)
-            if not resultado:
-                return
-            eventos = json.loads(resultado[0])
+            if eventos is None:
+                resultado = self.motor_macros.db.cargar_macro(nombre_macro)
+                if not resultado:
+                    return
+                eventos = json.loads(resultado[0])
+                if not isinstance(eventos, list):
+                    return
 
             while not cancelacion.is_set() and self.ciclos_completados < limite:
                 if not self.motor_macros._reproducir(eventos, cancelacion=cancelacion):
@@ -95,7 +113,8 @@ class AutopilotEngine:
         except Exception as e:
             print(f"[AUTOPILOT] ⚠️ El bucle se detuvo por un error: {e}")
         finally:
-            self.activo = False
+            with self._candado:
+                self.activo = False
             print(f"[AUTOPILOT] ⏹️ Detenido tras {self.ciclos_completados} ciclos.")
 
     def detener(self):
@@ -115,12 +134,3 @@ class AutopilotEngine:
         if not estaba_activo:
             return "El piloto automático no está activo."
         return f"Piloto automático detenido tras {self.ciclos_completados} ciclos."
-
-    def estado(self):
-        """Reporte legible del bucle en curso."""
-        if not self.activo:
-            return "El piloto automático está inactivo."
-        return (
-            f"Piloto automático ejecutando '{self.macro_actual}'. "
-            f"Ciclos completados: {self.ciclos_completados}."
-        )

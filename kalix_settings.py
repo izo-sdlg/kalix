@@ -1,18 +1,17 @@
 import json
-import math
 import os
 import shutil
 import threading
 
-from dotenv import set_key, find_dotenv, load_dotenv
+from dotenv import set_key, load_dotenv
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel,
-    QSlider, QComboBox, QPushButton, QMessageBox, QFileDialog, QColorDialog,
+    QSlider, QComboBox, QPushButton, QMessageBox, QFileDialog,
     QWidget, QLineEdit, QCheckBox, QSpinBox, QTextEdit,
     QScrollArea, QFrame,
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QRectF, QPointF
-from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen
 from disenos.isla.transiciones import PilaAnimada
 
 import kalix_console  # noqa: F401
@@ -30,129 +29,64 @@ load_dotenv(data_path(".env"))
 
 
 class VistaPrevia(QWidget):
-    """
-    Miniatura viva de la ventana de KALIX dentro de los ajustes.
+    """Miniatura de la isla de KALIX dentro de Preferencias."""
 
-    Pinta el papel tapiz real con dos paneles de cristal encima, usando la
-    paleta y la opacidad que están seleccionadas EN ESE MOMENTO. Así se ve
-    cómo va a quedar antes de guardar, sin tener que cerrar el panel.
-    """
-
-    def __init__(self, parent=None, isla=False):
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self.isla = isla
         self.paleta = kalix_paletas.obtener(None)
         self.alfa = 0.62
-        self.ruta_fondo = ""
-        self._pixmap = QPixmap()
-        self._escalado = QPixmap()
-        self.setMinimumHeight(132)
+        self.setMinimumHeight(66)
         fondo_transparente(self)
 
-    def set_datos(self, paleta=None, alfa=None, ruta_fondo=None):
+    def set_datos(self, paleta=None, alfa=None):
         if paleta is not None:
             self.paleta = paleta
         if alfa is not None:
             self.alfa = max(0.0, min(1.0, float(alfa)))
-        if ruta_fondo is not None and ruta_fondo != self.ruta_fondo:
-            self.ruta_fondo = ruta_fondo
-            self._pixmap = QPixmap(ruta_fondo) if ruta_fondo and os.path.exists(ruta_fondo) else QPixmap()
-            self._escalado = QPixmap()
         self.update()
 
     def paintEvent(self, evento):
+        from disenos.isla.tema import pintar_tarjeta_luz
+
         pintor = QPainter(self)
         pintor.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p = self.paleta
         caja = QRectF(0, 0, self.width(), self.height())
-        recorte = QPainterPath()
-        recorte.addRoundedRect(caja, 12, 12)
-        pintor.setClipPath(recorte)
-        pintor.fillRect(caja, QColor(p["mate"]))
-        if not self._pixmap.isNull():
-            if self._escalado.size() != self.size():
-                self._escalado = self._pixmap.scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                                                    Qt.TransformationMode.SmoothTransformation)
-            pintor.setOpacity(0.7)
-            pintor.drawPixmap(int((self.width() - self._escalado.width()) / 2),
-                               int((self.height() - self._escalado.height()) / 2), self._escalado)
-            pintor.setOpacity(1)
-        if self.isla:
-            from disenos.isla.tema import pintar_tarjeta_luz
-            pintor.fillRect(caja, QColor("#08080a"))
-            forma_ext = QPainterPath()
-            forma_ext.addRoundedRect(caja.adjusted(1, 1, -1, -1), 13, 13)
-            pintor.setClipPath(forma_ext)
-            pintar_tarjeta_luz(pintor, forma_ext, caja, "#5eb6ff", intensidad=0.72)
-            pintor.setClipping(False)
-            pintor.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
-            pintor.setBrush(Qt.BrushStyle.NoBrush)
-            pintor.drawPath(forma_ext)
-            pintor.scale(self.width() / 144, self.height() / 72)
-            # Mini muesca Dynamic Island con ojos brillantes
-            pintor.setPen(Qt.PenStyle.NoPen)
-            pintor.setBrush(QColor("#050507"))
-            pintor.drawRoundedRect(QRectF(42, 6, 60, 16), 8, 8)
-            for x in (65, 76):
-                halo = QColor("#5eb6ff")
-                halo.setAlpha(95)
-                pintor.setBrush(halo)
-                pintor.drawEllipse(QPointF(x + 1.5, 14), 4.2, 4.2)
-                pintor.setBrush(QColor("#ffffff"))
-                pintor.drawRoundedRect(QRectF(x, 11.2, 3.0, 5.6), 1.5, 1.5)
-            # Dos mini-tarjetas bento inferiores
-            pintor.setBrush(QColor(255, 255, 255, 16))
-            pintor.setPen(QPen(QColor(255, 255, 255, 24), 0.7))
-            pintor.drawRoundedRect(QRectF(12, 30, 56, 30), 7, 7)
-            pintor.drawRoundedRect(QRectF(76, 30, 56, 30), 7, 7)
-            pintor.setPen(QColor("#f5f5f7"))
-            fuente = pintor.font()
-            fuente.setPixelSize(9)
-            fuente.setBold(True)
-            pintor.setFont(fuente)
-            pintor.drawText(QRectF(18, 34, 46, 14), Qt.AlignmentFlag.AlignVCenter, "Kalix")
-            pintor.setPen(QColor("#a8d8ff"))
-            fuente.setBold(False)
-            fuente.setPixelSize(7)
-            pintor.setFont(fuente)
-            pintor.drawText(QRectF(18, 46, 46, 12), Qt.AlignmentFlag.AlignVCenter, "Obsidiana")
-            pintor.drawText(QRectF(82, 46, 46, 12), Qt.AlignmentFlag.AlignVCenter, "En vivo")
-            pintor.end()
-            return
-        pintor.scale(self.width() / 250, self.height() / 112)
+        pintor.fillRect(caja, QColor("#08080a"))
+        forma_ext = QPainterPath()
+        forma_ext.addRoundedRect(caja.adjusted(1, 1, -1, -1), 13, 13)
+        pintor.setClipPath(forma_ext)
+        pintar_tarjeta_luz(pintor, forma_ext, caja, "#5eb6ff", intensidad=0.72)
+        pintor.setClipping(False)
+        pintor.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
+        pintor.setBrush(Qt.BrushStyle.NoBrush)
+        pintor.drawPath(forma_ext)
+        pintor.scale(self.width() / 144, self.height() / 72)
         pintor.setPen(Qt.PenStyle.NoPen)
-        r, g, b = p["vidrio"]
-        pintor.setBrush(QColor(r, g, b, int(self.alfa * 255)))
-        pintor.drawRoundedRect(QRectF(4, 4, 242, 104), 10, 10)
-        pintor.setPen(QPen(QColor(p.get("borde", p["superficie"])), 1))
-        pintor.drawLine(QPointF(47, 14), QPointF(47, 98))
-        pintor.setPen(Qt.PenStyle.NoPen)
-        for i in range(4):
-            pintor.setBrush(QColor(p["senal"] if i == 0 else p["texto_tenue_solido"]))
-            pintor.drawRoundedRect(QRectF(14, 25 + i * 17, 22 if i == 0 else 16, 2), 1, 1)
+        pintor.setBrush(QColor("#050507"))
+        pintor.drawRoundedRect(QRectF(42, 6, 60, 16), 8, 8)
+        for x in (65, 76):
+            halo = QColor("#5eb6ff")
+            halo.setAlpha(95)
+            pintor.setBrush(halo)
+            pintor.drawEllipse(QPointF(x + 1.5, 14), 4.2, 4.2)
+            pintor.setBrush(QColor("#ffffff"))
+            pintor.drawRoundedRect(QRectF(x, 11.2, 3.0, 5.6), 1.5, 1.5)
+        pintor.setBrush(QColor(255, 255, 255, 16))
+        pintor.setPen(QPen(QColor(255, 255, 255, 24), 0.7))
+        pintor.drawRoundedRect(QRectF(12, 30, 56, 30), 7, 7)
+        pintor.drawRoundedRect(QRectF(76, 30, 56, 30), 7, 7)
+        pintor.setPen(QColor("#f5f5f7"))
         fuente = pintor.font()
-        fuente.setFamily("Segoe UI")
-        fuente.setPixelSize(8)
+        fuente.setPixelSize(9)
+        fuente.setBold(True)
         pintor.setFont(fuente)
-        pintor.setPen(QColor(p["texto_tenue_solido"]))
-        pintor.drawText(QRectF(62, 17, 130, 12), Qt.AlignmentFlag.AlignLeft, "KALIX / TU ESPACIO")
-        fuente.setFamily("Georgia")
-        fuente.setPixelSize(15)
+        pintor.drawText(QRectF(18, 34, 46, 14), Qt.AlignmentFlag.AlignVCenter, "Kalix")
+        pintor.setPen(QColor("#a8d8ff"))
+        fuente.setBold(False)
+        fuente.setPixelSize(7)
         pintor.setFont(fuente)
-        pintor.setPen(QColor(p["texto"]))
-        pintor.drawText(QRectF(62, 35, 110, 22), Qt.AlignmentFlag.AlignLeft, "Tu espacio.")
-        pintor.setPen(Qt.PenStyle.NoPen)
-        radio = 20
-        for i in range(90):
-            y = 1 - (i + 0.5) / 45
-            r = math.sqrt(max(0, 1 - y * y))
-            a = i * math.pi * (3 - math.sqrt(5))
-            color = QColor(p["segundo"] if i % 5 == 0 else p["senal"])
-            color.setAlphaF(0.4 + (math.sin(a) + 1) * 0.2)
-            pintor.setBrush(color)
-            pintor.drawEllipse(QPointF(211 + r * math.cos(a) * radio, 60 + y * radio), 0.8, 0.8)
-        pintor.setBrush(QColor(p["superficie"]))
-        pintor.drawRoundedRect(QRectF(62, 82, 164, 11), 5, 5)
+        pintor.drawText(QRectF(18, 46, 46, 12), Qt.AlignmentFlag.AlignVCenter, "Obsidiana")
+        pintor.drawText(QRectF(82, 46, 46, 12), Qt.AlignmentFlag.AlignVCenter, "En vivo")
         pintor.end()
 
 
@@ -285,22 +219,7 @@ class FilaSeccion(QFrame):
 
 
 class SettingsWindow(QDialog):
-    """
-    FASE 3.1 - Panel de Configuración del Sistema.
-
-    Centro de control único de KALIX. Todo lo que el usuario puede ajustar
-    vive aquí, repartido en pestañas:
-
-        🎨 Apariencia  - colores, opacidad, fondo, overlay
-        🧠 IA y APIs   - proveedor, modelos, claves
-        🎙️ Voz         - voz TTS, micrófono, reconocimiento y palabra clave
-        ⚙️ Sistema     - seguridad, automatización, atajos
-        📁 Rutas       - carpetas de descargas, capturas y scripts
-        ☁️ Servicios   - Google Cloud e IoT
-
-    Las preferencias lógicas van al JSON (kalix_config.json) y las claves
-    secretas al .env, que nunca se muestra completo en pantalla.
-    """
+    """Panel de configuración de KALIX: preferencias lógicas en JSON y secretos en .env."""
 
     #: (umbral medido, mensaje de error). Medir el ruido bloquea dos segundos,
     #: así que corre en un hilo — y los widgets de Qt solo se tocan desde el
@@ -313,11 +232,8 @@ class SettingsWindow(QDialog):
     operacion_finalizada = pyqtSignal(object, object, object)
 
     PROVEEDORES = [
-        ("gemini_cli", "Gemini CLI + Antigravity (Google AI Pro)"),
-        ("agy_cli", "Antigravity CLI (modo agente directo)"),
+        ("agy_cli", "Antigravity CLI (Chat rápido + Agente)"),
         ("ollama", "Ollama (local, sin internet)"),
-        ("gemini", "Gemini API (clave en .env)"),
-        ("openai", "OpenAI API (clave en .env, opcional)"),
     ]
 
     ESFUERZOS_AGY = [
@@ -326,18 +242,10 @@ class SettingsWindow(QDialog):
         ("high", "Alto (tareas complejas)"),
     ]
 
-    MODELOS_GEMINI = [
-        "gemini-2.5-flash",
-        "gemini-2.5-pro",
-        "gemini-2.0-flash",
-    ]
-
-    MODELOS_OPENAI = ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"]
-
     def __init__(self, main_window):
         super().__init__()
         self.main_window = main_window
-        self.en_isla = getattr(main_window, "modo_isla", False) is True
+        self.en_isla = True
         self.config = ConfigManager()
         self.operacion_finalizada.connect(self._finalizar_operacion)
         self._panel_cerrado = False
@@ -346,14 +254,8 @@ class SettingsWindow(QDialog):
         self.setWindowTitle("Kalix · Preferencias")
         self.setObjectName("PreferenciasMateria")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setMinimumSize(*((650, 355) if self.en_isla else (860, 640)))
-        self.resize(1040, 800)
-
-        # --- Estado visual que se edita con diálogos, no con campos ---
-        self.current_bg_path = self.config.get("GUI", "bg_image") or ""
-        self.current_panel_rgb = self.config.get("GUI", "panel_rgb") or "30, 30, 46"
-        self.current_text_color = self.config.get("GUI", "text_color") or "#cba6f7"
-        self.current_accent_color = self.config.get("GUI", "accent_color") or "#00ffcc"
+        self.setMinimumSize(650, 355)
+        self.resize(804, 576)
 
         # --- Rutas ---
         home = os.path.expanduser("~")
@@ -380,11 +282,11 @@ class SettingsWindow(QDialog):
     def _snapshot_reinicio(self):
         """Valores que el núcleo solo relee al arrancar (LLMRouter lee el .env en su __init__)."""
         return {
-            "provider": self.config.get("IA", "provider") or "openai",
-            "gemini_key": os.getenv("GEMINI_API_KEY", ""),
-            "gemini_model": os.getenv("GEMINI_MODEL", ""),
-            "openai_key": os.getenv("OPENAI_API_KEY", ""),
-            "openai_model": os.getenv("OPENAI_MODEL", ""),
+            "provider": self.config.get("IA", "provider") or "agy_cli",
+            "agy_fast_model": self.config.get("IA", "agy_fast_model") or "gemini-4-hydrogen-low",
+            "agy_model": self.config.get("IA", "agy_model") or "",
+            "agy_effort": self.config.get("IA", "agy_effort") or "medium",
+            "agent_workspace": self.config.get("Paths", "agent_workspace") or "",
             "ollama_url": os.getenv("OLLAMA_URL", ""),
             "ollama_model": os.getenv("OLLAMA_MODEL", ""),
             "default_model": os.getenv("DEFAULT_MODEL", ""),
@@ -404,31 +306,21 @@ class SettingsWindow(QDialog):
     ]
 
     def _build_ui(self):
-        """
-        Riel de secciones a la izquierda y una página por sección a la derecha.
-
-        Antes eran cinco pestañas apretadas arriba; con el riel cada sección
-        tiene sitio para su nombre y una línea que explica qué hay dentro.
-        """
+        """Construye la barra/riel de secciones y sus páginas de configuración."""
         self.paleta = kalix_paletas.obtener(self.config.get("GUI", "paleta"))
 
         raiz = QVBoxLayout(self)
         raiz.setContentsMargins(0, 0, 0, 0)
         raiz.setSpacing(0)
 
-        # Cabecera editorial y navegación horizontal: toda la anchura queda
-        # disponible para leer ajustes y comparar sus controles.
         self.cabecera = QFrame()
         self.cabecera.setObjectName("CabeceraAjustes")
         cabecera_h = QHBoxLayout(self.cabecera)
-        cabecera_h.setContentsMargins(30, 24, 30, 14)
+        cabecera_h.setContentsMargins(12, 8, 10, 8)
         cabecera_h.setSpacing(24)
         cab_v = QVBoxLayout()
-        cab_v.setSpacing(9)
-        self.lbl_secciones = QLabel("KALIX / PREFERENCIAS")
-        self.lbl_secciones.setProperty("papel", "ceja")
-        cab_v.addWidget(self.lbl_secciones)
-        self.lbl_titulo_seccion = QLabel("A tu manera.")
+        cab_v.setSpacing(2)
+        self.lbl_titulo_seccion = QLabel(self.SECCIONES[0][1])
         self.lbl_titulo_seccion.setObjectName("TituloSeccion")
         cab_v.addWidget(self.lbl_titulo_seccion)
         self.lbl_sub_seccion = QLabel(self.SECCIONES[0][2])
@@ -436,70 +328,50 @@ class SettingsWindow(QDialog):
         self.lbl_sub_seccion.setWordWrap(True)
         cab_v.addWidget(self.lbl_sub_seccion)
         cabecera_h.addLayout(cab_v, 1)
-        if self.en_isla:
-            medio = QHBoxLayout()
-            medio.setContentsMargins(6, 4, 6, 0)
-            medio.setSpacing(4)
-            raiz.addLayout(medio, 1)
-            columna = QVBoxLayout()
-            columna.setSpacing(0)
-            columna.addWidget(self.cabecera)
-            cabecera_h.setContentsMargins(12, 8, 10, 8)
-            cab_v.setSpacing(2)
-            self.lbl_secciones.hide()
-        else:
-            raiz.addWidget(self.cabecera)
+
+        medio = QHBoxLayout()
+        medio.setContentsMargins(6, 4, 6, 0)
+        medio.setSpacing(4)
+        raiz.addLayout(medio, 1)
+        columna = QVBoxLayout()
+        columna.setSpacing(0)
+        columna.addWidget(self.cabecera)
 
         # ---------- riel ----------
         self.riel = QFrame()
         self.riel.setObjectName("RielAjustes")
-        riel_v = QVBoxLayout(self.riel) if self.en_isla else QHBoxLayout(self.riel)
-        if self.en_isla:
-            self.riel.setFixedWidth(174)
-            riel_v.setContentsMargins(8, 10, 8, 8)
-            riel_v.setSpacing(4)
-            rotulo = QLabel("Preferencias")
-            rotulo.setObjectName("TituloRiel")
-            riel_v.addWidget(rotulo)
-        else:
-            riel_v.setContentsMargins(30, 0, 30, 15)
-            riel_v.setSpacing(8)
+        self.riel.setFixedWidth(174)
+        riel_v = QVBoxLayout(self.riel)
+        riel_v.setContentsMargins(8, 10, 8, 8)
+        riel_v.setSpacing(4)
+        rotulo = QLabel("Preferencias")
+        rotulo.setObjectName("TituloRiel")
+        riel_v.addWidget(rotulo)
 
         self.botones_seccion = []
         for indice, (icono, nombre, _) in enumerate(self.SECCIONES):
             boton = FilaSeccion(icono, nombre)
-            boton.setMinimumHeight(34 if self.en_isla else 40)
-            if self.en_isla:
-                boton.setFixedHeight(36)
-                boton.layout().setContentsMargins(7, 2, 5, 2)
+            boton.setFixedHeight(36)
+            boton.layout().setContentsMargins(7, 2, 5, 2)
             boton.pulsada.connect(lambda i=indice: self._ir_a_seccion(i))
-            riel_v.addWidget(boton, 0 if self.en_isla else 1)
+            riel_v.addWidget(boton, 0)
             self.botones_seccion.append(boton)
-        if self.en_isla:
-            riel_v.addStretch()
-            medio.addWidget(self.riel)
-            medio.addLayout(columna, 1)
-        else:
-            raiz.addWidget(self.riel)
+        riel_v.addStretch()
+        medio.addWidget(self.riel)
+        medio.addLayout(columna, 1)
 
         self.paginas = PilaAnimada()
         for pagina in (self._build_visual_tab(), self._build_ia_tab(), self._build_voz_tab(),
                        self._build_sistema_tab(), self._build_servicios_tab()):
             self.paginas.addWidget(self._envolver_scroll(pagina))
-        if self.en_isla:
-            columna.addWidget(self.paginas, 1)
-            riel_v.addWidget(self.previa, alignment=Qt.AlignmentFlag.AlignHCenter)
-        else:
-            raiz.addWidget(self.paginas, 1)
-            cabecera_h.addWidget(self.previa)
+        columna.addWidget(self.paginas, 1)
+        riel_v.addWidget(self.previa, alignment=Qt.AlignmentFlag.AlignHCenter)
 
         # ---------- pie ----------
         self.pie = QFrame()
         self.pie.setObjectName("PieAjustes")
         pie_h = QHBoxLayout(self.pie)
-        pie_h.setContentsMargins(30, 16, 30, 18)
-        if self.en_isla:
-            pie_h.setContentsMargins(12, 7, 12, 7)
+        pie_h.setContentsMargins(12, 7, 12, 7)
         pie_h.setSpacing(9)
 
         self.btn_reset = QPushButton("Restablecer…")
@@ -532,178 +404,149 @@ class SettingsWindow(QDialog):
         self._ir_a_seccion(0)
 
     def _paleta_riel(self):
-        if self.en_isla:
-            return {
-                "senal": "#f5f5f7",
-                "segundo": "#5eb6ff",
-                "lienzo": "#0a0a0d",
-                "mate": "#141419",
-                "superficie": "#1f1f28",
-                "texto": "#f5f5f7",
-                "texto_tenue_solido": "#9494a1",
-                "borde": "rgba(255, 255, 255, 0.14)",
-            }
-        return self.paleta
+        return {
+            "senal": "#f5f5f7",
+            "segundo": "#5eb6ff",
+            "lienzo": "#0a0a0d",
+            "mate": "#141419",
+            "superficie": "#1f1f28",
+            "texto": "#f5f5f7",
+            "texto_tenue_solido": "#9494a1",
+            "borde": "rgba(255, 255, 255, 0.14)",
+        }
 
     def _ir_a_seccion(self, indice):
         """Cambia de página y actualiza el riel y la cabecera."""
         self.paginas.setCurrentIndex(indice)
-        icono, nombre, subtitulo = self.SECCIONES[indice]
-        self.lbl_titulo_seccion.setText(("A tu manera.", "Cómo piensa Kalix.", "Una voz cercana.",
-                                         "Tú tienes el control.", "Todo en su lugar.")[indice])
+        _, nombre, subtitulo = self.SECCIONES[indice]
+        self.lbl_titulo_seccion.setText(nombre)
         self.lbl_sub_seccion.setText(subtitulo)
-        if self.en_isla:
-            self.lbl_titulo_seccion.setText(nombre)
-            self.previa.setVisible(indice == 0)
+        self.previa.setVisible(indice == 0)
         pal_riel = self._paleta_riel()
         for numero, boton in enumerate(self.botones_seccion):
             boton.marcar(numero == indice, pal_riel)
 
     def _aplicar_estilo_panel(self):
-        """Preferencias de Materia: papel continuo, jerarquía editorial y controles comunes."""
+        """Preferencias de la isla con estética Obsidiana Kalix."""
         p = self.paleta
-        borde = p.get("borde", p["superficie"])
-        self.setStyleSheet(controles_materia(p) + f"""
-            QDialog#PreferenciasMateria {{ background: {p['lienzo']}; }}
-            QFrame#CabeceraAjustes {{ background: transparent; border: none; }}
-            QLabel#TituloSeccion {{ font-family: Georgia; font-size: 34px; font-weight: 400; }}
-            QLabel#SubSeccion {{ color: {p['texto_tenue_solido']}; font-size: 12px; }}
-            QFrame#RielAjustes {{ border: none; border-bottom: 1px solid {borde}; }}
-            QFrame#FilaSeccion {{ border: 1px solid transparent; border-radius: 9px; }}
-            QFrame#FilaSeccion:hover, QFrame#FilaSeccion:focus {{ background: {p['superficie']}; }}
-            QLabel#NombreSeccion {{ color: {p['texto_tenue_solido']}; font-size: 12px; }}
-            QFrame#TarjetaAjustes {{ background: {p['mate']}; border: 1px solid {borde}; border-radius: 14px; }}
-            QLabel#TituloTarjeta {{ color: {p['senal']}; font-size: 10px; letter-spacing: 1.6px;
-                padding: 18px 20px 14px 20px; border-bottom: 1px solid {borde}; }}
-            QFrame#FilaAjuste {{ background: transparent; border: none; border-bottom: 1px solid {borde}; }}
-            QLabel#EtiquetaAjuste {{ color: {p['texto']}; font-size: 13px; font-weight: 600; }}
-            QLabel#AyudaAjuste {{ color: {p['texto_tenue_solido']}; font-size: 11px; }}
-            QLabel#ValorAjuste {{ color: {p['senal']}; font-family: Consolas; font-size: 11px; min-width: 42px; }}
-            QFrame#PieAjustes {{ background: {p['lienzo']}; border: none; border-top: 1px solid {borde}; }}
-            QPushButton#BotonReset {{ background: transparent; color: {p['texto_tenue_solido']}; }}
-            QPushButton#BotonGuardar {{ background: {p['senal']}; color: {p['lienzo']}; border: none; font-weight: 600; }}
-            QPushButton#BotonAcento {{ background: {p['superficie']}; color: {p['senal']}; }}
+        self.setStyleSheet(controles_materia(p) + """
+            QDialog#PreferenciasMateria, QFrame#PieAjustes {
+                background: #08080a;
+                color: #f5f5f7;
+            }
+            QFrame#CabeceraAjustes { background: transparent; border: none; }
+            QFrame#PieAjustes { border: none; border-top: 1px solid rgba(255, 255, 255, 0.07); }
+            QFrame#RielAjustes {
+                background: transparent;
+                border: none;
+                border-right: 1px solid rgba(255, 255, 255, 0.07);
+                border-radius: 0px;
+            }
+            QFrame#FilaSeccion { border: 1px solid transparent; border-radius: 9px; }
+            QFrame#FilaSeccion:hover, QFrame#FilaSeccion:focus { background: #1f1f28; }
+            QLabel#NombreSeccion { color: #9494a1; font-size: 12px; }
+            QFrame#TarjetaAjustes {
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #14141c, stop:0.75 #111118, stop:1 #161822);
+                border: 1px solid rgba(255, 255, 255, 0.09);
+                border-radius: 15px;
+            }
+            QFrame#FilaAjuste { background: transparent; border: none; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
+            QLabel#TituloSeccion { font-family: 'Segoe UI'; font-size: 21px; font-weight: 700; color: #ffffff; }
+            QLabel#SubSeccion, QLabel#AyudaAjuste, QLabel[papel='ayuda'] { color: #9a9aa8; font-size: 11px; }
+            QLabel#SubSeccion { font-size: 12px; }
+            QLabel#TituloRiel { font-size: 14px; font-weight: 700; color: #ffffff; padding: 4px 8px 8px; }
+            QLabel#TituloTarjeta {
+                color: #5eb6ff;
+                font: 600 10px 'Consolas', monospace;
+                padding: 11px 16px;
+                letter-spacing: 1.5px;
+                border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+            }
+            QLabel#EtiquetaAjuste { color: #f5f5f7; font-size: 13px; font-weight: 600; }
+            QLabel#ValorAjuste {
+                color: #ffffff;
+                font: 700 11px 'Consolas', monospace;
+                background: rgba(255, 255, 255, 0.07);
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 8px;
+                padding: 1px 8px;
+                max-height: 22px;
+                min-width: 42px;
+            }
+            QLineEdit, QPlainTextEdit, QComboBox, QSpinBox {
+                background: #181820;
+                color: #f5f5f7;
+                border: 1px solid rgba(255, 255, 255, 0.10);
+                border-radius: 9px;
+                padding: 6px 10px;
+            }
+            QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus {
+                border-color: rgba(255, 255, 255, 0.30);
+            }
+            QComboBox QAbstractItemView {
+                background: #16161d;
+                color: #f5f5f7;
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                selection-background-color: #262632;
+            }
+            QPushButton {
+                background: #1b1b23;
+                color: #ececf2;
+                border: 1px solid rgba(255, 255, 255, 0.10);
+                border-radius: 10px;
+                padding: 6px 12px;
+            }
+            QPushButton:hover { background: #252530; border-color: rgba(255, 255, 255, 0.22); }
+            QPushButton#BotonReset {
+                background: transparent;
+                color: #9a9aa7;
+                border: 1px solid rgba(255, 255, 255, 0.08);
+            }
+            QPushButton#BotonReset:hover { color: #f5f5f7; background: rgba(255, 255, 255, 0.05); }
+            QPushButton#BotonGuardar {
+                background: #f5f5f7;
+                color: #09090b;
+                border: 1px solid #f5f5f7;
+                font-weight: 600;
+            }
+            QPushButton#BotonGuardar:hover { background: #ffffff; }
+            QPushButton#BotonAcento {
+                background: #23232e;
+                color: #f5f5f7;
+                border: 1px solid rgba(255, 255, 255, 0.16);
+                font-weight: 600;
+            }
+            QSlider::groove:horizontal { height: 6px; border-radius: 3px; background: #26262f; }
+            QSlider::sub-page:horizontal { height: 6px; border-radius: 3px; background: #f5f5f7; }
+            QSlider::handle:horizontal { width: 14px; height: 14px; margin: -4px 0; border-radius: 7px; background: #ffffff; }
+            QScrollBar:vertical { background: transparent; width: 6px; }
+            QScrollBar::handle:vertical { background: rgba(255, 255, 255, 0.16); border-radius: 3px; min-height: 24px; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
         """)
-        if self.en_isla:
-            self.setStyleSheet(self.styleSheet() + """
-                QDialog#PreferenciasMateria, QFrame#PieAjustes {
-                    background: #08080a;
-                    color: #f5f5f7;
-                }
-                QFrame#PieAjustes { border-top: 1px solid rgba(255, 255, 255, 0.07); }
-                QFrame#RielAjustes {
-                    background: transparent;
-                    border: none;
-                    border-right: 1px solid rgba(255, 255, 255, 0.07);
-                    border-radius: 0px;
-                }
-                QFrame#TarjetaAjustes {
-                    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                        stop:0 #14141c, stop:0.75 #111118, stop:1 #161822);
-                    border: 1px solid rgba(255, 255, 255, 0.09);
-                    border-radius: 15px;
-                }
-                QFrame#FilaAjuste { border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
-                QLabel#TituloSeccion { font-family: 'Segoe UI'; font-size: 21px; font-weight: 700; color: #ffffff; }
-                QLabel#SubSeccion, QLabel#AyudaAjuste, QLabel[papel='ayuda'] { color: #9a9aa8; }
-                QLabel#TituloRiel { font-size: 14px; font-weight: 700; color: #ffffff; padding: 4px 8px 8px; }
-                QLabel#TituloTarjeta {
-                    color: #5eb6ff;
-                    font: 600 10px 'Consolas', monospace;
-                    padding: 11px 16px;
-                    letter-spacing: 1.5px;
-                    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-                }
-                QLabel#EtiquetaAjuste { color: #f5f5f7; font-size: 13px; font-weight: 600; }
-                QLabel#ValorAjuste {
-                    color: #ffffff;
-                    font: 700 11px 'Consolas', monospace;
-                    background: rgba(255, 255, 255, 0.07);
-                    border: 1px solid rgba(255, 255, 255, 0.08);
-                    border-radius: 8px;
-                    padding: 1px 8px;
-                    max-height: 22px;
-                }
-                QLineEdit, QPlainTextEdit, QComboBox, QSpinBox {
-                    background: #181820;
-                    color: #f5f5f7;
-                    border: 1px solid rgba(255, 255, 255, 0.10);
-                    border-radius: 9px;
-                    padding: 6px 10px;
-                }
-                QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus {
-                    border-color: rgba(255, 255, 255, 0.30);
-                }
-                QComboBox QAbstractItemView {
-                    background: #16161d;
-                    color: #f5f5f7;
-                    border: 1px solid rgba(255, 255, 255, 0.12);
-                    selection-background-color: #262632;
-                }
-                QPushButton {
-                    background: #1b1b23;
-                    color: #ececf2;
-                    border: 1px solid rgba(255, 255, 255, 0.10);
-                    border-radius: 10px;
-                    padding: 6px 12px;
-                }
-                QPushButton:hover { background: #252530; border-color: rgba(255, 255, 255, 0.22); }
-                QPushButton#BotonReset {
-                    background: transparent;
-                    color: #9a9aa7;
-                    border: 1px solid rgba(255, 255, 255, 0.08);
-                }
-                QPushButton#BotonReset:hover { color: #f5f5f7; background: rgba(255, 255, 255, 0.05); }
-                QPushButton#BotonGuardar {
-                    background: #f5f5f7;
-                    color: #09090b;
-                    border: 1px solid #f5f5f7;
-                    font-weight: 600;
-                }
-                QPushButton#BotonGuardar:hover { background: #ffffff; }
-                QPushButton#BotonAcento {
-                    background: #23232e;
-                    color: #f5f5f7;
-                    border: 1px solid rgba(255, 255, 255, 0.16);
-                    font-weight: 600;
-                }
-                QSlider::groove:horizontal { height: 6px; border-radius: 3px; background: #26262f; }
-                QSlider::sub-page:horizontal { height: 6px; border-radius: 3px; background: #f5f5f7; }
-                QSlider::handle:horizontal { width: 14px; height: 14px; margin: -4px 0; border-radius: 7px; background: #ffffff; }
-                QScrollBar:vertical { background: transparent; width: 6px; }
-                QScrollBar::handle:vertical { background: rgba(255, 255, 255, 0.16); border-radius: 3px; min-height: 24px; }
-                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-            """)
         pal_riel = self._paleta_riel()
         for indice, boton in enumerate(self.botones_seccion):
             boton.marcar(indice == self.paginas.currentIndex(), pal_riel)
 
     def _envolver_scroll(self, widget):
-        """
-        Cada pestaña va dentro de un área con scroll: así el panel sigue
-        siendo usable en pantallas pequeñas o con escalado de Windows al 150%,
-        en vez de cortar los controles de abajo.
-        """
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        # Nunca hacia los lados: si algo no cabe a lo ancho, se comprime.
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        if self.en_isla:
-            widget.layout().setContentsMargins(9, 4, 9, 8)
-            widget.layout().setSpacing(10)
-            for fila in widget.findChildren(QFrame, "FilaAjuste"):
-                caja = fila.layout()
-                caja.setContentsMargins(12, 8, 12, 8)
-                caja.setSpacing(12)
-                if caja.count() == 2:
-                    caja.itemAt(0).widget().setMinimumWidth(130)
-                    control = caja.itemAt(1).widget()
-                    control.setFixedWidth(min(224, control.maximumWidth()))
-            for combo in widget.findChildren(QComboBox):
-                if not combo.toolTip():
-                    combo.setToolTip(combo.currentText())
-                    combo.currentTextChanged.connect(combo.setToolTip)
+        widget.layout().setContentsMargins(9, 4, 9, 8)
+        widget.layout().setSpacing(10)
+        for fila in widget.findChildren(QFrame, "FilaAjuste"):
+            caja = fila.layout()
+            caja.setContentsMargins(12, 8, 12, 8)
+            caja.setSpacing(12)
+            if caja.count() == 2:
+                caja.itemAt(0).widget().setMinimumWidth(130)
+                control = caja.itemAt(1).widget()
+                control.setFixedWidth(min(224, control.maximumWidth()))
+        for combo in widget.findChildren(QComboBox):
+            if not combo.toolTip():
+                combo.setToolTip(combo.currentText())
+                combo.currentTextChanged.connect(combo.setToolTip)
         scroll.setWidget(widget)
         return scroll
 
@@ -759,8 +602,8 @@ class SettingsWindow(QDialog):
         layout.setSpacing(16)
 
         # ---------- vista previa ----------
-        self.previa = VistaPrevia(isla=self.en_isla)
-        self.previa.setFixedSize(*((132, 66) if self.en_isla else (250, 112)))
+        self.previa = VistaPrevia()
+        self.previa.setFixedSize(132, 66)
 
         # ---------- tarjeta: KALIX ----------
         tarjeta_kalix = TarjetaAjustes("Identidad")
@@ -885,46 +728,6 @@ class SettingsWindow(QDialog):
             op_layout,
         )
 
-        fondo_widget = QWidget()
-        fondo_transparente(fondo_widget)
-        fondo_layout = QHBoxLayout(fondo_widget)
-        fondo_layout.setContentsMargins(0, 0, 0, 0)
-        fondo_layout.setSpacing(7)
-        self.btn_bg = QPushButton(
-            f"🖼️ {os.path.basename(self.current_bg_path)}" if self.current_bg_path
-            else "🖼️ Buscar imagen..."
-        )
-        self.btn_bg.setToolTip(self.current_bg_path or "Ninguna imagen de fondo seleccionada")
-        self.btn_bg.clicked.connect(self._choose_bg_image)
-        self.btn_bg_clear = QPushButton("Quitar")
-        self.btn_bg_clear.setFixedWidth(66)
-        self.btn_bg_clear.clicked.connect(self._clear_bg_image)
-        fondo_layout.addWidget(self.btn_bg, 1)
-        fondo_layout.addWidget(self.btn_bg_clear)
-        tarjeta_ventana.agregar_fila(
-            "Imagen de fondo",
-            self._descripcion_fondo(),
-            fondo_widget,
-        )
-
-        # Cuánta luz se le deja a esa imagen. Lo leía _apply_custom_styles()
-        # desde el principio; el control faltaba.
-        self.combo_fondo_modo = QComboBox()
-        for clave, etiqueta in [
-            ("foto", "Foto — a plena luz"),
-            ("tenue", "Tenue — atenuada al 55 %"),
-            ("solido", "Sólido — sin foto, solo el color de la paleta"),
-        ]:
-            self.combo_fondo_modo.addItem(etiqueta, clave)
-        indice = self.combo_fondo_modo.findData(self.config.get("GUI", "fondo_modo") or "tenue")
-        if indice >= 0:
-            self.combo_fondo_modo.setCurrentIndex(indice)
-        tarjeta_ventana.agregar_fila(
-            "Intensidad del fondo",
-            "Con Sólido la imagen deja de pintarse, pero se conserva por si la quieres de vuelta.",
-            self.combo_fondo_modo,
-        )
-
         self.combo_densidad = QComboBox()
         for clave, etiqueta in [
             ("compacta", "Compacta — cabe más en pantalla"),
@@ -958,8 +761,8 @@ class SettingsWindow(QDialog):
         tarjeta_ventana.agregar_bloque(self.check_tinte)
         layout.addWidget(tarjeta_ventana)
 
-        # ---------- tarjeta: HUD ----------
-        tarjeta_hud = TarjetaAjustes("Voz y gestos" if self.en_isla else "HUD flotante")
+        # ---------- tarjeta: Voz y gestos ----------
+        tarjeta_hud = TarjetaAjustes("Voz y gestos")
 
         hud_layout = QHBoxLayout()
         hud_layout.setContentsMargins(0, 0, 0, 0)
@@ -974,29 +777,23 @@ class SettingsWindow(QDialog):
         hud_layout.addWidget(self.overlay_slider)
         hud_layout.addWidget(self.overlay_value_label)
         tarjeta_hud.agregar_fila(
-            "Intensidad del fondo" if self.en_isla else "Opacidad del HUD",
-            "Cambia el fondo de Voz y gestos sin atenuar los controles." if self.en_isla else
-            "Se previsualiza al instante sobre el propio HUD.",
+            "Intensidad del fondo",
+            "Cambia el fondo de Voz y gestos sin atenuar los controles.",
             hud_layout,
         )
 
-        self.check_hud_inicio = QCheckBox("Mostrar el HUD flotante al arrancar KALIX")
+        self.check_hud_inicio = QCheckBox("Mostrar la isla plegada también al iniciar en la bandeja")
         self.check_hud_inicio.setChecked(bool(self.config.get("Overlay", "show_on_startup")))
         tarjeta_hud.agregar_bloque(self.check_hud_inicio)
 
-        # La clave estaba en los valores de fábrica desde el principio y no
-        # la leía nadie: el HUD montaba WindowStaysOnTopHint sin preguntar.
-        self.check_hud_encima = QCheckBox("Mantener el HUD por encima de las demás ventanas")
+        self.check_hud_encima = QCheckBox("Mantener la isla sobre las demás ventanas")
         self.check_hud_encima.setChecked(bool(self.config.get("Overlay", "always_on_top")))
-        self.check_hud_encima.setToolTip(
-            "Apagado, el HUD se comporta como una ventana normal y se puede tapar.\n"
-            "Cambiarlo obliga a rehacer la ventana del HUD, así que parpadea una vez."
-        )
+        self.check_hud_encima.setToolTip("Se aplica a la isla completa.")
         tarjeta_hud.agregar_bloque(self.check_hud_encima)
         layout.addWidget(tarjeta_hud)
 
-        tarjeta_mascota = TarjetaAjustes("Mimo · Mascota de escritorio")
-        self.check_mascota = QCheckBox("Mostrar la mascota en el escritorio")
+        tarjeta_mascota = TarjetaAjustes("Mimo · Compañía en la isla")
+        self.check_mascota = QCheckBox("Mostrar a Mimo dentro de la isla")
         self.check_mascota.setChecked(bool(self.config.get("Mascota", "visible")))
         tarjeta_mascota.agregar_bloque(self.check_mascota)
         self.check_mascota_animada = QCheckBox("Animar la mascota")
@@ -1006,58 +803,12 @@ class SettingsWindow(QDialog):
         self.spin_mascota.setRange(72, 180)
         self.spin_mascota.setSuffix(" px")
         self.spin_mascota.setValue(int(self.config.get("Mascota", "tamano") or 112))
-        if getattr(self.main_window, "modo_isla", False):
-            self.check_hud_inicio.setText("Mostrar la isla plegada también al iniciar en la bandeja")
-            self.check_hud_encima.setText("Mantener la isla sobre las demás ventanas")
-            self.check_hud_encima.setToolTip("Se aplica a la isla completa.")
-            self.check_mascota.setText("Mostrar a Mimo dentro de la isla")
-            tarjeta_mascota.agregar_fila("Tamaño", "Tamaño de Mimo en su panel.", self.spin_mascota)
-        else:
-            tarjeta_mascota.agregar_fila("Tamaño", "Arrástrala para moverla. Doble clic para abrir Kalix.", self.spin_mascota)
-            tarjeta_mascota.agregar_fila("En segundo plano", "Sigue visible al cerrar la ventana de Kalix. "
-                                         "Al apagar Kalix también se cierra la mascota.", QLabel("Escritorio"))
+        tarjeta_mascota.agregar_fila("Tamaño", "Tamaño de Mimo en su panel.", self.spin_mascota)
         layout.addWidget(tarjeta_mascota)
 
-        # ---------- tarjeta: colores heredados ----------
-        tarjeta_legado = TarjetaAjustes("Colores sueltos (heredados)")
-        colores_widget = QWidget()
-        fondo_transparente(colores_widget)
-        color_layout = QHBoxLayout(colores_widget)
-        color_layout.setContentsMargins(0, 0, 0, 0)
-        color_layout.setSpacing(7)
-        self.btn_color_panel = QPushButton("Paneles")
-        self.btn_color_panel.clicked.connect(self._choose_panel_color)
-        self.btn_color_texto = QPushButton("Texto")
-        self.btn_color_texto.clicked.connect(self._choose_text_color)
-        self.btn_color_acento = QPushButton("Acento")
-        self.btn_color_acento.clicked.connect(self._choose_accent_color)
-        for boton in (self.btn_color_panel, self.btn_color_texto, self.btn_color_acento):
-            boton.setToolTip("Ya no afecta a la ventana: desde que hay paletas, manda la Paleta.")
-            color_layout.addWidget(boton)
-        tarjeta_legado.agregar_fila(
-            "Colores a mano",
-            "De antes de las paletas. Se conservan por si vuelves a un KALIX anterior.",
-            colores_widget,
-            ancho_control=250,
-        )
-        layout.addWidget(tarjeta_legado)
-
         layout.addStretch()
-        self._refrescar_swatches_color()
         self._refrescar_previa()   # la miniatura arranca ya con lo que hay guardado
         return tab
-
-    def _descripcion_fondo(self):
-        """Nombre y tamaño real de la imagen, como en la maqueta."""
-        if not self.current_bg_path or not os.path.exists(self.current_bg_path):
-            return "Sin imagen: se usa el color de la paleta."
-        try:
-            imagen = QPixmap(self.current_bg_path)
-            if not imagen.isNull():
-                return f"{os.path.basename(self.current_bg_path)} · {imagen.width()} × {imagen.height()}"
-        except Exception:
-            pass
-        return os.path.basename(self.current_bg_path)
 
     def _on_alpha_changed(self, valor):
         self.alpha_value_label.setText(f"{valor}%")
@@ -1077,7 +828,6 @@ class SettingsWindow(QDialog):
         previa.set_datos(
             paleta=kalix_paletas.obtener(self.combo_paleta.currentData()),
             alfa=self.alpha_slider.value() / 100.0,
-            ruta_fondo=self.current_bg_path,
         )
 
     # =======================================================
@@ -1087,44 +837,53 @@ class SettingsWindow(QDialog):
         tab, layout = self._pagina()
 
         # ---------- cerebro principal ----------
-        tarjeta = TarjetaAjustes("Cerebro")
+        tarjeta = TarjetaAjustes("Cerebro de IA")
         self.combo_proveedor = QComboBox()
         for valor, etiqueta in self.PROVEEDORES:
             self.combo_proveedor.addItem(etiqueta, valor)
-        indice = self.combo_proveedor.findData(self.config.get("IA", "provider") or "gemini_cli")
-        if indice >= 0:
-            self.combo_proveedor.setCurrentIndex(indice)
+        indice = self.combo_proveedor.findData(self.config.get("IA", "provider") or "agy_cli")
+        self.combo_proveedor.setCurrentIndex(indice if indice >= 0 else 0)
         tarjeta.agregar_fila(
-            "Proveedor principal",
-            "Quién piensa por defecto. Cambiarlo necesita reiniciar KALIX.",
+            "Cerebro principal",
+            "Antigravity en doble velocidad (chat rápido + agente) u Ollama local sin internet.",
             self.combo_proveedor,
         )
-
-        self.check_fallback = QCheckBox("Si el principal falla, probar los otros")
-        self.check_fallback.setChecked(bool(self.config.get("IA", "auto_fallback")))
-        tarjeta.agregar_bloque(self.check_fallback)
+        self.check_respaldo = QCheckBox("Usar el otro cerebro como respaldo automático si el principal falla")
+        self.check_respaldo.setChecked(bool(self.config.get("IA", "auto_fallback", False)))
+        tarjeta.agregar_bloque(self.check_respaldo)
         layout.addWidget(tarjeta)
 
-        # ---------- CLIs de Google AI Pro (sin costo extra de API) ----------
-        tarjeta_cli = TarjetaAjustes("CLIs de Google AI Pro (Gemini + Antigravity)")
+        # ---------- Doble velocidad de Antigravity ----------
+        tarjeta_cli = TarjetaAjustes("Antigravity CLI (Doble velocidad)")
+        self.input_agy_fast_model = QLineEdit()
+        self.input_agy_fast_model.setText(
+            self.config.get("IA", "agy_fast_model") or "gemini-4-hydrogen-low"
+        )
+        self.input_agy_fast_model.setPlaceholderText("gemini-4-hydrogen-low")
+        tarjeta_cli.agregar_fila(
+            "Modelo rápido (chat)",
+            "Usado en preguntas y conversación (modo plan, esfuerzo bajo, sin editar archivos).",
+            self.input_agy_fast_model,
+        )
+
         self.combo_effort_agy = QComboBox()
         for valor, etiqueta in self.ESFUERZOS_AGY:
             self.combo_effort_agy.addItem(etiqueta, valor)
-        idx_eff = self.combo_effort_agy.findData(self.config.get("IA", "agy_effort") or "low")
+        idx_eff = self.combo_effort_agy.findData(self.config.get("IA", "agy_effort") or "medium")
         if idx_eff >= 0:
             self.combo_effort_agy.setCurrentIndex(idx_eff)
         tarjeta_cli.agregar_fila(
-            "Esfuerzo de Antigravity",
+            "Esfuerzo en tareas de agente",
             "Nivel de razonamiento cuando KALIX programa o crea documentos.",
             self.combo_effort_agy,
         )
 
         self.input_agy_model = QLineEdit()
         self.input_agy_model.setText(self.config.get("IA", "agy_model") or "")
-        self.input_agy_model.setPlaceholderText("Automático (recomendado)")
+        self.input_agy_model.setPlaceholderText("Automático (potente, recomendado)")
         tarjeta_cli.agregar_fila(
-            "Modelo de Antigravity",
-            "Déjalo vacío para usar el modelo predeterminado de agy.",
+            "Modelo de agente (tareas)",
+            "Déjalo vacío para usar el modelo predeterminado de Antigravity.",
             self.input_agy_model,
         )
 
@@ -1137,7 +896,7 @@ class SettingsWindow(QDialog):
             self.input_workspace_agente,
         )
 
-        self.btn_verificar_clis = QPushButton("Verificar CLIs instalados")
+        self.btn_verificar_clis = QPushButton("Verificar Antigravity CLI")
         self.btn_verificar_clis.clicked.connect(self._verificar_clis_locales)
         tarjeta_cli.agregar_bloque(self.btn_verificar_clis)
         layout.addWidget(tarjeta_cli)
@@ -1190,39 +949,6 @@ class SettingsWindow(QDialog):
         self.combo_personalidad.currentIndexChanged.connect(self._refrescar_personalidad)
         self._refrescar_personalidad()
         layout.addWidget(tarjeta_pers)
-
-        # ---------- gemini ----------
-        tarjeta_gemini = TarjetaAjustes("Gemini (Google)")
-        self.input_gemini = QLineEdit()
-        self.input_gemini.setText(os.getenv("GEMINI_API_KEY", ""))
-        self.input_gemini.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
-        self.input_gemini.setPlaceholderText("AIza...")
-        tarjeta_gemini.agregar_fila("Clave de API", "Se guarda en el .env, nunca en el JSON.", self.input_gemini)
-
-        self.combo_modelo_gemini = QComboBox()
-        self.combo_modelo_gemini.setEditable(True)
-        self.combo_modelo_gemini.addItems(self.MODELOS_GEMINI)
-        modelo_actual = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-        self.combo_modelo_gemini.setCurrentText(
-            modelo_actual if modelo_actual.startswith("gemini") else "gemini-2.5-flash"
-        )
-        tarjeta_gemini.agregar_fila("Modelo", "Tareas sencillas y respaldo si OpenAI falla o alcanza un límite externo.", self.combo_modelo_gemini)
-        layout.addWidget(tarjeta_gemini)
-
-        # ---------- openai ----------
-        tarjeta_ai = TarjetaAjustes("OpenAI · cerebro principal")
-        self.input_openai = QLineEdit(os.getenv("OPENAI_API_KEY", ""))
-        self.input_openai.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
-        self.input_openai.setPlaceholderText("sk-...")
-        tarjeta_ai.agregar_fila("Clave de API", "Se guarda en .env. La API se factura por separado.", self.input_openai)
-        self.combo_modelo_openai = QComboBox()
-        self.combo_modelo_openai.addItems(self.MODELOS_OPENAI)
-        self.combo_modelo_openai.setCurrentText(os.getenv("OPENAI_MODEL", "gpt-6-luna"))
-        tarjeta_ai.agregar_fila("Modelo", "Luna es el modelo económico de la captura; Sol y Astra cuestan más.", self.combo_modelo_openai)
-        self.check_gemini_simple = QCheckBox("Enviar saludos, textos breves y tareas sencillas identificadas a Gemini")
-        self.check_gemini_simple.setChecked(bool(self.config.get("IA", "gemini_simple", True)))
-        tarjeta_ai.agregar_bloque(self.check_gemini_simple)
-        layout.addWidget(tarjeta_ai)
 
         # ---------- ollama ----------
         tarjeta_ollama = TarjetaAjustes("Ollama (local, sin internet)")
@@ -1316,15 +1042,14 @@ class SettingsWindow(QDialog):
         if error:
             QMessageBox.critical(self, "CLIs de IA", f"No pude comprobar los CLIs:\n{error}")
             return
-        g = estado.get("gemini_cli", {})
         a = estado.get("agy_cli", {})
         msg = (
-            f"Gemini CLI: {'Disponible' if g.get('disponible') else 'No encontrado'}\n"
-            f"  {g.get('ruta') or 'Instalar con: npm.cmd install -g @google/gemini-cli'}\n\n"
             f"Antigravity CLI (agy): {'Disponible' if a.get('disponible') else 'No encontrado'}\n"
-            f"  {a.get('ruta') or 'No detectado en el PATH'}"
+            f"  {a.get('ruta') or 'No detectado en el PATH'}\n\n"
+            f"Modo chat rápido: {self.input_agy_fast_model.text().strip() or 'gemini-4-hydrogen-low'} (plan / low)\n"
+            f"Modo agente: {self.input_agy_model.text().strip() or 'Automático'} (auto / {self.combo_effort_agy.currentData() or 'medium'})"
         )
-        QMessageBox.information(self, "Estado de los CLIs de IA", msg)
+        QMessageBox.information(self, "Estado de Antigravity CLI", msg)
 
     def _detectar_modelos_ollama(self):
         """Consulta al servidor de Ollama qué modelos hay descargados."""
@@ -1436,16 +1161,15 @@ class SettingsWindow(QDialog):
         # depende del cuarto y del micrófono. El botón lo mide y lo propone.
         umbral_widget = QWidget()
         fondo_transparente(umbral_widget)
-        umbral_caja = QHBoxLayout(umbral_widget)
+        umbral_caja = QVBoxLayout(umbral_widget)
         umbral_caja.setContentsMargins(0, 0, 0, 0)
-        umbral_caja.setSpacing(7)
+        umbral_caja.setSpacing(6)
         self.spin_umbral = QSpinBox()
         self.spin_umbral.setRange(0, 4000)
         self.spin_umbral.setSingleStep(50)
         self.spin_umbral.setValue(int(self.config.get("Voice", "energy_threshold") or 0))
         self.spin_umbral.setSpecialValueText("Automático")
         self.btn_medir_ruido = QPushButton("Medir")
-        self.btn_medir_ruido.setFixedWidth(66)
         self.btn_medir_ruido.setToolTip(
             "Escucha dos segundos tu habitación en silencio y propone el umbral"
         )
@@ -1455,7 +1179,6 @@ class SettingsWindow(QDialog):
         # de los altavoces en vez del silencio de la sala. El silencio no
         # es lo que hay que superar; el eco sí.
         self.btn_medir_eco = QPushButton("Contra mi voz")
-        self.btn_medir_eco.setFixedWidth(110)
         self.btn_medir_eco.setToolTip(
             "KALIX habla unos segundos, se escucha por tu micrófono y calcula\n"
             "el umbral a partir de su propio eco. Es el que evita que se oiga\n"
@@ -1463,9 +1186,13 @@ class SettingsWindow(QDialog):
         )
         self.btn_medir_eco.clicked.connect(self._medir_eco)
 
-        umbral_caja.addWidget(self.spin_umbral, 1)
-        umbral_caja.addWidget(self.btn_medir_ruido)
-        umbral_caja.addWidget(self.btn_medir_eco)
+        umbral_botones = QHBoxLayout()
+        umbral_botones.setContentsMargins(0, 0, 0, 0)
+        umbral_botones.setSpacing(6)
+        umbral_botones.addWidget(self.btn_medir_ruido, 1)
+        umbral_botones.addWidget(self.btn_medir_eco, 2)
+        umbral_caja.addWidget(self.spin_umbral)
+        umbral_caja.addLayout(umbral_botones)
         tarjeta_mic.agregar_fila(
             "Umbral de escucha",
             "Qué tan fuerte tiene que ser un sonido para contar como voz. Súbelo si KALIX reacciona al ruido de fondo.",
@@ -1533,8 +1260,6 @@ class SettingsWindow(QDialog):
             "int8 es lo que corresponde sin tarjeta gráfica. float16 solo tiene sentido con GPU.",
             self.combo_whisper_computo,
         )
-
-        self.combo_motor_stt.currentIndexChanged.connect(self._refrescar_filas_stt)
         layout.addWidget(tarjeta_stt)
 
         # ---------- conversación abierta ----------
@@ -1547,42 +1272,8 @@ class SettingsWindow(QDialog):
         tarjeta_conversacion.agregar_bloque(ayuda_conversacion)
         layout.addWidget(tarjeta_conversacion)
 
-        self._refrescar_filas_stt()
-
         layout.addStretch()
         return tab
-
-    def _control_decimal(self, valor):
-        """
-        Deslizador para un ajuste que va de 0,00 a 1,00.
-
-        Los dos umbrales de la palabra clave son fracciones y QSpinBox solo
-        maneja enteros, así que por dentro se mueve en centésimas y se muestra
-        con coma. Devuelve (layout, deslizador): el segundo hace falta para
-        leer el valor al guardar y al restablecer.
-        """
-        caja = QHBoxLayout()
-        caja.setContentsMargins(0, 0, 0, 0)
-        caja.setSpacing(10)
-
-        deslizador = QSlider(Qt.Orientation.Horizontal)
-        deslizador.setRange(0, 100)
-        deslizador.setValue(int(round(float(valor) * 100)))
-
-        etiqueta = QLabel(f"{deslizador.value() / 100:.2f}")
-        etiqueta.setObjectName("ValorAjuste")
-        deslizador.valueChanged.connect(lambda v: etiqueta.setText(f"{v / 100:.2f}"))
-
-        caja.addWidget(deslizador)
-        caja.addWidget(etiqueta)
-        return caja, deslizador
-
-    def _refrescar_filas_stt(self):
-        """Los ajustes de Whisper no pintan nada si el motor elegido es Google."""
-        # Mantener disponibles modelo y precisión también con Google, porque
-        # definen el respaldo local de Whisper cuando no hay internet.
-        self.fila_whisper_modelo.setEnabled(True)
-        self.fila_whisper_computo.setEnabled(True)
 
     def _medir_ruido(self):
         """
@@ -1600,10 +1291,15 @@ class SettingsWindow(QDialog):
 
         def medir():
             try:
-                self.ruido_medido.emit(
-                    VoiceEngine.medir_ruido_ambiente(indice), "")
+                nivel, error = VoiceEngine.medir_ruido_ambiente(indice), ""
             except Exception as e:
-                self.ruido_medido.emit(-1.0, str(e))
+                nivel, error = -1.0, str(e)
+            if getattr(self, "_panel_cerrado", False):
+                return
+            try:
+                self.ruido_medido.emit(nivel, error)
+            except RuntimeError:
+                pass
 
         threading.Thread(target=medir, daemon=True).start()
 
@@ -1638,10 +1334,15 @@ class SettingsWindow(QDialog):
         def medir():
             try:
                 resultado = motor.calibrar_contra_mi_voz()
-                self.eco_medido.emit(resultado["eco"],
-                                     float(resultado["propuesto"]), "")
+                eco, propuesto, error = resultado["eco"], float(resultado["propuesto"]), ""
             except Exception as e:
-                self.eco_medido.emit(-1.0, -1.0, str(e))
+                eco, propuesto, error = -1.0, -1.0, str(e)
+            if getattr(self, "_panel_cerrado", False):
+                return
+            try:
+                self.eco_medido.emit(eco, propuesto, error)
+            except RuntimeError:
+                pass
 
         threading.Thread(target=medir, daemon=True).start()
 
@@ -1657,6 +1358,8 @@ class SettingsWindow(QDialog):
 
     def _mostrar_eco(self, eco, propuesto, error):
         """El resultado de la calibración contra su propia voz."""
+        if getattr(self, "_panel_cerrado", False):
+            return
         self.btn_medir_eco.setEnabled(True)
         self.btn_medir_ruido.setEnabled(True)
 
@@ -1679,6 +1382,8 @@ class SettingsWindow(QDialog):
 
     def _mostrar_ruido(self, medido, error):
         """Vuelca la medición en el panel, ya de vuelta en el hilo de la GUI."""
+        if getattr(self, "_panel_cerrado", False):
+            return
         self.btn_medir_ruido.setEnabled(True)
 
         if error:
@@ -1918,20 +1623,7 @@ class SettingsWindow(QDialog):
         layout.addStretch()
         return tab
 
-    def _separador(self, titulo):
-        etiqueta = QLabel(titulo)
-        # El color sale de la paleta activa: antes estaba el cian quemado en
-        # el código y chocaba con cualquier paleta que no fuera la de KALIX.
-        senal = getattr(self, "paleta", kalix_paletas.obtener(None))["senal"]
-        etiqueta.setStyleSheet(
-            f"font-weight: 600; color: {senal}; margin-top: 12px;"
-            f" border-top: 1px solid rgba(255,255,255,0.10); padding-top: 10px;"
-        )
-        return etiqueta
-
-    # =======================================================
-    # PREVISUALIZACIÓN EN VIVO Y SU VUELTA ATRÁS
-    # =======================================================
+    # Previsualización en vivo y vuelta atrás
     def _previa_en_vivo(self):
         """
         Los tres ajustes que se ven mientras se arrastran.
@@ -1958,6 +1650,16 @@ class SettingsWindow(QDialog):
         except Exception:
             pass
 
+        isla = getattr(self.main_window, "isla", None)
+        if isla is not None:
+            try:
+                if hasattr(isla, "actualizar_opacidad"):
+                    isla.actualizar_opacidad()
+                else:
+                    isla.setWindowOpacity(antes["opacidad_ventana"])
+            except Exception:
+                pass
+
         espectro = getattr(self.main_window, "espectro", None)
         if espectro is not None:
             try:
@@ -1979,7 +1681,17 @@ class SettingsWindow(QDialog):
 
     def _on_opacity_changed(self, value):
         self.op_value_label.setText(f"{value}%")
-        self.main_window.setWindowOpacity(value / 100.0)
+        opacidad = value / 100.0
+        self.main_window.setWindowOpacity(opacidad)
+        isla = getattr(self.main_window, "isla", None)
+        if isla is not None:
+            try:
+                if hasattr(isla, "actualizar_opacidad"):
+                    isla.actualizar_opacidad()
+                else:
+                    isla.setWindowOpacity(opacidad)
+            except Exception:
+                pass
 
     def _on_tam_espectro_changed(self, value):
         """Previsualiza el tamaño del orbe en la ventana principal, en vivo."""
@@ -1997,22 +1709,6 @@ class SettingsWindow(QDialog):
         overlay = getattr(self.main_window, "overlay", None)
         if overlay is not None:
             overlay.setWindowOpacity(value / 100.0)
-
-    def _choose_bg_image(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Seleccionar Fondo", "", "Imágenes (*.png *.jpg *.jpeg *.bmp *.webp)"
-        )
-        if path:
-            self.current_bg_path = path
-            self.btn_bg.setText(f"🖼️ {os.path.basename(path)}")
-            self.btn_bg.setToolTip(path)
-            self._refrescar_previa()
-
-    def _clear_bg_image(self):
-        self.current_bg_path = ""
-        self.btn_bg.setText("🖼️ Buscar imagen...")
-        self.btn_bg.setToolTip("Ninguna imagen de fondo seleccionada")
-        self._refrescar_previa()
 
     def _choose_download_folder(self):
         carpeta = QFileDialog.getExistingDirectory(self, "Elegir Carpeta de Descargas", self.current_download_folder)
@@ -2032,41 +1728,7 @@ class SettingsWindow(QDialog):
             self.current_scripts_folder = carpeta
             self._poner_ruta(self.input_carpeta_scripts, carpeta)
 
-    def _parse_rgb_string(self, rgb_str):
-        """Convierte 'R, G, B' (formato guardado en config) a QColor."""
-        try:
-            r, g, b = [int(x.strip()) for x in rgb_str.split(",")]
-            return QColor(r, g, b)
-        except Exception:
-            return QColor(30, 30, 46)
-
-    def _refrescar_swatches_color(self):
-        """Pinta cada botón con el color que representa, para dar feedback visual."""
-        self.btn_color_panel.setStyleSheet(f"background-color: rgb({self.current_panel_rgb}); color: white; padding: 6px;")
-        self.btn_color_texto.setStyleSheet(f"background-color: {self.current_text_color}; color: black; padding: 6px;")
-        self.btn_color_acento.setStyleSheet(f"background-color: {self.current_accent_color}; color: black; padding: 6px;")
-
-    def _choose_panel_color(self):
-        color = QColorDialog.getColor(self._parse_rgb_string(self.current_panel_rgb), self, "Color de Paneles")
-        if color.isValid():
-            self.current_panel_rgb = f"{color.red()}, {color.green()}, {color.blue()}"
-            self._refrescar_swatches_color()
-
-    def _choose_text_color(self):
-        color = QColorDialog.getColor(QColor(self.current_text_color), self, "Color de Texto")
-        if color.isValid():
-            self.current_text_color = color.name()
-            self._refrescar_swatches_color()
-
-    def _choose_accent_color(self):
-        color = QColorDialog.getColor(QColor(self.current_accent_color), self, "Color de Acento")
-        if color.isValid():
-            self.current_accent_color = color.name()
-            self._refrescar_swatches_color()
-
-    # =======================================================
-    # ↺ RESTABLECER VALORES DE FÁBRICA
-    # =======================================================
+    # Restablecer valores de fábrica
     def _preguntar_restablecer(self):
         """
         Ofrece restablecer solo la pestaña actual o el panel entero.
@@ -2155,16 +1817,8 @@ class SettingsWindow(QDialog):
         indice = self.combo_densidad.findData(gui["densidad"])
         if indice >= 0:
             self.combo_densidad.setCurrentIndex(indice)
-        indice = self.combo_fondo_modo.findData(gui["fondo_modo"])
-        if indice >= 0:
-            self.combo_fondo_modo.setCurrentIndex(indice)
         self.tam_slider.setValue(int(gui["espectro_tam"]))
-
-        self.current_panel_rgb = gui["panel_rgb"]
-        self.current_text_color = gui["text_color"]
-        self.current_accent_color = gui["accent_color"]
-        self._refrescar_swatches_color()
-        self._clear_bg_image()
+        self._refrescar_previa()
 
     def _restablecer_ia(self):
         ia = self.config.defaults("IA")
@@ -2173,7 +1827,6 @@ class SettingsWindow(QDialog):
         if posicion >= 0:
             self.combo_proveedor.setCurrentIndex(posicion)
 
-        self.check_fallback.setChecked(ia["auto_fallback"])
         self.check_historial.setChecked(ia["save_history"])
         self.spin_memoria.setValue(ia["memory_top_k"])
 
@@ -2187,9 +1840,15 @@ class SettingsWindow(QDialog):
 
         # Los modelos vuelven al recomendado; las CLAVES se conservan a
         # propósito (recuperarlas implica entrar a cada portal y regenerarlas).
-        self.combo_modelo_gemini.setCurrentText(self.MODELOS_GEMINI[0])
-        self.combo_modelo_openai.setCurrentText(self.MODELOS_OPENAI[0])
-        self.check_gemini_simple.setChecked(ia["gemini_simple"])
+        self.input_agy_fast_model.setText(ia.get("agy_fast_model") or "gemini-4-hydrogen-low")
+        self.input_agy_model.setText(ia.get("agy_model") or "")
+        idx_eff = self.combo_effort_agy.findData(ia.get("agy_effort") or "medium")
+        if idx_eff >= 0:
+            self.combo_effort_agy.setCurrentIndex(idx_eff)
+        self.input_workspace_agente.setText(self.config.defaults("Paths").get("agent_workspace") or "")
+        if hasattr(self, "check_respaldo"):
+            self.check_respaldo.setChecked(bool(ia.get("auto_fallback", False)))
+
         self.combo_modelo_ollama.setCurrentText("phi3:latest")
         self.input_ollama.setText("http://localhost:11434")
 
@@ -2220,8 +1879,6 @@ class SettingsWindow(QDialog):
         posicion = self.combo_whisper_computo.findData(voz["whisper_computo"])
         if posicion >= 0:
             self.combo_whisper_computo.setCurrentIndex(posicion)
-
-        self._refrescar_filas_stt()
 
     def _restablecer_sistema(self):
         sistema = self.config.defaults("System")
@@ -2265,10 +1922,6 @@ class SettingsWindow(QDialog):
                 "theme": self.combo_tema.currentText(),
                 "opacity": self.op_slider.value() / 100.0,
                 "panel_alpha": self.alpha_slider.value() / 100.0,
-                "bg_image": self.current_bg_path,
-                "panel_rgb": self.current_panel_rgb,
-                "text_color": self.current_text_color,
-                "accent_color": self.current_accent_color,
                 "paleta": self.combo_paleta.currentData(),
                 "espectro_forma": self.combo_espectro.currentData(),
                 "espectro_tam": self.tam_slider.value(),
@@ -2276,7 +1929,6 @@ class SettingsWindow(QDialog):
                 "movimiento": self.combo_movimiento.currentData(),
                 "densidad": self.combo_densidad.currentData(),
                 "tinte_estado": self.check_tinte.isChecked(),
-                "fondo_modo": self.combo_fondo_modo.currentData(),
             },
             "Overlay": {
                 "opacity": self.overlay_slider.value() / 100.0,
@@ -2301,27 +1953,28 @@ class SettingsWindow(QDialog):
                 "energy_threshold": self.spin_umbral.value(),
                 "wake_word": self.input_wake_word.text().strip() or "kalix",
                 "mic_reactivo": self.check_mic_reactivo.isChecked(),
-                # Reconocimiento en caliente; la palabra queda retirada.
+                # Reconocimiento en caliente en conversación abierta.
                 "motor_stt": self.combo_motor_stt.currentData(),
                 "whisper_modelo": self.combo_whisper_modelo.currentText(),
                 "whisper_computo": self.combo_whisper_computo.currentData(),
-                "palabra_clave_activa": False,
-                "palabra_clave_modelo": "",
             },
             "IA": {
-                "provider": self.combo_proveedor.currentData(),
+                "provider": self.combo_proveedor.currentData() or "agy_cli",
+                "agy_fast_model": (
+                    self.input_agy_fast_model.text().strip() or "gemini-4-hydrogen-low"
+                    if hasattr(self, "input_agy_fast_model")
+                    else self.config.get("IA", "agy_fast_model") or "gemini-4-hydrogen-low"
+                ),
                 "agy_effort": (self.combo_effort_agy.currentData()
-                               if hasattr(self, "combo_effort_agy") else self.config.get("IA", "agy_effort") or "low"),
+                               if hasattr(self, "combo_effort_agy") else self.config.get("IA", "agy_effort") or "medium"),
                 "agy_model": (self.input_agy_model.text().strip()
                               if hasattr(self, "input_agy_model") else self.config.get("IA", "agy_model") or ""),
-                "gemini_simple": self.check_gemini_simple.isChecked(),
-                "auto_fallback": self.check_fallback.isChecked(),
+                "auto_fallback": (self.check_respaldo.isChecked()
+                                  if hasattr(self, "check_respaldo") else bool(self.config.get("IA", "auto_fallback", False))),
                 "save_history": self.check_historial.isChecked(),
                 "memory_top_k": self.spin_memoria.value(),
-                # FASE 8.6. No entra en _snapshot_reinicio(): el router
-                # la aplica en caliente desde _aplicar_en_caliente().
-                # El texto se guarda aunque esté seleccionada otra
-                # personalidad, para no perderlo al ir y volver.
+                # Se aplica en caliente desde _aplicar_en_caliente(); el texto se conserva
+                # aunque se elija otra personalidad para no perderlo.
                 "personalidad": self.combo_personalidad.currentData(),
                 "personalidad_texto": self.texto_personalidad.toPlainText().strip(),
             },
@@ -2374,19 +2027,18 @@ class SettingsWindow(QDialog):
                 "Intenta guardarlas nuevamente.")
             return
 
-        proveedor = self.combo_proveedor.currentData()
-        modelo_principal = {
-            "gemini": self.combo_modelo_gemini.currentText(),
-            "openai": self.combo_modelo_openai.currentText(),
-            "ollama": self.combo_modelo_ollama.currentText(),
-        }.get(proveedor, self.combo_modelo_gemini.currentText())
+        proveedor = self.combo_proveedor.currentData() or "agy_cli"
+        modelo_agy = (
+            self.input_agy_fast_model.text().strip() or "gemini-4-hydrogen-low"
+            if hasattr(self, "input_agy_fast_model") else "gemini-4-hydrogen-low"
+        )
+        modelo_principal = (
+            self.combo_modelo_ollama.currentText() if proveedor == "ollama"
+            else modelo_agy
+        )
 
         fallos_claves = []
         for clave, valor in [
-            ("GEMINI_API_KEY", self.input_gemini.text().strip()),
-            ("GEMINI_MODEL", self.combo_modelo_gemini.currentText().strip()),
-            ("OPENAI_API_KEY", self.input_openai.text().strip()),
-            ("OPENAI_MODEL", self.combo_modelo_openai.currentText().strip()),
             ("OLLAMA_URL", self.input_ollama.text().strip()),
             ("OLLAMA_MODEL", self.combo_modelo_ollama.currentText().strip()),
             ("DEFAULT_PROVIDER", proveedor),
@@ -2413,18 +2065,20 @@ class SettingsWindow(QDialog):
         # --- 4. ¿Queda algo que solo entra en vigor al arrancar? ---
         estado_nuevo = self._snapshot_reinicio()
         estado_nuevo["provider"] = proveedor
+        claves_agy = {"agy_fast_model", "agy_model", "agy_effort", "agent_workspace"}
+        aplicado_agy = bool(getattr(self, "_agy_aplicado_en_caliente", False))
         pendientes = [
             clave for clave, valor in estado_nuevo.items()
             if self._estado_inicial_reinicio.get(clave) != valor
+            and not (aplicado_agy and clave in claves_agy)
         ]
 
         if not pendientes:
+            self._estado_inicial_reinicio = estado_nuevo
             self.accept()
             isla = getattr(self.main_window, "isla", None)
             if isla is not None:
                 isla.notify("Ajustes guardados")
-            else:
-                self.main_window.statusBar().showMessage("Ajustes guardados", 3000)
             return
 
         self._ofrecer_reinicio(aplicados)
@@ -2454,17 +2108,20 @@ class SettingsWindow(QDialog):
             self.accept()
             return
 
+        padre = getattr(self, "main_window", None)
+        if not isinstance(padre, QWidget):
+            padre = None
         self.accept()  # cerramos el panel antes de bajar el telón
         reiniciar = getattr(self.main_window, "reiniciar_kalix", None)
         if reiniciar is None:
             QMessageBox.warning(
-                self, "KALIX", "Esta versión de la ventana principal no sabe reiniciarse sola."
+                padre, "KALIX", "Esta versión de la ventana principal no sabe reiniciarse sola."
             )
             return
 
         if reiniciar() is False:
             QMessageBox.critical(
-                self, "KALIX - Reinicio fallido",
+                padre, "KALIX - Reinicio fallido",
                 "No pude relanzar KALIX. Todo quedó guardado: ciérralo y ábrelo a mano "
                 "para que los cambios entren en vigor."
             )
@@ -2489,12 +2146,12 @@ class SettingsWindow(QDialog):
             except Exception as e:
                 raise RuntimeError(f"No pude aplicar la seguridad y privacidad guardadas: {e}") from e
 
-        # Apariencia: colores, transparencia y papel tapiz, sin reiniciar
+        # Apariencia: colores y transparencia, sin reiniciar
         aplicar_visual = getattr(self.main_window, "aplicar_config_visual", None)
         if aplicar_visual is not None:
             try:
                 aplicar_visual()
-                aplicados.append("colores y fondo")
+                aplicados.append("colores y apariencia")
             except Exception as e:
                 print(f"[SETTINGS] ⚠️ Apariencia no aplicada en caliente: {e}")
 
@@ -2506,16 +2163,46 @@ class SettingsWindow(QDialog):
             except Exception as e:
                 print(f"[SETTINGS] ⚠️ Voz no aplicada en caliente: {e}")
 
-        # Personalidad (FASE 8.6). El router relee la configuración y, si
-        # hace falta, rehace la sesión de Gemini. Solo se anuncia si cambió
-        # de verdad: decir "aplicado: personalidad" cada vez que se guarda
-        # cualquier cosa acaba significando nada.
+        # Personalidad y parámetros de Antigravity CLI en caliente
+        self._agy_aplicado_en_caliente = False
         if neural is not None and hasattr(neural, "brain"):
             try:
                 if neural.brain.aplicar_personalidad(self.config):
                     aplicados.append("personalidad")
             except Exception as e:
                 print(f"[SETTINGS] ⚠️ Personalidad no aplicada en caliente: {e}")
+            try:
+                brain = neural.brain
+                fast = self.config.get("IA", "agy_fast_model") or "gemini-4-hydrogen-low"
+                modelo = self.config.get("IA", "agy_model") or ""
+                esfuerzo = self.config.get("IA", "agy_effort") or "medium"
+                workspace = self.config.get("Paths", "agent_workspace") or None
+                cambio_agy = False
+                if hasattr(brain, "agy_fast_model"):
+                    if brain.agy_fast_model != fast:
+                        brain.agy_fast_model = fast
+                        cambio_agy = True
+                if hasattr(brain, "agy_model"):
+                    if brain.agy_model != modelo:
+                        brain.agy_model = modelo
+                        cambio_agy = True
+                if hasattr(brain, "agy_effort"):
+                    if brain.agy_effort != esfuerzo:
+                        brain.agy_effort = esfuerzo
+                        cambio_agy = True
+                if getattr(brain, "default_provider", "") == "agy_cli" and hasattr(brain, "default_model"):
+                    brain.default_model = fast or modelo or getattr(brain, "default_model", "")
+                runner = getattr(brain, "cli_runner", None)
+                if runner is not None and hasattr(runner, "_workspace_dir"):
+                    if runner._workspace_dir != workspace:
+                        runner._workspace_dir = workspace
+                        cambio_agy = True
+                if hasattr(brain, "agy_fast_model") and runner is not None:
+                    self._agy_aplicado_en_caliente = True
+                if cambio_agy:
+                    aplicados.append("Antigravity CLI")
+            except Exception as e:
+                print(f"[SETTINGS] ⚠️ Antigravity CLI no aplicado en caliente: {e}")
 
         # Carpeta de descargas
         if neural is not None and hasattr(neural, "media_downloader"):
@@ -2553,10 +2240,7 @@ class SettingsWindow(QDialog):
             except Exception as e:
                 print(f"[SETTINGS] ⚠️ No pude cambiar 'siempre encima' del HUD: {e}")
 
-        # Freno de emergencia. Se remonta aquí y no en el reinicio porque el
-        # atajo se monta una sola vez al arrancar la ventana: sin esto, la
-        # combinación nueva se guardaba y no la vigilaba nadie, mientras el
-        # panel anunciaba que no hacía falta reiniciar.
+        # Freno de emergencia: remonta el atajo global en caliente.
         remontar = getattr(self.main_window, "remontar_atajo_de_emergencia", None)
         if remontar is not None:
             try:
@@ -2628,7 +2312,7 @@ class SettingsWindow(QDialog):
             return
 
         self.btn_conectar_google.setEnabled(False)
-        self.btn_conectar_google.setText("Esperando autorización en el navegador...")
+        self.btn_conectar_google.setText("Esperando autorización…")
 
         return self._en_segundo_plano(google.reautorizar, self._mostrar_conexion_google)
 
@@ -2636,7 +2320,7 @@ class SettingsWindow(QDialog):
         exito, mensaje = resultado if not error else (False, error)
 
         self.btn_conectar_google.setEnabled(True)
-        self.btn_conectar_google.setText("🔐 Conectar / reautorizar cuenta de Google")
+        self.btn_conectar_google.setText("Conectar cuenta")
         self.lbl_estado_google.setText(self._texto_estado_google())
 
         if exito:

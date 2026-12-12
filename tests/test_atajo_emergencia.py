@@ -147,3 +147,17 @@ class TestArranque:
 
     def test_detener_sin_haber_arrancado_no_revienta(self):
         AtajoDeEmergencia("ctrl+shift+q", al_frenar=lambda: None).detener()
+
+    def test_excepcion_en_callback_no_se_propaga_al_hilo_listener(self):
+        llamadas = []
+
+        def falla():
+            llamadas.append("freno")
+            raise RuntimeError("error simulado")
+
+        a = AtajoDeEmergencia("ctrl+shift+q", al_frenar=falla)
+        a._reloj = Reloj()
+        a.pulsar()
+        a._reloj.avanzar(5.0)
+        a.pulsar()
+        assert llamadas == ["freno", "freno"]

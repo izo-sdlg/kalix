@@ -1,3 +1,4 @@
+import os
 import time
 from datetime import datetime
 
@@ -8,16 +9,7 @@ import kalix_console  # noqa: F401
 
 
 class SystemMonitor(QThread):
-    """
-    El corazón de KALIX (FASE 7.3 - monitoreo del núcleo en tiempo real).
-
-    Corre en su propio hilo (QThread) para no congelar la interfaz y vigila
-    los signos vitales del equipo: CPU, RAM, disco, red, temperatura,
-    tiempo encendido y los procesos que más recursos consumen.
-
-    La señal conserva siempre las claves 'cpu' y 'ram' porque hay código de
-    la GUI que las lee directamente; el resto de métricas se añaden encima.
-    """
+    """Monitorea en segundo plano CPU, RAM, disco, red, batería y procesos."""
 
     update_signal = pyqtSignal(dict)
     # Señal separada para alertas puntuales (uso crítico de recursos)
@@ -64,8 +56,10 @@ class SystemMonitor(QThread):
         por el tiempo transcurrido entre ellas.
         """
         try:
-            ahora = time.time()
+            ahora = time.monotonic()
             contadores = psutil.net_io_counters()
+            if contadores is None:
+                return {"red_subida_kbs": 0.0, "red_bajada_kbs": 0.0}
 
             if self._red_previa is None or self._momento_previo is None:
                 self._red_previa = contadores
@@ -110,7 +104,7 @@ class SystemMonitor(QThread):
     def _tiempo_encendido(self):
         """Cuánto lleva encendido el equipo, en formato legible."""
         try:
-            segundos = int(time.time() - psutil.boot_time())
+            segundos = max(0, int(time.time() - psutil.boot_time()))
             dias, resto = divmod(segundos, 86400)
             horas, resto = divmod(resto, 3600)
             minutos = resto // 60
@@ -141,7 +135,7 @@ class SystemMonitor(QThread):
                         "cpu": round(info.get("cpu_percent") or 0, 1),
                         "ram": round(info.get("memory_percent") or 0, 1),
                     })
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                     continue
 
             procesos.sort(key=lambda p: p["cpu"], reverse=True)
@@ -153,7 +147,8 @@ class SystemMonitor(QThread):
         """Disco, temperatura, uptime y procesos: se recalculan cada N ciclos."""
         datos = {}
         try:
-            disco = psutil.disk_usage("C:\\" if psutil.WINDOWS else "/")
+            unidad = (os.environ.get("SystemDrive", "C:") + "\\") if psutil.WINDOWS else "/"
+            disco = psutil.disk_usage(unidad)
             datos.update({
                 "disco": disco.percent,
                 "disco_libre_gb": round(disco.free / 1024 ** 3, 1),
@@ -251,7 +246,7 @@ class SystemMonitor(QThread):
                 f"disco al {round(datos['disco'])}% con {datos['disco_libre_gb']} GB libres",
                 f"encendido desde hace {datos['uptime']}",
             ]
-            if datos.get("temperatura"):
+            if datos.get("temperatura") is not None:
                 lineas.append(f"temperatura del procesador {datos['temperatura']} grados")
             if datos.get("bateria") is not None:
                 estado = "cargando" if datos.get("cargando") else "en batería"

@@ -204,3 +204,23 @@ def test_gmail_recientes_distingue_token_revocado_y_fallo_temporal(monkeypatch):
     assert agente.correos_recientes() is None
     with pytest.raises(RefreshError, match="temporal"):
         agente.correos_recientes()
+
+
+def test_scheduler_acepta_horas_24h_sin_cero_inicial():
+    reloj = SimpleNamespace(
+        _pendientes={}, _reintentos={}, _toca_hoy=KalixScheduler._toca_hoy,
+    )
+    ahora = datetime(2026, 10, 1, 8, 5)
+    horas = KalixScheduler._horas_validas(ahora)
+    assert "08:05" in horas
+    assert "8:05" in horas
+    assert "8:05 AM" in horas
+    tarea = {
+        "id": 99, "hora": "8:05", "repeticion": "diaria",
+        "dia_semana": 3, "ultima_ejecucion": "",
+    }
+    assert KalixScheduler._debe_dispararse(reloj, tarea, ahora, horas) is True
+
+    medianoche = datetime(2026, 10, 1, 0, 5)
+    horas_00 = KalixScheduler._horas_validas(medianoche)
+    assert "00:05" in horas_00 and "0:05" in horas_00 and ":05" not in horas_00

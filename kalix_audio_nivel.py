@@ -1,30 +1,4 @@
-"""
-El oído del espectro: convierte el micrófono en números para el orbe.
-
-Esto NO escucha comandos. De eso sigue encargándose voice_engine con
-speech_recognition, sin enterarse de que existimos. Aquí solo abrimos un
-segundo stream de entrada, en paralelo, para medir cuánto suena y en qué
-frecuencias, y dárselo a EspectroWidget.set_nivel() / .set_bandas().
-
-Por qué se puede abrir dos veces el mismo micrófono:
-    en Windows los dispositivos de entrada se comparten (MME/WASAPI en modo
-    compartido), así que dos streams leen la misma señal sin quitársela el
-    uno al otro. Aun así, esa es una promesa del sistema, no una ley: si el
-    driver la rompe, el que pierde tiene que ser el espectro, nunca la
-    escucha de comandos.
-
-De ahí la regla que manda en todo este archivo: ante cualquier problema,
-callarse y rendirse. Si el stream no abre, si el dispositivo desaparece, si
-PyAudio no está instalado -> disponible = False, el hilo muere solo y la
-ventana ni se entera. El widget lleva su propia animación de respaldo, así
-que lo peor que pasa es que el orbe vuelva a moverse "de mentira".
-
-Los números que salen de aquí:
-    nivel   0..1   volumen general, ya normalizado contra el ruido de fondo
-    bandas  64 valores 0..1, reparto por frecuencia, en espejo para que el
-                   aro cierre sin costura (la banda 0 y la 63 son vecinas
-                   en un círculo).
-"""
+"""Lee el micrófono en paralelo y publica (nivel, bandas) para EspectroWidget."""
 
 import math
 import threading
@@ -88,7 +62,6 @@ class LectorNivelMic:
     FRESCURA = 0.5            # segundos que una lectura se considera actual
 
     def __init__(self, config=None, indice_mic=None, fuente_compartida=None):
-        self.config = config
         self._fuente_compartida = fuente_compartida
         self._indice_pedido = self._resolver_indice(config, indice_mic)
 
@@ -273,6 +246,10 @@ class LectorNivelMic:
                 if fuente.cerrado or fuente.error:
                     self._rendirse(fuente.error or "Fuente compartida cerrada")
                     break
+                if self._pausado:
+                    pendiente.clear()
+                    time.sleep(.05)
+                    continue
                 secuencia, crudo = fuente.ultimo_pcm()
                 if secuencia != ultimo and crudo:
                     pendiente.extend(crudo)
@@ -282,7 +259,7 @@ class LectorNivelMic:
                         del pendiente[:self.TROZO * 2]
                         if not self._pausado:
                             self._procesar(bloque)
-                time.sleep(.005)
+                time.sleep(.01)
         except Exception as error:
             self._rendirse(f"fuente compartida: {error}")
         finally:
@@ -456,18 +433,7 @@ class LectorNivelMic:
         self._publicar()
 
     def _actualizar_ruido(self, db, db_bandas):
-        """
-        Estima el ruido de fondo como lo más flojo que se ha oído en los
-        últimos MEMORIA_RUIDO segundos, y persigue esa estimación.
-
-        El mínimo reciente es la medida clave. Una primera versión de esto
-        subía el piso solo "cuando había calma", y se bloqueaba: en una sala
-        con un ventilador el nivel nunca bajaba lo suficiente para que hubiera
-        calma, así que el piso no subía nunca y el orbe se quedaba encendido
-        del todo para siempre. El mínimo no tiene ese problema: converge desde
-        arriba y desde abajo, y como el silencio entre palabras vuelve al
-        ruido de sala, tampoco se come una frase larga.
-        """
+        """Estima el ruido de fondo con el mínimo reciente en MEMORIA_RUIDO segundos."""
         if self._hist_global is None:
             # Arrancamos la historia con lo primero que oímos, no con una
             # suposición: así el piso queda fino en el primer segundo en vez

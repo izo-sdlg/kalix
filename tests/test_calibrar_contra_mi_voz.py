@@ -210,3 +210,77 @@ class TestHablaDeVerdad:
         voz.calibrar_contra_mi_voz("hola")
         time.sleep(0.2)
         assert threading.active_count() <= antes
+
+    def test_no_choca_contra_la_escucha_viva(self):
+        import collections
+        import struct
+        import types
+
+        class MicroNoReentrante:
+            CHUNK = 1024
+            SAMPLE_WIDTH = 2
+            SAMPLE_RATE = 16000
+
+            def __init__(self, voz_ref):
+                self.stream = None
+                self.voz = voz_ref
+
+            def __enter__(self):
+                if self.stream is not None:
+                    raise AssertionError("No se puede abrir dos veces el mismo micrófono")
+                self.stream = self
+                return self
+
+            def __exit__(self, *args):
+                self.stream = None
+                return False
+
+            def read(self, tamano):
+                time.sleep(0.005)
+                muestra = 600 if self.voz.is_playing else 40
+                return struct.pack("<%dh" % tamano, *([muestra] * tamano))
+
+        voz = VozDeLaboratorio(silencio=40, eco=600, segundos_hablando=0.1)
+        voz.microphone = MicroNoReentrante(voz)
+        voz._escucha_cancelada = threading.Event()
+        voz.palabra_clave_activa = False
+        voz.umbral_manual = 500
+        voz._dicho = collections.deque(maxlen=6)
+        voz._sospechas = 0
+        voz._ultima_sospecha = 0.0
+        voz.fusible_saltado = False
+        voz._transcribir = lambda audio: ""
+
+        def escuchar_una_vez(source, timeout=None, phrase_time_limit=None):
+            assert source.stream is not None
+            source.stream.read(160)
+            return types.SimpleNamespace(frame_data=b"\0" * 320, sample_rate=16000, sample_width=2)
+
+        voz.recognizer = types.SimpleNamespace(
+            energy_threshold=500.0,
+            dynamic_energy_threshold=False,
+            listen=escuchar_una_vez,
+            adjust_for_ambient_noise=lambda *a, **k: None,
+        )
+
+        errores = []
+        parar = threading.Event()
+
+        def bucle_escucha():
+            try:
+                while not parar.is_set():
+                    voz.listen(continuous=True)
+            except Exception as exc:
+                errores.append(exc)
+
+        hilo = threading.Thread(target=bucle_escucha, daemon=True)
+        hilo.start()
+        try:
+            time.sleep(0.03)
+            resultado = voz.calibrar_contra_mi_voz("hola", segundos_de_ruido=0.05)
+        finally:
+            parar.set()
+            hilo.join(timeout=2)
+
+        assert not errores
+        assert resultado["eco"] == 600

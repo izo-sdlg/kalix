@@ -1,4 +1,5 @@
 """Datos del espacio de trabajo. No importa Qt ni inicia voz, red o captura."""
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
@@ -18,8 +19,11 @@ class EspacioStore:
             con.execute("CREATE TABLE IF NOT EXISTS registros ("
                         "id TEXT PRIMARY KEY, tipo TEXT NOT NULL, datos TEXT NOT NULL)")
 
+    @contextmanager
     def _conexion(self):
-        return sqlite3.connect(self.ruta, timeout=10)
+        with closing(sqlite3.connect(self.ruta, timeout=10)) as con:
+            with con:
+                yield con
 
     def guardar(self, tipo, datos):
         if tipo not in ("encargo", "momento"):
@@ -54,7 +58,14 @@ def leer_material(ruta, limite=45000):
         raise ValueError(f"{archivo.name} supera los 15 MB. Usa un fragmento más pequeño.")
     extension = archivo.suffix.lower()
     if extension in (".txt", ".md", ".csv"):
-        texto = archivo.read_text(encoding="utf-8-sig")
+        crudo = archivo.read_bytes()
+        texto = ""
+        for codificacion in ("utf-8-sig", "cp1252", "latin-1"):
+            try:
+                texto = crudo.decode(codificacion)
+                break
+            except UnicodeDecodeError:
+                continue
     elif extension == ".pdf":
         from PyPDF2 import PdfReader
         lector = PdfReader(str(archivo))
@@ -69,7 +80,14 @@ def leer_material(ruta, limite=45000):
         texto = "\n".join(partes)
     elif extension == ".docx":
         from docx import Document
-        texto = "\n".join(p.text for p in Document(str(archivo)).paragraphs)
+        doc = Document(str(archivo))
+        partes = [p.text for p in doc.paragraphs if p.text and p.text.strip()]
+        for tabla in doc.tables:
+            for fila in tabla.rows:
+                celdas = [c.text.strip() for c in fila.cells if c.text and c.text.strip()]
+                if celdas:
+                    partes.append(" | ".join(celdas))
+        texto = "\n".join(partes)
     else:
         raise ValueError("Elige TXT, Markdown, CSV, PDF o DOCX.")
     if not texto.strip():

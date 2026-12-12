@@ -151,10 +151,6 @@ class EspectroWidget(QWidget):
         if self.isVisible() and self.movimiento and len(self._ondas) < 6:
             self._ondas.append({"r": self.width() * 0.18, "a": 0.55})
 
-    def detener(self):
-        """Para el repintado (al cerrar la ventana)."""
-        self._reloj.stop()
-
     def set_movimiento(self, activo):
         self.movimiento = bool(activo)
         if self.isVisible() and self.movimiento:
@@ -542,55 +538,3 @@ class EspectroWidget(QWidget):
 
         pintor.setPen(QPen(self._con_alfa(alto_col, 0.22), 1.0))
         pintor.drawEllipse(QPointF(cx, cy), radio * 0.96, radio * 0.96)
-
-
-class AnilloMini(QWidget):
-    """
-    Micro-anillo del riel de iconos: un porcentaje que se lee de reojo.
-    Se usa para CPU y RAM, con el número dentro.
-    """
-
-    def __init__(self, etiqueta="", tono="senal", paleta=None, parent=None):
-        super().__init__(parent)
-        self.paleta = paleta or kalix_paletas.obtener(kalix_paletas.POR_DEFECTO)
-        self.tono = tono
-        self.etiqueta = etiqueta
-        self.valor = 0.0
-        self.setFixedSize(32, 32)
-        self.setStyleSheet("background: transparent;")
-        self.setToolTip(etiqueta)
-
-    def set_paleta(self, paleta):
-        self.paleta = paleta or self.paleta
-        self.update()
-
-    def set_valor(self, porcentaje):
-        try:
-            self.valor = max(0.0, min(1.0, float(porcentaje) / 100.0))
-        except (TypeError, ValueError):
-            return
-        self.setToolTip(f"{self.etiqueta} {round(porcentaje)}%")
-        self.update()
-
-    def paintEvent(self, event):
-        pintor = QPainter(self)
-        pintor.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        r = min(self.width(), self.height()) / 2.0 - 3.0
-        cx, cy = self.width() / 2.0, self.height() / 2.0
-        caja = QRectF(cx - r, cy - r, r * 2, r * 2)
-
-        pintor.setPen(QPen(QColor(255, 255, 255, 30), 2.5))
-        pintor.drawEllipse(caja)
-
-        color = QColor(self.paleta["senal"] if self.tono == "senal" else self.paleta["segundo"])
-        lapiz = QPen(color, 2.5)
-        lapiz.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pintor.setPen(lapiz)
-        pintor.drawArc(caja, 90 * 16, int(-360 * 16 * self.valor))
-
-        fuente = pintor.font()
-        fuente.setPointSizeF(6.5)
-        pintor.setFont(fuente)
-        pintor.setPen(QColor(self.paleta["texto"]))
-        pintor.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, str(round(self.valor * 100)))
-        pintor.end()

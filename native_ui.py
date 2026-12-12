@@ -1,14 +1,4 @@
-"""
-KALIX - Manipulación de la UI Nativa de Windows (FASE 7.2)
-==========================================================
-Control profundo de ventanas: listar, enfocar, mover, redimensionar,
-minimizar, cerrar y organizar. También gestiona el portapapeles.
-
-Se apoya en win32gui (pywin32), que habla directamente con la API de
-Windows, en vez de simular clics a ciegas. La diferencia importa: mover una
-ventana con la API es instantáneo y fiable; hacerlo arrastrando el ratón
-depende de que nada se interponga.
-"""
+"""KALIX - Manipulación de la UI Nativa de Windows."""
 
 import kalix_console  # noqa: F401
 
@@ -79,9 +69,10 @@ class NativeUI:
 
     def _normalizar(self, texto):
         texto = str(texto).lower()
-        for a, b in zip("áéíóúñ", "aeioun"):
+        for a, b in zip("áéíóúüñ", "aeiouun"):
             texto = texto.replace(a, b)
-        return texto
+        texto = texto.replace("_", " ").replace("-", " ")
+        return " ".join(texto.split())
 
     def buscar_ventana(self, consulta):
         """
@@ -110,25 +101,7 @@ class NativeUI:
 
         return mejor
 
-    def ventana_activa(self):
-        """Información de la ventana que tiene el foco ahora mismo."""
-        if not self.disponible:
-            return None
-        try:
-            handle = win32gui.GetForegroundWindow()
-            if not handle:
-                return None
-            return {
-                "handle": handle,
-                "titulo": win32gui.GetWindowText(handle),
-                "rect": win32gui.GetWindowRect(handle),
-            }
-        except Exception:
-            return None
-
-    # ==========================================================
-    # 🎯 CONTROL DE VENTANAS
-    # ==========================================================
+    # Control de ventanas
     def enfocar_ventana(self, consulta):
         """
         Trae una ventana al frente y le da el foco.
@@ -184,7 +157,8 @@ class NativeUI:
             win32gui.ShowWindow(ventana["handle"], comando_show)
             return f"Ventana '{ventana['titulo']}' {descripcion}."
         except Exception as e:
-            return f"No pude {descripcion.rstrip('a')}r esa ventana: {e}"
+            verbo = descripcion[:-2] + "r" if descripcion.endswith("da") else descripcion
+            return f"No pude {verbo} esa ventana: {e}"
 
     def minimizar_ventana(self, consulta):
         if not self.disponible:
@@ -230,15 +204,20 @@ class NativeUI:
             return f"No encontré ninguna ventana que coincida con '{consulta}'."
 
         try:
-            izq, arriba, der, abajo = ventana["rect"]
+            handle = ventana["handle"]
+            rect = ventana["rect"]
+            if win32gui.IsIconic(handle):
+                win32gui.ShowWindow(handle, win32con.SW_RESTORE)
+                obtener_rect = getattr(win32gui, "GetWindowRect", None)
+                if callable(obtener_rect):
+                    rect = obtener_rect(handle)
+
+            izq, arriba, der, abajo = rect
             nuevo_ancho = int(ancho) if ancho else (der - izq)
             nuevo_alto = int(alto) if alto else (abajo - arriba)
 
-            if win32gui.IsIconic(ventana["handle"]):
-                win32gui.ShowWindow(ventana["handle"], win32con.SW_RESTORE)
-
             win32gui.MoveWindow(
-                ventana["handle"], int(x), int(y), nuevo_ancho, nuevo_alto, True
+                handle, int(x), int(y), nuevo_ancho, nuevo_alto, True
             )
             return f"Ventana '{ventana['titulo']}' movida a ({int(x)}, {int(y)})."
         except Exception as e:
@@ -253,8 +232,9 @@ class NativeUI:
             return "El control de ventanas no está disponible (falta pywin32)."
 
         try:
-            ancho_pantalla = win32gui.GetSystemMetrics(win32con.SM_CXSCREEN)
-            alto_pantalla = win32gui.GetSystemMetrics(win32con.SM_CYSCREEN)
+            import win32api
+            ancho_pantalla = win32api.GetSystemMetrics(win32con.SM_CXSCREEN)
+            alto_pantalla = win32api.GetSystemMetrics(win32con.SM_CYSCREEN)
         except Exception:
             import ctypes
             usuario = ctypes.windll.user32

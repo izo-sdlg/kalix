@@ -9,20 +9,15 @@ from pathlib import Path
 import sys
 import wave
 
-import av
 import numpy as np
 
+_RAIZ = str(Path(__file__).resolve().parent.parent)
+if _RAIZ not in sys.path:
+    sys.path.insert(0, _RAIZ)
+
+from audio_duplex_experimental import decodificar  # noqa: E402
+
 TASA = 16000
-
-
-def decodificar(ruta):
-    partes = []
-    resampler = av.AudioResampler(format="s16", layout="mono", rate=TASA)
-    with av.open(str(ruta)) as archivo:
-        for frame in archivo.decode(audio=0):
-            partes.extend(f.to_ndarray().reshape(-1) for f in resampler.resample(frame))
-        partes.extend(f.to_ndarray().reshape(-1) for f in resampler.resample(None))
-    return np.concatenate(partes).astype(np.int16) if partes else np.zeros(0, dtype=np.int16)
 
 
 def referencia_del_tramo(inicio, cantidad, reproducciones):

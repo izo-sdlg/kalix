@@ -38,3 +38,27 @@ def test_fallo_de_fuente_apaga_solo_el_lector_visual():
     assert not lector.disponible
     assert "desconectado" in lector.motivo
     assert not fuente.cerrado
+
+
+def test_lector_pausado_no_hace_rpcs_en_bucle_compartido(monkeypatch):
+    llamadas_pcm = []
+    pausas = []
+
+    def foto():
+        llamadas_pcm.append(1)
+        return 1, b"\x01\x00" * 160
+
+    fuente = SimpleNamespace(tasa=16000, cerrado=False, error=None, ultimo_pcm=foto)
+    lector = LectorNivelMic(fuente_compartida=fuente)
+    lector.pausar(True)
+    lector._vivo = True
+
+    def dormir(segundos):
+        pausas.append(segundos)
+        if len(pausas) >= 3:
+            lector._vivo = False
+
+    monkeypatch.setattr(kalix_audio_nivel.time, "sleep", dormir)
+    lector._bucle()
+    assert llamadas_pcm == []
+    assert all(p >= 0.05 for p in pausas)

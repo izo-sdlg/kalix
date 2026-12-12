@@ -18,7 +18,7 @@ def main():
                      "errores": [], "comprobaciones": {}}
         import importlib
         for nombre in ("kalix_window", "kalix_settings", "gestos_camara",
-                       "mediapipe", "faster_whisper", "chromadb", "pyaudio", "pyaudiowpatch"):
+                       "mediapipe", "faster_whisper", "chromadb", "pyaudio"):
             try:
                 importlib.import_module(nombre)
                 resultado["comprobaciones"][nombre] = True
@@ -48,7 +48,7 @@ def main():
         try:
             import tempfile
             from voz_local import generar_audio_local, generar_daniela
-            from herramientas.evaluar_aec_grabado import decodificar
+            from audio_duplex_experimental import decodificar
             from time import monotonic
             with tempfile.TemporaryDirectory(dir=args.guardar_diagnostico.parent) as carpeta:
                 ruta = Path(carpeta) / "voz.mp3"
@@ -111,24 +111,26 @@ def main():
     parser.add_argument("--animar-entrada", action="store_true")
     parser.add_argument("--escena-entrada-aplausos", type=int)
     acciones = parser.add_mutually_exclusive_group()
-    acciones.add_argument("--aplausos", action="store_true")
-    acciones.add_argument("--activar-aplausos", action="store_true")
-    acciones.add_argument("--desactivar-aplausos", action="store_true")
-    acciones.add_argument("--estado-aplausos", action="store_true")
+    acciones.add_argument("--alternar", action="store_true")
+    acciones.add_argument("--atajo", action="store_true")
+    acciones.add_argument("--activar-atajo", action="store_true")
+    acciones.add_argument("--desactivar-atajo", action="store_true")
+    acciones.add_argument("--estado-atajo", action="store_true")
     opciones, restantes = parser.parse_known_args(sys.argv[1:])
     import kalix_aplausos
     if opciones.escena_entrada_aplausos is not None:
         from disenos.isla.escena_aplausos import mostrar_entrada_independiente
         return mostrar_entrada_independiente(opciones.escena_entrada_aplausos)
-    if opciones.aplausos:
-        return kalix_aplausos.escuchar_aplausos()
-    if opciones.activar_aplausos or opciones.desactivar_aplausos:
-        kalix_aplausos.configurar_detector(opciones.activar_aplausos)
+    if opciones.alternar:
+        kalix_aplausos.alternar_kalix()
         return 0
-    if opciones.estado_aplausos:
-        if kalix_aplausos.microfono_activo():
-            return 0
-        return 1 if kalix_aplausos.detector_activo() else 2
+    if opciones.atajo:
+        return kalix_aplausos.escuchar_atajo()
+    if opciones.activar_atajo or opciones.desactivar_atajo:
+        kalix_aplausos.configurar_atajo(opciones.activar_atajo)
+        return 0
+    if opciones.estado_atajo:
+        return 0 if kalix_aplausos.atajo_activo() else 2
 
     if opciones.aec_biblioteca:
         from audio_duplex_config import configurar_arranque

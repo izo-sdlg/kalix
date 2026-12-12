@@ -42,7 +42,9 @@ class MediaDownloader:
     def set_carpeta_descargas(self, nueva_ruta):
         """Cambia dónde se guardan las próximas descargas (persistir la ruta
         en la configuración es responsabilidad del llamador)."""
-        nueva_ruta = nueva_ruta.strip().strip('"')
+        nueva_ruta = str(nueva_ruta or "").strip().strip('"')
+        if not nueva_ruta:
+            raise ValueError("La carpeta de descargas no puede estar vacía.")
         os.makedirs(nueva_ruta, exist_ok=True)
         self.carpeta_descargas = nueva_ruta
 
@@ -97,7 +99,7 @@ class MediaDownloader:
                 total = d.get("total_bytes") or d.get("total_bytes_estimate")
                 descargado = d.get("downloaded_bytes", 0)
                 if total:
-                    pct = int(descargado / total * 100)
+                    pct = max(0, min(100, int(descargado / total * 100)))
                     if pct != ultimo["pct"]:
                         ultimo["pct"] = pct
                         try:
@@ -115,7 +117,7 @@ class MediaDownloader:
 
     def _normalizar(self, texto):
         texto = str(texto).lower()
-        for a, b in zip("áéíóú", "aeiou"):
+        for a, b in zip("áéíóúüñ", "aeiouun"):
             texto = texto.replace(a, b)
         return re.sub(r'[^\w\s]', ' ', texto)
 
@@ -139,7 +141,7 @@ class MediaDownloader:
     def _ejecutar_descarga(self, query_o_url, opciones, tipo):
         """Devuelve (éxito: bool, mensaje: str) -- el booleano le permite al
         llamador saber si cerrar el widget de progreso como éxito o error."""
-        objetivo = query_o_url.strip()
+        objetivo = str(query_o_url or "").strip()
         if not objetivo:
             return False, "No entendí qué quieres que descargue."
         es_busqueda = not objetivo.startswith(("http://", "https://"))
@@ -150,16 +152,24 @@ class MediaDownloader:
                     # Pedimos varios candidatos (no solo el #1 literal) y
                     # elegimos el que mejor coincide con lo que se pidió.
                     resultado_busqueda = ydl.extract_info(f"ytsearch5:{objetivo}", download=False)
-                    candidatos = [c for c in resultado_busqueda.get("entries", []) if c]
+                    candidatos = [c for c in ((resultado_busqueda or {}).get("entries") or []) if c]
                     if not candidatos:
                         return False, f"No encontré resultados para '{objetivo}'."
                     elegido = self._mejor_coincidencia(objetivo, candidatos)
-                    info = ydl.extract_info(elegido["webpage_url"], download=True)
+                    url_elegida = elegido.get("webpage_url") or elegido.get("url")
+                    if not url_elegida:
+                        return False, f"No encontré un enlace válido para '{objetivo}'."
+                    info = ydl.extract_info(url_elegida, download=True)
                 else:
                     info = ydl.extract_info(objetivo, download=True)
 
+                if not info:
+                    return False, f"No pude obtener información del {tipo} para '{objetivo}'."
                 if "entries" in info:
-                    info = info["entries"][0]
+                    entradas = [e for e in (info.get("entries") or []) if e]
+                    if not entradas:
+                        return False, f"No encontré resultados para '{objetivo}'."
+                    info = entradas[0]
                 titulo = info.get("title", "archivo")
             return True, f"Descarga de {tipo} completa: '{titulo}'. Guardado en {self.carpeta_descargas}."
         except Exception as e:

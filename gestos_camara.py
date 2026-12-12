@@ -1,33 +1,8 @@
 """
-Une la cámara compartida con el intérprete de gestos (Fase 2).
+Une la cámara compartida con el intérprete de gestos mediante MediaPipe.
 
-Este módulo es el único que sabe de MediaPipe. A un lado tiene la
-`CamaraCompartida` de [vision_engine.py](vision_engine.py), al otro el
-`InterpreteDeGestos` de [gestos_engine.py](gestos_engine.py), y su trabajo
-es traducir entre los dos y llamar a alguien cuando sale una intención.
-
-Está separado del intérprete a propósito: el intérprete es donde vive toda
-la lógica -umbrales, histéresis, antirrebote- y tiene que poder probarse
-fabricando manos, sin webcam ni modelos de 16 MB. Si MediaPipe estuviera
-dentro de él, sus 29 tests necesitarían una cámara.
-
-Sobre los 15 fotogramas por segundo
------------------------------------
-No es un ajuste que se decida al final. A 30 fps la inferencia cuesta 34%
-de un núcleo con una mano y 60% con dos, y ese núcleo lo quieren Whisper y
-EasyOCR. A 15 se queda en la mitad y los gestos discretos no notan la
-diferencia: el pellizco más rápido dura bastante más de 66 ms.
-
-La captura puede pedir 30 fps para servir siempre una imagen reciente al
-puntero. El detector conserva su límite: la espera descuenta el tiempo ya
-empleado en inferencia y dibujo, y no vuelve a procesar la misma captura.
-
-Sobre el hilo
--------------
-El bucle corre en su propio hilo y `al_emitir` se llama desde ahí. Quien lo
-use tiene que reenviar a su hilo de interfaz lo que toque -en KALIX, con
-una señal de Qt-: tocar widgets desde aquí revienta la aplicación. Es la
-misma regla que ya documenta kalix_hotkeys.py.
+El bucle corre a 15 fps en su propio hilo y reenvía las intenciones al hilo
+de la interfaz vía `al_emitir`.
 """
 import threading
 import time
@@ -256,6 +231,7 @@ class BucleDeGestos:
             t0 = time.perf_counter()
             revision_aplicada = -1
             ultima_captura = None
+            ultimo_timestamp_ms = -1
             siguiente_ciclo = t0
             while not self._parar.is_set():
                 inicio_ciclo = time.perf_counter()
@@ -289,7 +265,9 @@ class BucleDeGestos:
                     revision_aplicada = revision
                 imagen = self._a_imagen(marco)
                 inicio_inferencia = time.perf_counter()
-                resultado = detector.recognize_for_video(imagen, int((ahora - t0) * 1000))
+                timestamp_ms = max(ultimo_timestamp_ms + 1, int((ahora - t0) * 1000))
+                ultimo_timestamp_ms = timestamp_ms
+                resultado = detector.recognize_for_video(imagen, timestamp_ms)
                 fin_inferencia = time.perf_counter()
                 self._muestras_rendimiento.append((fin_inferencia, fin_inferencia - inicio_inferencia,
                                                     max(0., fin_inferencia - sello)))

@@ -35,7 +35,7 @@ def kalix():
 
 class TestCuandoSeCalla:
     def test_si_contesta_el_que_se_pidio_no_dice_nada(self, kalix):
-        assert kalix._aviso_de_cerebro("gemini", "gemini") == ""
+        assert kalix._aviso_de_cerebro("agy_cli", "agy_cli") == ""
 
     def test_sin_saber_quien_contesto_no_inventa(self, kalix):
         """
@@ -43,7 +43,7 @@ class TestCuandoSeCalla:
         si el router es una versión anterior. Callar es lo correcto:
         avisar de un respaldo que no ha pasado es peor que no avisar.
         """
-        assert kalix._aviso_de_cerebro("gemini", None) == ""
+        assert kalix._aviso_de_cerebro("agy_cli", None) == ""
 
     def test_no_repite_el_aviso_en_cada_respuesta(self, kalix):
         """
@@ -51,31 +51,31 @@ class TestCuandoSeCalla:
         cuota agotada dura hasta el día siguiente y por medio hay decenas
         de preguntas.
         """
-        primero = kalix._aviso_de_cerebro("gemini", "ollama")
+        primero = kalix._aviso_de_cerebro("agy_cli", "ollama")
         assert primero
         for _ in range(5):
-            assert kalix._aviso_de_cerebro("gemini", "ollama") == ""
+            assert kalix._aviso_de_cerebro("agy_cli", "ollama") == ""
 
 
 class TestQueDice:
     def test_al_caer_a_local_explica_que_se_notara_menos(self, kalix):
-        aviso = kalix._aviso_de_cerebro("gemini", "ollama")
-        assert "Gemini" in aviso
+        aviso = kalix._aviso_de_cerebro("agy_cli", "ollama")
+        assert "Antigravity" in aviso
         assert "cerebro local" in aviso
         # Lo que de verdad le interesa a quien eligió una personalidad.
         assert "personalidad" in aviso
 
     def test_no_dice_ollama_en_voz_alta(self, kalix):
         """La marca no le dice nada a nadie; que es el de casa, sí."""
-        assert "ollama" not in kalix._aviso_de_cerebro("gemini", "ollama").lower()
+        assert "ollama" not in kalix._aviso_de_cerebro("agy_cli", "ollama").lower()
 
-    def test_de_nube_a_nube_no_menciona_la_personalidad(self, kalix):
+    def test_de_local_a_nube_no_menciona_la_personalidad(self, kalix):
         """
-        OpenAI sirve modelos grandes: el tono se respeta igual. Meter
+        Antigravity sirve modelos grandes: el tono se respeta igual. Meter
         aquí la advertencia de "se notará menos" sería mentir.
         """
-        aviso = kalix._aviso_de_cerebro("gemini", "openai")
-        assert "OpenAI" in aviso
+        aviso = kalix._aviso_de_cerebro("ollama", "agy_cli")
+        assert "Antigravity" in aviso
         assert "personalidad" not in aviso
 
 
@@ -86,17 +86,17 @@ class TestLaVuelta:
         cuándo dejó de ser verdad, y sigue desconfiando de respuestas que
         ya son buenas.
         """
-        kalix._aviso_de_cerebro("gemini", "ollama")
-        vuelta = kalix._aviso_de_cerebro("gemini", "gemini")
-        assert "Gemini" in vuelta
+        kalix._aviso_de_cerebro("agy_cli", "ollama")
+        vuelta = kalix._aviso_de_cerebro("agy_cli", "agy_cli")
+        assert "Antigravity" in vuelta
         assert "normalidad" in vuelta
 
     def test_la_vuelta_tampoco_se_repite(self, kalix):
-        kalix._aviso_de_cerebro("gemini", "ollama")
-        assert kalix._aviso_de_cerebro("gemini", "gemini")
-        assert kalix._aviso_de_cerebro("gemini", "gemini") == ""
+        kalix._aviso_de_cerebro("agy_cli", "ollama")
+        assert kalix._aviso_de_cerebro("agy_cli", "agy_cli")
+        assert kalix._aviso_de_cerebro("agy_cli", "agy_cli") == ""
 
     def test_un_respaldo_distinto_si_vuelve_a_avisar(self, kalix):
-        """Caer a OpenAI y luego a local son dos noticias distintas."""
-        assert kalix._aviso_de_cerebro("gemini", "openai")
-        assert kalix._aviso_de_cerebro("gemini", "ollama")
+        """Cambiar de un respaldo a otro son dos noticias distintas."""
+        assert kalix._aviso_de_cerebro("agy_cli", "respaldo_remoto")
+        assert kalix._aviso_de_cerebro("agy_cli", "ollama")

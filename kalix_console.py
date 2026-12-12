@@ -38,8 +38,14 @@ def configurar_consola():
         try:
             import ctypes
             kernel32 = ctypes.windll.kernel32
-            # 7 = PROCESSED_OUTPUT | WRAP_AT_EOL | VIRTUAL_TERMINAL_PROCESSING
-            kernel32.SetConsoleMode(kernel32.GetStdHandle(-11), 7)
+            handle = kernel32.GetStdHandle(-11)
+            if handle and handle != -1:
+                modo = ctypes.c_uint32()
+                if kernel32.GetConsoleMode(handle, ctypes.byref(modo)):
+                    ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+                    kernel32.SetConsoleMode(
+                        handle, modo.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+                    )
         except Exception:
             pass
 

@@ -292,3 +292,33 @@ class TestEmision:
             assert b._detector.llamadas == 0
         finally:
             b.parar()
+
+    def test_timestamp_ms_es_monotono_con_reloj_congelado(self, monkeypatch):
+        import gestos_camara
+
+        timestamps = []
+
+        class CamaraConSello(CamaraFalsa):
+            def __init__(self):
+                super().__init__()
+                self.n = 0
+
+            def ultimo_fotograma_con_sello(self, espera=3.0, antiguedad_maxima=None):
+                self.n += 1
+                return self.marco, float(self.n)
+
+        class DetectorMarca(DetectorFalso):
+            def recognize_for_video(self, imagen, ms):
+                timestamps.append(ms)
+                return super().recognize_for_video(imagen, ms)
+
+        monkeypatch.setattr(gestos_camara.time, "perf_counter", lambda: 100.0)
+        b = BucleDeGestos(CamaraConSello(), lambda i: None, fps=100, crear_detector=DetectorMarca)
+        b._a_imagen = lambda marco: marco
+        b.arrancar()
+        try:
+            assert esperar_hasta(lambda: len(timestamps) >= 5)
+        finally:
+            b.parar()
+        assert len(timestamps) >= 5
+        assert all(b > a for a, b in zip(timestamps, timestamps[1:]))

@@ -1,74 +1,32 @@
-"""Compañía de escritorio de Kalix, dibujada en Qt y sin recursos externos.
-
-Es una ventana sin propietario: ocultar o minimizar la ventana principal no
-oculta la mascota. El controlador de la aplicación decide su ciclo de vida.
-"""
+"""Compañía de Kalix dentro de la isla, dibujada en Qt sin recursos externos."""
 import math
 import time
 
-from PyQt6.QtCore import Qt, QTimer, QPoint, QPointF, QRectF, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, QPointF, QRectF, QSize, pyqtSignal
 from PyQt6.QtGui import QColor, QCursor, QPainter, QPainterPath, QPen, QLinearGradient, QRadialGradient
-from PyQt6.QtWidgets import QApplication, QMenu, QWidget, QFrame, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton
+from PyQt6.QtWidgets import QWidget, QFrame, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton
 
+from disenos.isla.tema import PulsoEstado, TarjetaLuz, icono_vector
 import kalix_paletas
-from kalix_estilo import controles_materia
 
 
 class BarraMascota(QFrame):
-    """Acciones de proximidad: aparece sin tomar el foco del trabajo."""
+    """Panel de Mimo integrado en la isla."""
+
     def __init__(self, mascota):
-        super().__init__(mascota, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
-                         | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
+        super().__init__(None)
         self.mascota = mascota
-        self.en_isla = False
-        self.setObjectName("BarraMascota")
-        self.setWindowTitle("Mimo · Opciones")
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setFixedWidth(292)
-        caja = QVBoxLayout(self)
-        caja.setContentsMargins(14, 12, 14, 12)
-        caja.setSpacing(9)
-        cabecera = QHBoxLayout()
-        self.cabecera = cabecera
-        self.estado = QLabel("MIMO / CONTIGO")
-        self.estado.setProperty("papel", "ceja")
-        self.saludo = QPushButton("Salúdame")
-        self.saludo.clicked.connect(mascota.saludar)
-        cabecera.addWidget(self.estado, 1)
-        cabecera.addWidget(self.saludo)
-        caja.addLayout(cabecera)
-        rejilla = QGridLayout()
-        rejilla.setSpacing(6)
-        self.abrir = self._boton("Abrir Kalix", mascota.abrir_solicitado.emit)
-        self.contexto = self._boton("Aquí mismo", mascota.contexto_solicitado.emit)
-        self.microfono = self._boton("Silenciar", mascota.microfono_solicitado.emit)
-        self.ocultar = self._boton("Ocultar a Mimo", mascota.ocultar_solicitado.emit)
-        for i, b in enumerate((self.abrir, self.contexto, self.microfono, self.ocultar)):
-            rejilla.addWidget(b, i // 2, i % 2)
-        caja.addLayout(rejilla)
-        self.aplicar_paleta(mascota.paleta)
-
-    def integrar_en_isla(self):
-        from PyQt6.QtCore import QSize
-        from disenos.isla.tema import PulsoEstado, TarjetaLuz, icono_vector
-
         self.en_isla = True
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
-        self.setMinimumWidth(0)
-        self.setMaximumWidth(16777215)
-        caja = self.layout()
+        self.setObjectName("BarraMascota")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+
+        caja = QVBoxLayout(self)
         caja.setContentsMargins(4, 2, 4, 4)
         caja.setSpacing(10)
-        # La barra ya pertenece a la isla. El personaje vive en un escenario
-        # TwoCode con luz reactiva y controles bento a la derecha.
-        self.mascota.setParent(self, Qt.WindowType.Widget)
-        self.mascota.setCursor(Qt.CursorShape.PointingHandCursor)
-        cabecera = self.cabecera
-        cabecera.removeWidget(self.estado)
-        cabecera.removeWidget(self.saludo)
+
+        cabecera = QHBoxLayout()
         cabecera.setSpacing(8)
+        self.cabecera = cabecera
         ico_mimo = QLabel()
         ico_mimo.setPixmap(icono_vector("mimo", "#5eb6ff", tam=17).pixmap(QSize(17, 17)))
         cabecera.addWidget(ico_mimo)
@@ -78,26 +36,38 @@ class BarraMascota(QFrame):
         self.pulso_mimo = PulsoEstado("EN VIVO", "#5eb6ff")
         cabecera.addWidget(self.pulso_mimo)
         cabecera.addStretch(1)
+        self.ocultar = self._boton("Ocultar", mascota.ocultar_solicitado.emit)
         cabecera.addWidget(self.ocultar)
-        self.ocultar.setText("Ocultar")
-        self.abrir.setText("Volver al espacio")
-        self.contexto.setText("Traer texto copiado")
+        caja.addLayout(cabecera)
+
+        self.estado = QLabel("Contigo")
+        self.estado.setProperty("papel", "ceja")
+        self.estado.setWordWrap(True)
+
+        self.saludo = QPushButton("Salúdame")
+        self.saludo.setObjectName("SaludoMimo")
+        self.saludo.setCursor(Qt.CursorShape.PointingHandCursor)
         self.saludo.setIcon(icono_vector("brillo", "#09090b", tam=15))
         self.saludo.setIconSize(QSize(15, 15))
+        self.saludo.clicked.connect(mascota.saludar)
+
+        self.microfono = self._boton("Silenciar micrófono", mascota.microfono_solicitado.emit)
         self.microfono.setIcon(icono_vector("microfono", "#5eb6ff", tam=15))
         self.microfono.setIconSize(QSize(15, 15))
+
+        self.abrir = self._boton("Volver al espacio", mascota.abrir_solicitado.emit)
         self.abrir.setIcon(icono_vector("espacio", "#a896ff", tam=15))
         self.abrir.setIconSize(QSize(15, 15))
+
+        self.contexto = self._boton("Traer texto copiado", mascota.contexto_solicitado.emit)
         self.contexto.setIcon(icono_vector("portapapeles", "#5ec4a8", tam=15))
         self.contexto.setIconSize(QSize(15, 15))
 
-        rejilla = caja.takeAt(1).layout()
         self.acciones = QWidget()
         self.acciones.setObjectName("AccionesMimo")
         col_der = QVBoxLayout(self.acciones)
         col_der.setContentsMargins(0, 0, 0, 0)
         col_der.setSpacing(8)
-        self.estado.setWordWrap(True)
         col_der.addWidget(self.estado)
         col_der.addWidget(self.saludo)
         grid_acc = QGridLayout()
@@ -108,9 +78,9 @@ class BarraMascota(QFrame):
         grid_acc.addWidget(self.contexto, 1, 1)
         col_der.addLayout(grid_acc)
         col_der.addStretch(1)
-        # Retiramos la rejilla anterior vacía
-        del rejilla
 
+        self.mascota.setParent(self, Qt.WindowType.Widget)
+        self.mascota.setCursor(Qt.CursorShape.PointingHandCursor)
         self.escenario = TarjetaLuz("#5eb6ff", intensidad=0.82, radio=18, interactiva=True)
         self.escenario.setObjectName("EscenarioMimo")
         self.escenario.setFixedWidth(max(146, self.mascota.width() + 34))
@@ -128,106 +98,71 @@ class BarraMascota(QFrame):
         cuerpo.addWidget(self.escenario)
         cuerpo.addWidget(self.acciones, 1)
         caja.addLayout(cuerpo, 1)
+
         self.mostrar = QPushButton("Mostrar a Mimo")
         self.mostrar.setObjectName("SaludoMimo")
+        self.mostrar.setCursor(Qt.CursorShape.PointingHandCursor)
         self.mostrar.clicked.connect(self.mascota.mostrar_solicitado.emit)
+        self.mostrar.hide()
         caja.addWidget(self.mostrar)
+
         for boton in (self.saludo, self.microfono, self.abrir, self.contexto, self.ocultar, self.mostrar):
             boton.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.mascota.reflejar_microfono(self.mascota.micro_silenciado)
-        self.mascota._actualizar_ayuda()
-        self.aplicar_paleta(self.mascota.paleta)
+        self.aplicar_paleta(mascota.paleta)
 
     def reflejar_visible(self, visible):
         self.acciones.setVisible(visible)
-        if hasattr(self, "escenario"):
-            self.escenario.setVisible(visible)
-        if hasattr(self, "pulso_mimo"):
-            self.pulso_mimo.setVisible(visible)
+        self.escenario.setVisible(visible)
+        self.pulso_mimo.setVisible(visible)
         self.ocultar.setVisible(visible)
         self.mostrar.setVisible(not visible)
 
     def _boton(self, nombre, accion):
         b = QPushButton(nombre)
-        b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        b.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         b.setCursor(Qt.CursorShape.PointingHandCursor)
-        b.clicked.connect(lambda: self._accion(accion))
+        b.clicked.connect(accion)
         return b
 
-    def _accion(self, accion):
-        self.mascota.ocultar_opciones()
-        accion()
-
     def aplicar_paleta(self, p):
-        estilo = controles_materia(p) + f"""
-            QFrame#BarraMascota {{ background: {p['lienzo']}; border: 1px solid {p.get('borde', p['superficie'])}; border-radius: 13px; }}
-            QPushButton {{ padding: 5px 8px; font-size: 11px; min-height: 17px; }}
-            QLabel[papel='ceja'] {{ font-size: 9px; letter-spacing: 1px; }}
-        """
-        if self.en_isla:
-            estilo = """
-                QFrame#BarraMascota, QWidget#AccionesMimo, QFrame#EscenarioMimo {
-                    background: transparent;
-                    border: none;
-                }
-                QLabel { background: transparent; color: #f5f5f7; }
-                QLabel#NombreMimo { font-size: 16px; font-weight: 600; color: #f5f5f7; }
-                QLabel#PistaMimo { color: rgba(255, 255, 255, 0.55); font-size: 10px; }
-                QLabel[papel='ceja'] {
-                    color: #9ed2ff;
-                    font-size: 13px;
-                    letter-spacing: 0;
-                    font-weight: 600;
-                    padding: 2px 0 4px 0;
-                }
-                QPushButton {
-                    background: #14141b;
-                    color: #ececf2;
-                    border: 1px solid rgba(255, 255, 255, 0.09);
-                    border-radius: 11px;
-                    padding: 8px 11px;
-                    font-size: 12px;
-                    font-weight: 500;
-                }
-                QPushButton:hover {
-                    background: #20202b;
-                    border-color: rgba(255, 255, 255, 0.22);
-                }
-                QPushButton#SaludoMimo {
-                    background: #f5f5f7;
-                    color: #09090b;
-                    border-color: #f5f5f7;
-                    border-radius: 11px;
-                    padding: 9px 14px;
-                    font-weight: 600;
-                }
-                QPushButton#SaludoMimo:hover { background: #ffffff; }
-            """
-            self.saludo.setObjectName("SaludoMimo")
-        self.setStyleSheet(estilo)
-
-    def enterEvent(self, event):
-        self.mascota._sobre_barra = True
-        self.mascota.reloj_cerrar_opciones.stop()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self.mascota._sobre_barra = False
-        if not self.en_isla:
-            self.mascota.reloj_cerrar_opciones.start()
-        super().leaveEvent(event)
-
-    def paintEvent(self, event):
-        if self.en_isla:
-            super().paintEvent(event)
-            return
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        paleta = self.mascota.paleta
-        p.setBrush(QColor(paleta["lienzo"]))
-        p.setPen(QPen(QColor(paleta.get("borde", paleta["superficie"])), 1))
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 13, 13)
-        p.end()
+        self.setStyleSheet("""
+            QFrame#BarraMascota, QWidget#AccionesMimo, QFrame#EscenarioMimo {
+                background: transparent;
+                border: none;
+            }
+            QLabel { background: transparent; color: #f5f5f7; }
+            QLabel#NombreMimo { font-size: 16px; font-weight: 600; color: #f5f5f7; }
+            QLabel#PistaMimo { color: rgba(255, 255, 255, 0.55); font-size: 10px; }
+            QLabel[papel='ceja'] {
+                color: #9ed2ff;
+                font-size: 13px;
+                letter-spacing: 0;
+                font-weight: 600;
+                padding: 2px 0 4px 0;
+            }
+            QPushButton {
+                background: #14141b;
+                color: #ececf2;
+                border: 1px solid rgba(255, 255, 255, 0.09);
+                border-radius: 11px;
+                padding: 8px 11px;
+                font-size: 12px;
+                font-weight: 500;
+            }
+            QPushButton:hover {
+                background: #20202b;
+                border-color: rgba(255, 255, 255, 0.22);
+            }
+            QPushButton#SaludoMimo {
+                background: #f5f5f7;
+                color: #09090b;
+                border-color: #f5f5f7;
+                border-radius: 11px;
+                padding: 9px 14px;
+                font-weight: 600;
+            }
+            QPushButton#SaludoMimo:hover { background: #ffffff; }
+        """)
 
 
 class MascotaEscritorio(QWidget):
@@ -236,30 +171,19 @@ class MascotaEscritorio(QWidget):
     mostrar_solicitado = pyqtSignal()
     microfono_solicitado = pyqtSignal()
     contexto_solicitado = pyqtSignal()
-    posicion_cambiada = pyqtSignal(int, int)
 
     def __init__(self, config):
-        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
-                         | Qt.WindowType.WindowStaysOnTopHint
-                         | Qt.WindowType.WindowDoesNotAcceptFocus)
-        self.setWindowTitle("Mimo · Kalix")
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        super().__init__(None)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setMouseTracking(True)
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.config = config
         self.paleta = kalix_paletas.obtener(config.get("GUI", "paleta"))
         self.estado = "reposo"
         self.ocupada = False
         self.movimiento = True
         self._inicio = time.monotonic()
-        self._arrastre = None
-        self._movida = False
         self._sobre = False
-        self._sobre_barra = False
-        self._inclinacion_arrastre = 0.0
-        self._aterrizaje = -100.0
         self._gesto = "atento"
         self._gesto_inicio = self._inicio
         self._gesto_fin = self._inicio + 1.2
@@ -269,15 +193,6 @@ class MascotaEscritorio(QWidget):
         self._nivel = self._nivel_actual = 0.0
         self._nivel_ts = 0.0
         self.micro_silenciado = False
-        self.barra = BarraMascota(self)
-        self.reloj_abrir_opciones = QTimer(self)
-        self.reloj_abrir_opciones.setSingleShot(True)
-        self.reloj_abrir_opciones.setInterval(180)
-        self.reloj_abrir_opciones.timeout.connect(self.mostrar_opciones)
-        self.reloj_cerrar_opciones = QTimer(self)
-        self.reloj_cerrar_opciones.setSingleShot(True)
-        self.reloj_cerrar_opciones.setInterval(280)
-        self.reloj_cerrar_opciones.timeout.connect(self._comprobar_salida)
         self.reloj_mensaje = QTimer(self)
         self.reloj_mensaje.setSingleShot(True)
         self.reloj_mensaje.setInterval(2200)
@@ -287,18 +202,9 @@ class MascotaEscritorio(QWidget):
         self.reloj.setTimerType(Qt.TimerType.PreciseTimer)
         self._ultimo_latido = self._inicio
         self.reloj.timeout.connect(self._latir)
+        self.barra = BarraMascota(self)
         self.aplicar_config()
-        posicion = config.get("Mascota", "posicion")
-        if isinstance(posicion, list) and len(posicion) == 2 and all(
-                isinstance(n, int) and not isinstance(n, bool) for n in posicion):
-            self.move(self.limitar_posicion(QPoint(*posicion)))
-        else:
-            self.colocar_en_esquina()
-        app = QApplication.instance()
-        app.screenRemoved.connect(self._pantallas_cambiadas)
-        app.screenAdded.connect(self._pantallas_cambiadas)
-        for pantalla in app.screens():
-            pantalla.availableGeometryChanged.connect(self._pantallas_cambiadas)
+        self.reflejar_microfono(self.micro_silenciado)
         self._actualizar_ayuda()
 
     def aplicar_config(self):
@@ -309,34 +215,12 @@ class MascotaEscritorio(QWidget):
         except (ValueError, TypeError):
             tam = 112
         self.setFixedSize(tam, round(tam * 1.2))
+        self.barra.escenario.setFixedWidth(max(146, self.width() + 34))
+        self.barra.escenario.updateGeometry()
         self.movimiento = bool(self.config.get("Mascota", "animada"))
         self.barra.aplicar_paleta(self.paleta)
         self._sincronizar_reloj()
         self.update()
-
-    def _pantallas_cambiadas(self, *_):
-        if self.isWindow():
-            self.move(self.limitar_posicion(self.pos()))
-
-    def limitar_posicion(self, punto):
-        pantallas = QApplication.screens()
-        if not pantallas:
-            return punto
-        centro = punto + QPoint(self.width() // 2, self.height() // 2)
-        pantalla = QApplication.screenAt(centro)
-        if pantalla is None:
-            pantalla = min(pantallas, key=lambda p: (
-                p.availableGeometry().center() - centro).manhattanLength())
-        zona = pantalla.availableGeometry()
-        return QPoint(max(zona.left(), min(punto.x(), zona.right() - self.width() + 1)),
-                      max(zona.top(), min(punto.y(), zona.bottom() - self.height() + 1)))
-
-    def colocar_en_esquina(self):
-        pantalla = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
-        if pantalla:
-            zona = pantalla.availableGeometry()
-            self.move(self.limitar_posicion(QPoint(zona.right() - self.width() - 20,
-                                                  zona.bottom() - self.height() - 8)))
 
     def set_estado(self, estado):
         if estado in ("reposo", "escuchando", "hablando", "pensando", "trabajando"):
@@ -375,15 +259,11 @@ class MascotaEscritorio(QWidget):
 
     def reflejar_microfono(self, silenciado):
         self.micro_silenciado = bool(silenciado)
-        self.barra.microfono.setText("Activar micrófono" if silenciado else
-                                     ("Silenciar micrófono" if self.barra.en_isla else "Silenciar"))
-        if self.barra.en_isla:
-            from PyQt6.QtCore import QSize
-            from disenos.isla.tema import icono_vector
-            ico = "silencio" if silenciado else "microfono"
-            col = "#e06c75" if silenciado else "#5eb6ff"
-            self.barra.microfono.setIcon(icono_vector(ico, col, tam=15))
-            self.barra.microfono.setIconSize(QSize(15, 15))
+        self.barra.microfono.setText("Activar micrófono" if silenciado else "Silenciar micrófono")
+        ico = "silencio" if silenciado else "microfono"
+        col = "#e06c75" if silenciado else "#5eb6ff"
+        self.barra.microfono.setIcon(icono_vector(ico, col, tam=15))
+        self.barra.microfono.setIconSize(QSize(15, 15))
 
     def _actualizar_ayuda(self):
         detalle = getattr(self, "_detalle_ia", "")
@@ -400,43 +280,29 @@ class MascotaEscritorio(QWidget):
                 "hablando": "Hablando",
             }.get(self.estado, "Contigo")
         self.setAccessibleName(f"Mascota de Kalix. {texto}")
-        if self.barra.en_isla:
-            self.setToolTip("Clic para saludar · Doble clic para volver al espacio")
-            if not self.reloj_mensaje.isActive():
-                self.barra.estado.setText(texto)
-            if self.estado == "trabajando" or self.ocupada:
-                acento = "#e69f45"
-            elif self.estado == "pensando":
-                acento = "#5ec4a8"
-            else:
-                acento = {
-                    "reposo": "#7ecbff", "escuchando": "#5eb6ff", "hablando": "#a896ff"
-                }.get(self.estado, "#7ecbff")
-            if hasattr(self.barra, "escenario"):
-                self.barra.escenario.set_acento(acento)
-            if hasattr(self.barra, "pulso_mimo"):
-                if self.estado == "trabajando":
-                    etiqueta = "TRABAJANDO"
-                elif self.estado == "pensando":
-                    etiqueta = "PENSANDO"
-                elif self.ocupada:
-                    etiqueta = "OCUPADO"
-                else:
-                    etiqueta = {
-                        "reposo": "EN PAUSA", "escuchando": "ESCUCHANDO", "hablando": "HABLANDO"
-                    }.get(self.estado, "EN VIVO")
-                self.barra.pulso_mimo.configurar(etiqueta, acento, vivo=self.estado != "reposo" or self.ocupada)
-            return
-        self.setToolTip(f"Mimo · {texto}\nArrastra para mover · Doble clic para abrir Kalix\n"
-                        "Pasa el ratón para ver opciones · Clic para saludar")
-        etiqueta_barra = {
-            "reposo": "A TU RITMO",
-            "escuchando": "TE ESCUCHO",
-            "hablando": "CONTIGO",
-            "pensando": "PENSANDO",
-            "trabajando": (detalle.upper()[:24] if detalle else "TRABAJANDO"),
-        }.get(self.estado, "CONTIGO")
-        self.barra.estado.setText(f"MIMO / {etiqueta_barra}")
+        self.setToolTip("Clic para saludar · Doble clic para volver al espacio")
+        if not self.reloj_mensaje.isActive():
+            self.barra.estado.setText(texto)
+        if self.estado == "trabajando" or self.ocupada:
+            acento = "#e69f45"
+        elif self.estado == "pensando":
+            acento = "#5ec4a8"
+        else:
+            acento = {
+                "reposo": "#7ecbff", "escuchando": "#5eb6ff", "hablando": "#a896ff"
+            }.get(self.estado, "#7ecbff")
+        self.barra.escenario.set_acento(acento)
+        if self.estado == "trabajando":
+            etiqueta = "TRABAJANDO"
+        elif self.estado == "pensando":
+            etiqueta = "PENSANDO"
+        elif self.ocupada:
+            etiqueta = "OCUPADO"
+        else:
+            etiqueta = {
+                "reposo": "EN PAUSA", "escuchando": "ESCUCHANDO", "hablando": "HABLANDO"
+            }.get(self.estado, "EN VIVO")
+        self.barra.pulso_mimo.configurar(etiqueta, acento, vivo=self.estado != "reposo" or self.ocupada)
 
     def _iniciar_gesto(self, nombre, duracion=2.2):
         ahora = time.monotonic()
@@ -448,7 +314,7 @@ class MascotaEscritorio(QWidget):
 
     def saludar(self):
         self._iniciar_gesto("saludo", 2.3)
-        self.barra.estado.setText("¡Hola! Aquí estoy" if self.barra.en_isla else "¡HOLA! AQUÍ ESTOY")
+        self.barra.estado.setText("¡Hola! Aquí estoy")
         self.reloj_mensaje.start()
         self._sincronizar_reloj()
 
@@ -458,7 +324,7 @@ class MascotaEscritorio(QWidget):
         self._ultimo_latido = ahora
         mirada = 1 - 0.83 ** pasos
         nivel = 1 - 0.70 ** pasos
-        if ahora >= self._proximo_gesto and self._arrastre is None and not self.ocupada and self.estado != "hablando":
+        if ahora >= self._proximo_gesto and not self.ocupada and self.estado != "hablando":
             gestos = ("mirar", "estirar", "pasito", "saludo")
             self._iniciar_gesto(gestos[self._turno_gesto % len(gestos)], 2.6)
             self._turno_gesto += 1
@@ -474,53 +340,12 @@ class MascotaEscritorio(QWidget):
 
     def enterEvent(self, event):
         self._sobre = True
-        self.reloj_cerrar_opciones.stop()
-        if self._arrastre is None:
-            self._iniciar_gesto("curioso", 1.5)
-            if self.isWindow():
-                self.reloj_abrir_opciones.start()
+        self._iniciar_gesto("curioso", 1.5)
         super().enterEvent(event)
 
     def leaveEvent(self, event):
         self._sobre = False
-        self.reloj_abrir_opciones.stop()
-        if self.isWindow():
-            self.reloj_cerrar_opciones.start()
         super().leaveEvent(event)
-
-    def mostrar_opciones(self):
-        if not self.isWindow():
-            return
-        if self.isVisible() and self._arrastre is None:
-            self.barra.adjustSize()
-            self._colocar_opciones()
-            self.barra.show()
-            self.barra.raise_()
-
-    def ocultar_opciones(self):
-        if self.barra.isWindow():
-            self.barra.hide()
-        self.reloj_abrir_opciones.stop()
-        self.reloj_cerrar_opciones.stop()
-        self._sobre_barra = False
-
-    def _comprobar_salida(self):
-        cursor = QCursor.pos()
-        if (not self.geometry().contains(cursor) and not self.barra.geometry().contains(cursor)
-                and not self._sobre_barra):
-            self.ocultar_opciones()
-
-    def _colocar_opciones(self):
-        pantalla = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
-        if not pantalla:
-            return
-        zona = pantalla.availableGeometry()
-        x = self.x() + (self.width() - self.barra.width()) // 2
-        y = self.y() - self.barra.height() - 7
-        if y < zona.top():
-            y = self.y() + self.height() + 7
-        self.barra.move(max(zona.left(), min(x, zona.right() - self.barra.width() + 1)),
-                        max(zona.top(), min(y, zona.bottom() - self.barra.height() + 1)))
 
     def _sincronizar_reloj(self):
         if self.isVisible() and self.movimiento:
@@ -531,86 +356,37 @@ class MascotaEscritorio(QWidget):
             self.reloj.stop()
 
     def showEvent(self, event):
-        if self.isWindow():
-            self.move(self.limitar_posicion(self.pos()))
-        else:
-            self._actualizar_ayuda()
+        self._actualizar_ayuda()
         self._sincronizar_reloj()
         super().showEvent(event)
 
     def hideEvent(self, event):
         self.reloj.stop()
         self.reloj_mensaje.stop()
-        self.ocultar_opciones()
         super().hideEvent(event)
 
     def closeEvent(self, event):
         self.reloj.stop()
         self.reloj_mensaje.stop()
-        self.ocultar_opciones()
         super().closeEvent(event)
 
     def mousePressEvent(self, event):
-        if not self.isWindow():
-            event.accept()
-            return
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._arrastre = event.globalPosition().toPoint() - self.pos()
-            self._movida = False
-            self.ocultar_opciones()
-            self._sincronizar_reloj()
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            event.accept()
-
-    def mouseMoveEvent(self, event):
-        if self._arrastre is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            punto = event.globalPosition().toPoint() - self._arrastre
-            self._inclinacion_arrastre = max(-14, min(14, (punto.x() - self.x()) * 0.6))
-            if (punto - self.pos()).manhattanLength() >= 3:
-                self._movida = True
-            self.move(self.limitar_posicion(punto))
-            event.accept()
+        event.accept()
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            if self._movida:
-                self.posicion_cambiada.emit(self.x(), self.y())
-                self._aterrizaje = time.monotonic()
-                self._iniciar_gesto("asentir", 1.1)
-            else:
-                self.saludar()
-            self._arrastre = None
-            self.setCursor(Qt.CursorShape.OpenHandCursor if self.isWindow() else Qt.CursorShape.PointingHandCursor)
-            self._sincronizar_reloj()
+            self.saludar()
             self.update()
             event.accept()
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self._arrastre = None
             self.abrir_solicitado.emit()
             event.accept()
 
     def contextMenuEvent(self, event):
-        if self.barra.en_isla:
-            self.barra.saludo.setFocus()
-            event.accept()
-            return
-        menu = QMenu(self)
-        self.ocultar_opciones()
-        menu.addAction("Saludar a Mimo", self.saludar)
-        menu.addAction("Abrir Kalix", self.abrir_solicitado.emit)
-        menu.addAction("Aquí mismo · usar texto copiado", self.contexto_solicitado.emit)
-        menu.addAction("Silenciar / activar micrófono", self.microfono_solicitado.emit)
-        menu.addSeparator()
-        if self.isWindow():
-            menu.addAction("Volver a la esquina", self._volver_a_esquina)
-        menu.addAction("Ocultar mascota", self.ocultar_solicitado.emit)
-        menu.exec(event.globalPos())
-
-    def _volver_a_esquina(self):
-        self.colocar_en_esquina()
-        self.posicion_cambiada.emit(self.x(), self.y())
+        self.barra.saludo.setFocus()
+        event.accept()
 
     def _pose(self, ahora=None):
         ahora = time.monotonic() if ahora is None else ahora
@@ -664,15 +440,6 @@ class MascotaEscritorio(QWidget):
             pose["giro"] += pose["mirada_x"]
         elif gesto in ("atento", "asentir"):
             pose["y"] -= math.sin(progreso * math.pi * 3) * 2 * envolvente
-        if self._arrastre is not None:
-            pose.update(y=-7, giro=self._inclinacion_arrastre, escala=1.04,
-                        paso=math.sin(t * 12) * 4, brazo=-65, ojos="sorpresa", parpadeo=False)
-        elif self.movimiento and 0 <= ahora - self._aterrizaje < 0.9:
-            u = ahora - self._aterrizaje
-            muelle = math.sin(u * 21) * math.exp(-u * 5)
-            pose["y"] -= abs(muelle) * 6
-            pose["giro"] += self._inclinacion_arrastre * math.cos(u * 18) * math.exp(-u * 5)
-            pose["escala"] += muelle * 0.06
         return pose
 
     def paintEvent(self, event):
@@ -846,11 +613,7 @@ class MascotaEscritorio(QWidget):
 
         # Boquita amigable / reactiva a la voz
         bx, by = 56.0 + dx * 0.7, 68.5 + dy * 0.6
-        if self._arrastre is not None:
-            p.setPen(QPen(ojo_color, 1.8))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(QPointF(bx, by + 1), 3.0, 3.6)
-        elif self.estado == "hablando":
+        if self.estado == "hablando":
             alto_b = 3.0 + abs(math.sin(t * 9)) * (2.5 + self._nivel_actual * 6.5)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(luz.lighter(135))

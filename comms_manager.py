@@ -1,21 +1,13 @@
 """
-KALIX - Mensajería Unificada (FASE 3.4)
-=======================================
-Un solo punto de entrada para toda la comunicación de KALIX, sin importar
-por qué canal viaje: correo (Gmail), WhatsApp o SMS.
-
-Filosofía de este módulo
-------------------------
-LEER es seguro: consultar la bandeja no cambia nada en el mundo.
-ENVIAR es irreversible: un mensaje mandado no se puede recuperar.
-
-Por eso todo envío pasa por preparar_envio(), que NO envía: devuelve un
-borrador para que el usuario lo revise. El envío real solo ocurre cuando
-kalix_neural confirma con confirmar_envio(). Así KALIX nunca manda un
-mensaje por haber entendido mal una frase dictada al micrófono.
+KALIX - Mensajería Unificada
+============================
+Punto de entrada único para comunicación por Gmail, WhatsApp o SMS.
+Todo envío pasa por preparar_envio() y requiere confirmación explícita antes de enviarse.
 """
 
+import importlib.util
 import re
+import sys
 import threading
 import time
 
@@ -66,14 +58,7 @@ class CommsManager:
                 return destino
         return None
 
-    def agregar_contacto(self, alias, destino):
-        """Registra un alias nuevo en la agenda en memoria."""
-        self.contactos[alias.strip().lower()] = destino.strip()
-        return f"Contacto '{alias}' guardado como {destino}."
-
-    # ==========================================================
-    # 📥 LECTURA (seguro, sin confirmación)
-    # ==========================================================
+    # Lectura
     def resumen_bandeja(self, max_resultados=5):
         """Resumen de los correos sin leer."""
         if not self.google:
@@ -86,15 +71,7 @@ class CommsManager:
             return "No tengo conexión con Gmail configurada."
         return self.google.buscar_correos(consulta, max_results=max_resultados)
 
-    def contador_pendientes(self):
-        """Número de correos sin leer, o None si no hay conexión."""
-        if not self.google:
-            return None
-        return self.google.contar_no_leidos()
-
-    # ==========================================================
-    # 📤 ENVÍO EN DOS PASOS
-    # ==========================================================
+    # Envío en dos pasos
     def preparar_envio(self, canal, destino, mensaje, asunto=None):
         """
         Prepara un mensaje SIN enviarlo y devuelve (listo, texto_para_revisar).
@@ -214,8 +191,10 @@ class CommsManager:
             import pywhatkit
         except ImportError:
             return "No tengo pywhatkit instalado, así que no puedo usar WhatsApp."
+        except Exception as e:
+            return f"No pude inicializar WhatsApp (verifica tu conexión a internet): {e}"
 
-        numero = borrador["destino"].replace(" ", "").replace("-", "")
+        numero = re.sub(r"[\s\-().]+", "", borrador["destino"])
         if not numero.startswith("+"):
             return (
                 f"El número {numero} necesita el código de país (ej. +52...). "
@@ -250,9 +229,12 @@ class CommsManager:
         if self.google and getattr(self.google, "gmail_service", None):
             canales.append("Gmail")
         try:
-            import pywhatkit  # noqa: F401
-            canales.append("WhatsApp")
-        except ImportError:
+            if "pywhatkit" in sys.modules:
+                if sys.modules["pywhatkit"] is not None:
+                    canales.append("WhatsApp")
+            elif importlib.util.find_spec("pywhatkit") is not None:
+                canales.append("WhatsApp")
+        except Exception:
             pass
 
         if not canales:

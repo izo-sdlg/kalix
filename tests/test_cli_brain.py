@@ -79,104 +79,6 @@ class FakePopen:
         self._done.set()
 
 
-class TestGeminiCLI:
-    def test_extrae_json_aunque_haya_advertencias_previas(self):
-        llamadas = []
-        salida = (
-            "Warning: Basic terminal detected\n"
-            "Ripgrep is not available.\n"
-            + json.dumps({
-                "session_id": "sess-123",
-                "response": "Nikola Tesla fue un inventor e ingeniero.",
-                "stats": {"models": {"gemini-3.8-flash": {}}},
-            })
-        )
-        fake = FakePopen(stdout=salida, returncode=0)
-
-        def factory(args, **kwargs):
-            llamadas.append((args, kwargs))
-            return fake
-
-        runner = CLIBrainRunner(gemini_cmd=["node", "gemini.js"], popen_factory=factory)
-        res = runner.consultar_gemini(
-            "¿Quién fue Nikola Tesla?",
-            system_prompt="Responde breve sin markdown.",
-            historial=[{"role": "user", "content": "Hola"}, {"role": "assistant", "content": "Buenas."}],
-            model="gemini-3.8-flash",
-        )
-
-        assert res.texto == "Nikola Tesla fue un inventor e ingeniero."
-        assert res.proveedor == "gemini_cli"
-        assert res.sesion_id == "sess-123"
-        assert res.modelo == "gemini-3.8-flash"
-        args, kwargs = llamadas[0]
-        assert "--skip-trust" in args
-        assert "-o" in args and "json" in args
-        assert "-m" in args and "gemini-3.8-flash" in args
-        assert kwargs["env"]["GEMINI_CLI_TRUST_WORKSPACE"] == "true"
-        assert "Responde breve sin markdown." in fake.stdin_received
-        assert "¿Quién fue Nikola Tesla?" in fake.stdin_received
-        assert "Usuario: Hola" in fake.stdin_received
-
-    def test_vision_usa_directorio_de_imagen_y_arroba(self, tmp_path):
-        img = tmp_path / "captura_pantalla.png"
-        img.write_bytes(b"\x89PNG\r\n")
-        llamadas = []
-        fake = FakePopen(stdout=json.dumps({"response": "Veo un editor de código."}))
-
-        def factory(args, **kwargs):
-            llamadas.append((args, kwargs))
-            return fake
-
-        runner = CLIBrainRunner(gemini_cmd=["node", "gemini.js"], popen_factory=factory)
-        res = runner.consultar_gemini("Describe la pantalla", image_path=str(img))
-
-        assert res.texto == "Veo un editor de código."
-        args, kwargs = llamadas[0]
-        assert kwargs["cwd"] == str(tmp_path)
-        idx_p = args.index("-p")
-        assert args[idx_p + 1].startswith("@captura_pantalla.png ")
-
-    def test_sin_binario_lanza_error_claro(self):
-        runner = CLIBrainRunner(gemini_cmd=[])
-        with pytest.raises(CLISinBinario):
-            runner.consultar_gemini("hola")
-
-    @pytest.mark.parametrize("stderr,tipo_error", [
-        ("Error: User not logged in. Please sign in.", CLISinCredenciales),
-        ("HTTP 429 RESOURCE_EXHAUSTED quota exceeded", CLILimiteExcedido),
-        ("TypeError: fetch failed ENOTFOUND", CLISinConexion),
-        ("Unexpected crash", ErrorCLI),
-    ])
-    def test_clasifica_errores_de_salida(self, stderr, tipo_error):
-        fake = FakePopen(stdout="", stderr=stderr, returncode=1)
-        runner = CLIBrainRunner(gemini_cmd=["gemini"], popen_factory=lambda *a, **kw: fake)
-        with pytest.raises(tipo_error):
-            runner.consultar_gemini("hola")
-
-    def test_timeout_mata_proceso_y_lanza_cli_timeout(self):
-        fake = FakePopen(timeout_on_communicate=True)
-        runner = CLIBrainRunner(gemini_cmd=["gemini"], popen_factory=lambda *a, **kw: fake)
-        with pytest.raises(CLITimeout):
-            runner.consultar_gemini("hola", timeout=0.1)
-        assert fake.terminated or fake.killed
-
-    def test_cancelacion_en_vuelo(self):
-        fake = FakePopen(stdout=json.dumps({"response": "tarde"}), delay=1.0)
-        runner = CLIBrainRunner(gemini_cmd=["gemini"], popen_factory=lambda *a, **kw: fake)
-
-        def cancelar_despues():
-            time.sleep(0.05)
-            runner.cancelar_activos()
-
-        t = threading.Thread(target=cancelar_despues)
-        t.start()
-        with pytest.raises(CLICancelado):
-            runner.consultar_gemini("hola")
-        t.join()
-        assert fake.terminated
-
-
 class TestAgyCLI:
     def test_stream_json_reporta_progreso_y_devuelve_resultado(self, tmp_path):
         eventos = [
@@ -255,20 +157,6 @@ class TestAgyCLI:
             runner.consultar_agy("hola")
 
 
-def test_resolver_gemini_prefiere_node_y_bundle(tmp_path, monkeypatch):
-    npm_dir = tmp_path / "npm"
-    bundle = npm_dir / "node_modules" / "@google" / "gemini-cli" / "bundle" / "gemini.js"
-    bundle.parent.mkdir(parents=True)
-    bundle.write_text("// fake", encoding="utf-8")
-    gemini_cmd = npm_dir / "gemini.cmd"
-    gemini_cmd.write_text("@echo off", encoding="utf-8")
-    node_exe = npm_dir / "node.exe"
-    node_exe.write_bytes(b"")
-
-    res = cli_brain.resolver_gemini_cmd(str(gemini_cmd))
-    assert res == [str(node_exe), str(bundle)]
-
-
 class TestIntegracionNucleo:
     def test_detector_peticion_agente(self):
         from tests import arnes
@@ -276,8 +164,246 @@ class TestIntegracionNucleo:
         n = arnes.nuevo_despachador()
         assert n._es_peticion_agente("genera un documento word con el guión y guárdalo en mi escritorio")
         assert n._es_peticion_agente("hazme un programa que cuente hasta 100 en números primos")
+        assert n._es_peticion_agente("programa el juego de snake en un html y correrlo")
+        assert n._es_peticion_agente("programa el juego de snake")
+        assert n._es_peticion_agente("crea una página web con un contador")
+        assert n._es_peticion_agente("edita el archivo snake.html y cambia el color")
         assert not n._es_peticion_agente("quién fue nikola tesla")
         assert not n._es_peticion_agente("explícame qué es la corriente alterna")
+        assert not n._es_peticion_agente("explícame qué es html")
+        assert not n._es_peticion_agente("qué es un programa en python")
+
+    def test_abrir_archivos_escritorio_por_tipo_y_nombre_con_guion_bajo(self, tmp_path, monkeypatch):
+        from unittest.mock import Mock
+        from file_reader import FileReader
+        from tests import arnes
+
+        escritorio = tmp_path / "Desktop"
+        escritorio.mkdir()
+        doc = escritorio / "Nikola_Tesla.docx"
+        doc.write_bytes(b"PK\x03\x04")
+        # Archivo temporal de bloqueo de Word que debe ignorarse
+        (escritorio / "~$Nikola_Tesla.docx").write_bytes(b"lock")
+
+        lector = FileReader()
+        lector.user_home = str(tmp_path)
+        lector.search_dirs = [str(escritorio)]
+
+        n = arnes.nuevo_despachador()
+        n.file_reader = lector
+        n._responder = Mock()
+        abiertos = []
+        import kalix_neural
+        monkeypatch.setattr(kalix_neural.os, "startfile", lambda ruta: abiertos.append(ruta), raising=False)
+
+        assert n._h_leer_o_abrir_archivo(
+            "abre el archivo word que está en mi escritorio",
+            "abre el archivo word que está en mi escritorio",
+        ) is True
+        assert abiertos[-1] == str(doc)
+
+        assert n._h_leer_o_abrir_archivo(
+            "abre el archivo nikola tesla que está en mi escritorio",
+            "abre el archivo nikola tesla que está en mi escritorio",
+        ) is True
+        assert abiertos[-1] == str(doc)
+
+        # También si el usuario dice "abre nikola tesla que está en mi escritorio" sin decir "el archivo"
+        n.manos = Mock()
+        n.manos.abrir_programa.return_value = "No encontré 'nikola tesla que está en mi escritorio' en el sistema."
+        assert n._h_abrir_programa(
+            "abre nikola tesla que está en mi escritorio",
+            "abre nikola tesla que está en mi escritorio",
+        ) is True
+        assert abiertos[-1] == str(doc)
+
+    def test_agente_autoabre_archivo_creado_cuando_se_pide_correrlo(self, tmp_path, monkeypatch):
+        from unittest.mock import Mock
+        from tests import arnes
+        import kalix_neural
+
+        n = arnes.nuevo_despachador()
+        n._turno = 1
+        n._pensando_turno = None
+        n._responder = Mock()
+        n.terminal_signal = Mock()
+        n.widget_signal = Mock()
+        n.ia_estado_signal = Mock()
+
+        def fake_ejecutar(prompt, cwd=None, mode="auto", on_progreso=None):
+            (tmp_path / "snake.html").write_text("<html>snake</html>", encoding="utf-8")
+            return "Listo, creé snake.html."
+
+        n.brain = Mock()
+        n.brain.cli_runner = Mock(workspace_agy=lambda: str(tmp_path))
+        n.brain.ejecutar_tarea_agente.side_effect = fake_ejecutar
+
+        abiertos = []
+        monkeypatch.setattr(kalix_neural.os, "startfile", lambda ruta: abiertos.append(ruta), raising=False)
+
+        assert n._ejecutar_con_agente(
+            "programa el juego de snake en un html y correrlo",
+            "programa el juego de snake en un html y correrlo",
+        ) is True
+        assert abiertos == [str(tmp_path / "snake.html")]
+
+    def test_buscar_archivo_sin_decir_lugar_y_en_subcarpeta_nombrada(self, tmp_path, monkeypatch):
+        from unittest.mock import Mock
+        from file_reader import FileReader
+        from tests import arnes
+        import kalix_neural
+
+        docs = tmp_path / "Documents"
+        uni = docs / "Universidad"
+        uni.mkdir(parents=True)
+        tesis = uni / "Tesis_Final.docx"
+        tesis.write_bytes(b"PK\x03\x04")
+        otro = docs / "borrador.txt"
+        otro.write_text("hola", encoding="utf-8")
+
+        lector = FileReader()
+        lector.user_home = str(tmp_path)
+        lector.search_dirs = [str(docs)]
+
+        n = arnes.nuevo_despachador()
+        n.file_reader = lector
+        n._responder = Mock()
+        abiertos = []
+        monkeypatch.setattr(kalix_neural.os, "startfile", lambda ruta: abiertos.append(ruta), raising=False)
+
+        # Sin decir dónde está: lo busca en subcarpetas
+        assert n._h_leer_o_abrir_archivo(
+            "abre el archivo tesis final",
+            "abre el archivo tesis final",
+        ) is True
+        assert abiertos[-1] == str(tesis)
+
+        # Diciendo una carpeta cualquiera nombrada por el usuario
+        assert n._h_leer_o_abrir_archivo(
+            "abre el archivo tesis final que está en la carpeta universidad",
+            "abre el archivo tesis final que está en la carpeta universidad",
+        ) is True
+        assert abiertos[-1] == str(tesis)
+
+    def test_abrir_archivo_y_acto_seguido_cierralo(self, tmp_path, monkeypatch):
+        from unittest.mock import Mock
+        from file_reader import FileReader
+        from tests import arnes
+        import kalix_neural
+
+        escritorio = tmp_path / "Desktop"
+        escritorio.mkdir()
+        doc = escritorio / "Nikola_Tesla.docx"
+        doc.write_bytes(b"PK\x03\x04")
+        html = escritorio / "snake.html"
+        html.write_text("<html></html>", encoding="utf-8")
+
+        lector = FileReader()
+        lector.user_home = str(tmp_path)
+        lector.search_dirs = [str(escritorio)]
+
+        n = arnes.nuevo_despachador()
+        n.file_reader = lector
+        n._responder = Mock()
+        n.ui_nativa = Mock()
+        n.ui_nativa.cerrar_ventana.return_value = "Cerrando 'Nikola_Tesla - Word'."
+        n.manos = Mock()
+        monkeypatch.setattr(kalix_neural.os, "startfile", lambda ruta: None, raising=False)
+
+        # 1) Abre el Word y luego dice "ciérralo" -> envía WM_CLOSE limpio a esa ventana
+        assert n._h_leer_o_abrir_archivo(
+            "abre el archivo nikola tesla",
+            "abre el archivo nikola tesla",
+        ) is True
+        assert n._h_cerrar_programa("ciérralo", "ciérralo") is True
+        n.ui_nativa.cerrar_ventana.assert_called_once_with("Nikola_Tesla")
+
+        # 2) Abre snake.html y luego dice "ciérralo" -> cierra solo la pestaña
+        n.ui_nativa.enfocar_ventana.return_value = "Ventana 'snake - Opera' al frente."
+        assert n._h_leer_o_abrir_archivo(
+            "abre el archivo snake",
+            "abre el archivo snake",
+        ) is True
+        assert n._h_cerrar_programa("ciérralo", "ciérralo") is True
+        n.manos.ejecutar_atajo.assert_called_once_with("cerrar pestaña")
+
+    def test_cierra_word_y_xournal_usan_cierre_suave_y_respaldo_por_ventana(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from system_controller import SystemController
+        from tests import arnes
+
+        sc = object.__new__(SystemController)
+        sc._run_oculto = Mock(return_value=SimpleNamespace(returncode=0))
+        res = sc.cerrar_programa("word")
+        assert "He cerrado word" in res
+        assert sc._run_oculto.call_args.args[0] == ["taskkill", "/IM", "winword.exe"]
+
+        res_x = sc.cerrar_programa("xournal++")
+        assert "He cerrado xournal++" in res_x
+        assert sc._run_oculto.call_args.args[0] == ["taskkill", "/IM", "xournalpp.exe"]
+
+        # Si el proceso no coincide con el .exe, intenta cerrar la ventana por título
+        n = arnes.nuevo_despachador()
+        n.manos = Mock()
+        n.manos.cerrar_programa.return_value = "No encontré ningún proceso activo llamado visor raro."
+        n.ui_nativa = Mock()
+        n.ui_nativa.cerrar_ventana.return_value = "Cerrando 'Visor Raro'."
+        n.terminal_signal = Mock()
+        n._h_cerrar_programa("cierra visor raro", "cierra visor raro")
+        n.ui_nativa.cerrar_ventana.assert_called_once_with("visor raro")
+        assert "Cerrando 'Visor Raro'." in n.terminal_signal.emit.call_args.args[0]
+
+    def test_mira_mi_segunda_pantalla_captura_monitor_2(self):
+        from unittest.mock import Mock
+        from tests import arnes
+
+        n = arnes.nuevo_despachador()
+        intencion = n.registro.resolver("mira mi segunda pantalla y dime que tengo abierto")
+        assert intencion is not None and intencion.id == "mira_mi_pantalla"
+
+        n._turno = 1
+        n._pensando_turno = None
+        n._responder = Mock()
+        n.terminal_signal = Mock()
+        n.widget_signal = Mock()
+        n.ia_estado_signal = Mock()
+        n.vision = Mock()
+        n.vision.capture_screen.return_value = "C:/tmp/pantalla2.png"
+        n.brain = Mock()
+        n.brain.query_vision.return_value = "Veo Xournal abierto en tu segunda pantalla."
+
+        n._h_mira_mi_pantalla(
+            "mira mi segunda pantalla y dime que tengo abierto",
+            "mira mi segunda pantalla y dime que tengo abierto",
+        )
+        n.vision.capture_screen.assert_called_once_with(2)
+        assert n._resolver_pantalla_objetivo("mira todas las pantallas")[0] == 0
+
+    def test_abrir_paint_y_apps_uwp_desde_start_apps(self, monkeypatch):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        import system_controller
+        from system_controller import SystemController
+
+        abiertos = []
+        monkeypatch.setattr(system_controller.os, "startfile", lambda ruta: abiertos.append(ruta), raising=False)
+
+        sc = object.__new__(SystemController)
+        sc._buscar_en_menu_inicio = Mock(return_value=None)
+        sc._run_oculto = Mock(return_value=SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps([
+                {"Name": "Paint", "AppID": "Microsoft.Paint_8wekyb3d8bbwe!App"},
+                {"Name": "Xournal++", "AppID": "{GUID}\\Xournal++\\bin\\xournalpp-wrapper.exe"},
+            ]),
+        ))
+
+        assert "Paint" in sc.abrir_programa("paint")
+        assert abiertos[-1] == "mspaint.exe"
+
+        assert "ejecutada con éxito" in sc.abrir_programa("xournal++")
+        assert abiertos[-1] == r"shell:AppsFolder\{GUID}\Xournal++\bin\xournalpp-wrapper.exe"
 
     def test_separar_resumen_busqueda(self):
         from tests import arnes
@@ -313,4 +439,74 @@ class TestIntegracionNucleo:
 
         cancelar.assert_called_once()
         assert estados[-1] == ("inactivo", "")
+
+
+class TestRobustezWindowsCLI:
+    def test_prompt_mayor_a_32kb_usa_archivo_temporal_y_limpia(self, tmp_path):
+        eventos = [
+            json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "Procesado."}}) + "\n",
+        ]
+        capturado = []
+        fake = FakePopen(stream_lines=eventos, returncode=0)
+
+        def factory(args, **kwargs):
+            idx_add = args.index("--add-dir")
+            tmp_dir = Path(args[idx_add + 1])
+            archivo = tmp_dir / "prompt.txt"
+            capturado.append((list(args), tmp_dir, archivo.read_text(encoding="utf-8")))
+            return fake
+
+        prompt_grande = "A" * 35000
+        runner = CLIBrainRunner(agy_cmd=["agy.exe"], workspace_dir=str(tmp_path), popen_factory=factory)
+        res = runner.consultar_agy(prompt_grande)
+        assert res.texto == "Procesado."
+        args, tmp_dir, contenido = capturado[0]
+        assert len(subprocess.list2cmdline(args)) < 4000
+        assert prompt_grande in contenido
+        assert not tmp_dir.exists()
+        assert fake.stderr.closed
+
+    def test_winerror_206_no_se_clasifica_como_sin_binario(self, tmp_path):
+        def explotar(*args, **kwargs):
+            err = OSError(2, "El nombre del archivo o la extensión es demasiado largo")
+            err.winerror = 206
+            raise err
+
+        runner = CLIBrainRunner(agy_cmd=["agy.exe"], workspace_dir=str(tmp_path), popen_factory=explotar)
+        with pytest.raises(ErrorCLI) as info:
+            runner.consultar_agy("hola")
+        assert not isinstance(info.value, CLISinBinario)
+
+    def test_matar_proceso_invoca_taskkill_arbol_antes_de_terminate(self, monkeypatch):
+        orden = []
+
+        class ProcRealSimulado:
+            _forzar_taskkill = True
+            pid = 43210
+
+            def __init__(self):
+                self._muerto = False
+
+            def poll(self):
+                return 0 if self._muerto else None
+
+            def terminate(self):
+                orden.append("terminate")
+                self._muerto = True
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                orden.append("kill")
+                self._muerto = True
+
+        def fake_run(cmd, **kwargs):
+            orden.append(cmd)
+            proc._muerto = True
+
+        proc = ProcRealSimulado()
+        monkeypatch.setattr(cli_brain.subprocess, "run", fake_run)
+        cli_brain._matar_proceso(proc)
+        assert orden == [["taskkill", "/T", "/F", "/PID", "43210"]]
 

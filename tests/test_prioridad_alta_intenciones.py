@@ -257,3 +257,56 @@ def test_settings_publica_seguridad_privacidad_y_timeout_en_instancia_viva(tmp_p
     assert viva.get("Automation", "confirm_timeout") == 9
     assert viva.get("Automation", "confirm_destructive") is True
     assert "seguridad, privacidad y confirmaciones" in texto
+
+
+def test_comandos_eclipsados_y_rotos_subetapa_1b(nucleo):
+    # 1. resume el documento X -> leer_o_abrir_archivo (no resume_texto)
+    assert intencion_de(nucleo, "resume el documento tesis") == "leer_o_abrir_archivo"
+    # 2. búscame X en youtube -> youtube (no busca_en_internet)
+    assert intencion_de(nucleo, "búscame lo-fi en youtube") == "youtube"
+    # 3. mis macros -> ver_macros
+    assert intencion_de(nucleo, "mis macros") == "ver_macros"
+    # 4. abre google chrome -> abrir_programa("google chrome"), NO abrir_url("google.com")
+    nucleo.manos.abrir_programa.return_value = "Abriendo Chrome"
+    nucleo.manos.abrir_url.reset_mock()
+    assert nucleo._h_abrir_programa("abre google chrome", "abre google chrome") is True
+    nucleo.manos.abrir_programa.assert_called_once_with("google chrome")
+    nucleo.manos.abrir_url.assert_not_called()
+    # 5. analiza el archivo de código X -> dev_agent.analizar_archivo("voice_engine.py")
+    nucleo.dev_agent = Mock(analizar_archivo=Mock(return_value="ok"))
+    nucleo._h_analiza_tu_codigo(
+        "analiza el archivo de código voice_engine",
+        "analiza el archivo de código voice_engine",
+    )
+    nucleo.dev_agent.analizar_archivo.assert_called_once_with("voice_engine.py")
+    # 6. activa el piloto automático X -> autopilot.iniciar("granja", repeticiones=3)
+    nucleo.autopilot = Mock(iniciar=Mock(return_value=(True, "iniciado")))
+    nucleo._h_activa_el_piloto_automatico(
+        "activa el piloto automático granja 3 veces",
+        "activa el piloto automático granja 3 veces",
+    )
+    nucleo.autopilot.iniciar.assert_called_once_with("granja", repeticiones=3)
+    # 7. agéndame la macro... -> db.agregar_tarea(..., "20:30")
+    nucleo.db = Mock()
+    nucleo._h_agendar_macro(
+        "agéndame la macro mate para las 8:30 pm",
+        "agéndame la macro mate para las 8:30 pm",
+    )
+    nucleo.db.agregar_tarea.assert_called_once_with("Ejecutar macro mate", "macro:mate", "20:30")
+    # 8. prende las luces rgb / púrpura / verde lima
+    from rgb_controller import RGBController
+    nucleo.rgb = Mock(COLORES=RGBController.COLORES)
+    nucleo.procesar_comando("prende las luces rgb")
+    nucleo.rgb.encender.assert_called_once()
+    nucleo.procesar_comando("pon las luces rgb púrpura")
+    nucleo.rgb.set_color.assert_called_with("purpura")
+    nucleo.procesar_comando("pon las luces rgb verde lima")
+    nucleo.rgb.set_color.assert_called_with("verde lima")
+    # 9. cual era el paso (sin tilde) -> repetir_paso
+    nucleo.simplificador = Mock(activa=True, repetir_paso=Mock(return_value="Paso 1"))
+    nucleo.procesar_comando("cual era el paso")
+    nucleo.simplificador.repetir_paso.assert_called_once()
+    # 10. elimina la macro 3. -> eliminar_tarea(3)
+    nucleo.db = Mock(eliminar_tarea=Mock(return_value=True))
+    nucleo._h_eliminar_macro("elimina la macro 3.", "elimina la macro 3.")
+    nucleo.db.eliminar_tarea.assert_called_once_with(3)

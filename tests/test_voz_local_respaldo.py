@@ -129,3 +129,90 @@ def test_un_fallo_del_respaldo_no_se_disfraza_de_exito(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="No hay voz local"):
         asyncio.run(voz._generate_audio("hola", str(tmp_path / "audio.mp3")))
     assert not voz.voz_respaldo_activa
+
+
+def test_probar_voz_no_contamina_respaldo_ni_backoff(monkeypatch, tmp_path):
+    import collections
+    import types
+
+    def generar_local(texto, destino, *_):
+        Path(destino).write_bytes(b"RIFF prueba")
+        return "Voz local"
+
+    monkeypatch.setattr(voz_local, "generar_audio_local", generar_local)
+    monkeypatch.setattr("voice_engine.data_path", lambda nombre: str(tmp_path / nombre))
+
+    cargas = []
+    musica = types.SimpleNamespace(
+        load=lambda *args: cargas.append(args),
+        play=lambda: None,
+        get_busy=lambda: False,
+        unload=lambda: None,
+    )
+    monkeypatch.setattr("voice_engine.pygame.mixer", types.SimpleNamespace(music=musica))
+
+    voz = preparar()
+    voz.voz_respaldo_activa = False
+    voz._tts_reintentar_desde = 0.0
+    voz._audio_lock = threading.Lock()
+    voz._tts_state_lock = threading.Lock()
+    voz._corte_id = 0
+    voz._cerrado = False
+    voz.habilitada = True
+    voz.is_speaking = False
+    voz.is_playing = False
+    voz.palabras = []
+    voz.speech_id = 0
+    voz._dicho = collections.deque(maxlen=6)
+    voz._tts_future = None
+    voz._tts_loop = asyncio.new_event_loop()
+    hilo_loop = threading.Thread(target=voz._ejecutar_loop_tts, daemon=True)
+    hilo_loop.start()
+    try:
+        voz.probar_voz("hola", "es-MX-DaliaNeural", 0, 0)
+        assert voz.voz_respaldo_activa is False
+        assert voz._tts_reintentar_desde == 0.0
+        assert voz.avisos == []
+        assert cargas and cargas[0][1] == "wav"
+
+        # Daniela en prueba tampoco altera un estado de respaldo activo.
+        voz.voz_respaldo_activa = True
+        monkeypatch.setattr(voz_local, "generar_daniela", lambda t, d, r, v: Path(d).write_bytes(b"RIFF daniela"))
+        voz.probar_voz("hola", voz_local.DANIELA, 0, 0)
+        assert voz.voz_respaldo_activa is True
+    finally:
+        voz._tts_loop.call_soon_threadsafe(voz._tts_loop.stop)
+        hilo_loop.join(timeout=2)
+
+
+def test_voz_local_tolera_velocidad_minima_y_atributos_sapi(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    assert voz_local._tiene_idioma_espanol("") is False
+    assert voz_local._tiene_idioma_espanol("nohex;;409") is False
+    assert voz_local._tiene_idioma_espanol(";40A;") is True
+    assert voz_local._tiene_idioma_espanol("C0A") is True
+
+    capturado = []
+
+    class ConfigFalsa:
+        def __init__(self, **kwargs):
+            capturado.append(kwargs)
+
+    class VozFalsa:
+        def synthesize_wav(self, texto, audio, syn_config=None):
+            audio.setnchannels(1)
+            audio.setsampwidth(2)
+            audio.setframerate(16000)
+            audio.writeframes(b"\0\0")
+
+    monkeypatch.setitem(sys.modules, "piper", types.ModuleType("piper"))
+    monkeypatch.setitem(sys.modules, "piper.config", types.SimpleNamespace(SynthesisConfig=ConfigFalsa))
+    monkeypatch.setattr(voz_local, "preparar_daniela", lambda: VozFalsa())
+
+    destino = tmp_path / "daniela.wav"
+    voz_local.generar_daniela("hola", destino, velocidad=-100, volumen=-200)
+    assert destino.exists()
+    assert capturado[0]["length_scale"] == pytest.approx(4.0)
+    assert capturado[0]["volume"] == 0.0

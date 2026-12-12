@@ -156,3 +156,42 @@ def test_interprete_no_catalogado_conserva_politica_actual(terminal):
     assert terminal.ejecutar("python -V")[0] == "bloqueado"
     terminal.actualizar_nivel_seguridad("normal")
     assert terminal.ejecutar("python -V")[0] == "ok"
+
+
+@pytest.mark.parametrize("comando", [
+    "format.com C:",
+    "format.exe /q D:",
+    "for^mat C:",
+    'f"or"mat C:',
+    r"rmdir /q /s C:\\",
+    r"rd /q /s C:\\",
+    r"rmdir C:\ /s /q",
+    "shutdown /t 0 /f",
+    "shutdown -s -t 0 -f",
+    "shutdown.exe /s /t:0 /f",
+    "sh^utdown /t 0 /f",
+    r"del /f /s /q C:\*",
+])
+def test_bypasses_de_comandos_prohibidos_son_bloqueados(terminal, comando):
+    terminal.actualizar_nivel_seguridad("bajo")
+    assert terminal.clasificar(comando)[0] == "PROHIBIDO", comando
+    assert terminal.ejecutar(comando, forzar=True)[0] == "bloqueado"
+    terminal._ejecutar_real.assert_not_called()
+
+
+def test_variantes_no_prohibidas_siguen_siendo_peligrosas_y_consola_usa_oem(monkeypatch):
+    from terminal_agent import TerminalAgent
+    agente = TerminalAgent(nivel_seguridad="normal")
+    assert agente.clasificar("shutdown /s /f /t 30")[0] == "PELIGROSO"
+    assert agente.clasificar(r"rmdir /s /q C:\temp")[0] == "PELIGROSO"
+
+    capturado = {}
+
+    def fake_run(cmd, **kwargs):
+        capturado.update(kwargs)
+        return type("R", (), {"returncode": 0, "stdout": "canción", "stderr": ""})()
+
+    monkeypatch.setattr("terminal_agent.subprocess.run", fake_run)
+    salida = agente._ejecutar_real("dir")
+    assert salida == "canción"
+    assert capturado["encoding"] == ("oem" if os.name == "nt" else "utf-8")

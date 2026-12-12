@@ -380,7 +380,7 @@ def test_dictado_y_spotify_escriben_unicode_integro(sistema, monkeypatch, spotif
     teclado_ascii.write.assert_not_called()
 
 
-@pytest.mark.parametrize("accion", ["apagar_pc", "reiniciar_pc", "suspender_pc", "cerrar_sesion"])
+@pytest.mark.parametrize("accion", ["apagar_pc", "reiniciar_pc", "cerrar_sesion"])
 @pytest.mark.parametrize("codigo, detalle", [(1, "Acceso denegado"), (5, "")])
 def test_energia_informa_error_de_windows_y_conserva_exito(sistema, accion, codigo, detalle):
     controlador, _ = sistema
@@ -390,6 +390,86 @@ def test_energia_informa_error_de_windows_y_conserva_exito(sistema, accion, codi
     assert (detalle or str(codigo)) in respuesta
     controlador._run_oculto.return_value = SimpleNamespace(returncode=0, stderr="")
     assert not getattr(controlador, accion)().startswith("No pude")
+
+
+def test_suspender_pc_usa_powrprof_sin_hibernar_e_informa_errores(sistema, monkeypatch):
+    import ctypes
+    controlador, _ = sistema
+    llamadas = []
+
+    def fake_suspend(hibernate, force, disable_wake):
+        llamadas.append((hibernate, force, disable_wake))
+        return True
+
+    fake_windll = SimpleNamespace(
+        powrprof=SimpleNamespace(SetSuspendState=fake_suspend),
+        kernel32=SimpleNamespace(GetLastError=lambda: 5),
+    )
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+    assert controlador.suspender_pc() == "Suspendiendo el equipo."
+    assert llamadas == [(False, False, False)]
+
+    fake_windll.powrprof.SetSuspendState = lambda h, f, d: False
+    monkeypatch.setattr(ctypes, "GetLastError", lambda: 0)
+    resp_err = controlador.suspender_pc()
+    assert resp_err.startswith("No pude suspender") and "5" in resp_err
+
+
+def test_system_controller_cerrar_menu_inicio_papelera_y_enum_windows(sistema, monkeypatch):
+    import ctypes
+    controlador, _ = sistema
+    controlador._run_oculto = Mock(return_value=SimpleNamespace(returncode=0))
+
+    # Bloquea comodines y elimina doble .exe
+    assert "comodines" in controlador.cerrar_programa("*")
+    assert "comodines" in controlador.cerrar_programa("chrome*")
+    assert "comodines" in controlador.cerrar_programa("app?")
+    controlador._run_oculto.assert_not_called()
+
+    controlador.cerrar_programa("chrome.exe")
+    assert controlador._run_oculto.call_args.args[0] == ["taskkill", "/F", "/IM", "chrome.exe", "/T"]
+    controlador.cerrar_programa("notepad.exe")
+    assert controlador._run_oculto.call_args.args[0] == ["taskkill", "/IM", "notepad.exe"]
+
+    # APPDATA / PROGRAMDATA nulos no crashean _buscar_en_menu_inicio
+    monkeypatch.delenv("APPDATA", raising=False)
+    monkeypatch.delenv("PROGRAMDATA", raising=False)
+    assert controlador._buscar_en_menu_inicio("spotify") is None
+
+    # vaciar_papelera diferencia vacía vs acceso denegado vs error genérico
+    shell32 = SimpleNamespace(SHEmptyRecycleBinW=Mock(return_value=-2147418113))  # 0x8000FFFF
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(shell32=shell32), raising=False)
+    assert "ya estaba vacía" in controlador.vaciar_papelera()
+    shell32.SHEmptyRecycleBinW.return_value = -2147024891  # 0x80070005 E_ACCESSDENIED
+    assert "acceso denegado" in controlador.vaciar_papelera()
+    shell32.SHEmptyRecycleBinW.return_value = -2147467259  # 0x80004005 E_FAIL
+    assert "0x80004005" in controlador.vaciar_papelera()
+    shell32.SHEmptyRecycleBinW.return_value = 0
+    assert "vaciada" in controlador.vaciar_papelera()
+
+    # _traer_ventana_proceso_al_frente no devuelve False en EnumWindows (evita pywintypes.error)
+    enfocadas = []
+
+    def enum_windows_strict(cb, param):
+        for hwnd in (101, 202):
+            if cb(hwnd, param) is False:
+                raise RuntimeError("pywintypes.error simulado por return False")
+
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(
+        Process=lambda pid: SimpleNamespace(name=lambda: "Spotify.exe" if pid == 10 else "other.exe")))
+    monkeypatch.setitem(sys.modules, "win32con", SimpleNamespace(SW_RESTORE=9))
+    monkeypatch.setitem(sys.modules, "win32process", SimpleNamespace(
+        GetWindowThreadProcessId=lambda hwnd: (1, 10 if hwnd == 101 else 20)))
+    monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(
+        EnumWindows=enum_windows_strict,
+        IsWindowVisible=lambda hwnd: True,
+        GetWindowText=lambda hwnd: "Spotify Premium" if hwnd == 101 else "Otra",
+        IsIconic=lambda hwnd: False,
+        ShowWindow=Mock(),
+        SetForegroundWindow=enfocadas.append,
+    ))
+    assert controlador._traer_ventana_proceso_al_frente("spotify.exe") is True
+    assert enfocadas == [101]
 
 
 @pytest.mark.parametrize("nombre, busqueda, proceso", [
@@ -498,3 +578,104 @@ def test_rgb_selecciona_modo_compatible_y_no_afirma_exito_parcial(monkeypatch, a
     cliente.devices = [compatible]
     respuesta = controlador.apagar() if apagar else controlador.set_color("rojo")
     assert respuesta == ("Iluminación RGB apagada." if apagar else "Iluminación RGB ajustada a color rojo.")
+
+
+def test_dev_resolver_ruta_impide_traversal_en_lectura_y_edicion(dev):
+    agente, _, temporal = dev
+    fuera = temporal.parent / "secreto_externo.py"
+    with pytest.raises(ValueError):
+        agente._resolver_ruta("../secreto_externo.py")
+    with pytest.raises(ValueError):
+        agente._resolver_ruta(str(fuera))
+    assert agente.read_script("../secreto_externo.py").startswith("Error_Ruta:")
+    assert agente.self_edit("../secreto_externo.py", "x = 1")[0] is False
+    assert agente.analizar_archivo("../secreto_externo.py").startswith("Error_Ruta:")
+
+
+def test_radar_wifi_desconectado_timeout_y_auditor_sin_doble_escaneo(monkeypatch):
+    import kalix_scan_ip
+    llamadas_sub = []
+
+    def run_desconectado(comando, **opciones):
+        llamadas_sub.append((comando, opciones.get("timeout")))
+        return SimpleNamespace(stdout="Nombre : Wi-Fi\nEstado : desconectado\nSSID : MiRedVieja\n")
+
+    monkeypatch.setattr(kalix_scan_ip.subprocess, "run", run_desconectado)
+    scanner = kalix_scan_ip.NetworkScanner()
+    assert scanner.get_connection_info() == "Ethernet (Cable)"
+    assert llamadas_sub[0][1] == 5
+
+    monkeypatch.setattr(
+        kalix_scan_ip.subprocess, "run",
+        lambda cmd, **kw: SimpleNamespace(stdout="Name : Wi-Fi\nState : connected\nSSID : Casa5G\n"),
+    )
+    assert scanner.get_connection_info() == "Wi-Fi: Casa5G"
+
+    auditor = kalix_scan_ip.SecurityAuditor()
+    escaneos = []
+    auditor.escanear_puertos = lambda host="127.0.0.1", puertos=None: (escaneos.append(host) or [80])
+    rep, res = auditor.auditar_y_formatear("127.0.0.1")
+    assert len(escaneos) == 1
+    assert "Puerto 80" in rep and "1 puertos abiertos" in res
+
+
+def test_rgb_y_retroarch_puertos_vacios_y_udp_sin_bloqueo(monkeypatch):
+    import rgb_controller
+    import retroarch_controller
+    monkeypatch.setenv("OPENRGB_PORT", "")
+    monkeypatch.setenv("OPENRGB_HOST", " ")
+    rgb = rgb_controller.RGBController()
+    assert rgb.host == "127.0.0.1" and rgb.port == 6742
+
+    monkeypatch.setenv("RETROARCH_PORT", "invalido")
+    monkeypatch.setenv("RETROARCH_HOST", "")
+    ra = retroarch_controller.RetroArchController()
+    assert ra.host == "127.0.0.1" and ra.port == 55355
+
+    recibio = []
+    enviados = []
+
+    class FakeSock:
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def settimeout(self, t): pass
+        def sendto(self, data, addr): enviados.append((data, addr))
+        def recvfrom(self, n):
+            recibio.append(n)
+            return b"PLAYING", ("127.0.0.1", 55355)
+
+    monkeypatch.setattr(retroarch_controller.socket, "socket", lambda *a, **kw: FakeSock())
+    assert "Pausa" in ra.pausar()
+    assert enviados == [(b"PAUSE_TOGGLE", ("127.0.0.1", 55355))]
+    assert recibio == []
+    assert ra.obtener_estado() == "PLAYING"
+    assert len(recibio) == 1
+
+
+def test_macro_dpi_y_limpieza_listeners_y_piloto_validacion(motor):
+    # DPI scaling en _es_clic_en_hud (150% -> lógico 100..200 equivale a físico 150..300)
+    geo = SimpleNamespace(x=lambda: 100, y=lambda: 100, width=lambda: 100, height=lambda: 100)
+    motor.overlay_ref = SimpleNamespace(frameGeometry=lambda: geo, devicePixelRatioF=lambda: 1.5)
+    assert motor._es_clic_en_hud(250, 250) is True
+    assert motor._es_clic_en_hud(110, 110) is False
+
+    # detener_escucha detiene el segundo listener aunque el primero falle
+    l1 = SimpleNamespace(stop=Mock(side_effect=OSError("fallo teclado")))
+    l2 = SimpleNamespace(stop=Mock())
+    motor.teclado_listener = l1
+    motor.raton_listener = l2
+    motor.detener_escucha()
+    l1.stop.assert_called_once()
+    l2.stop.assert_called_once()
+    assert motor.teclado_listener is None and motor.raton_listener is None
+
+    # AutopilotEngine rechaza repeticiones <= 0 y JSON inválido
+    clase = clase_real("autopilot_engine.py", "AutopilotEngine", json=json,
+                       threading=threading, time=SimpleNamespace(sleep=lambda s: None))
+    motor_malo = SimpleNamespace(db=SimpleNamespace(cargar_macro=lambda n: ["{no es lista}"]))
+    piloto = clase(motor_malo, tope_seguridad=5)
+    assert piloto.iniciar("rota", repeticiones=2)[0] is False
+    motor_ok = SimpleNamespace(db=SimpleNamespace(cargar_macro=lambda n: ["[]"]))
+    piloto_ok = clase(motor_ok, tope_seguridad=5)
+    assert piloto_ok.iniciar("ok", repeticiones=0)[0] is False
+    assert piloto_ok.iniciar("ok", repeticiones=-3)[0] is False

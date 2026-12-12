@@ -9,17 +9,7 @@ from kalix_database import KalixDatabase
 
 
 class KalixScheduler(QThread):
-    """
-    El Reloj Biológico de KALIX (FASE 5.3).
-
-    Vigila la línea de tiempo real y dispara eventos a la hora programada.
-    Soporta tareas de una sola vez y tareas recurrentes:
-
-        una_vez    - se ejecuta y se archiva
-        diaria     - todos los días
-        laborables - de lunes a viernes
-        semanal    - solo un día concreto de la semana
-    """
+    """Reloj programador de KALIX para tareas puntuales y recurrentes."""
 
     # Señal que viaja hasta kalix_neural.py: (comando, descripcion, tarea_id)
     tarea_lista_signal = pyqtSignal(str, str, int)
@@ -41,12 +31,16 @@ class KalixScheduler(QThread):
     def _horas_validas(ahora):
         """
         Las horas se guardan en formatos distintos según cómo se dictaron
-        ("14:30", "02:30 PM", "2:30 PM"), así que comparamos contra todas
+        ("08:30", "8:30", "08:30 AM", "8:30 AM"), así que comparamos contra todas
         las representaciones posibles del momento actual.
         """
         hora_24 = ahora.strftime("%H:%M")
-        hora_12 = ahora.strftime("%I:%M %p")
-        return {hora_24, hora_12, hora_12.lstrip("0"), hora_12.upper(), hora_12.lstrip("0").upper()}
+        hora_24_corta = f"{ahora.hour}:{ahora.minute:02d}"
+        h12 = ahora.hour % 12 or 12
+        sufijo = "AM" if ahora.hour < 12 else "PM"
+        hora_12 = f"{h12:02d}:{ahora.minute:02d} {sufijo}"
+        hora_12_corta = f"{h12}:{ahora.minute:02d} {sufijo}"
+        return {hora_24, hora_24_corta, hora_12, hora_12_corta}
 
     @staticmethod
     def _toca_hoy(tarea, ahora):
@@ -76,7 +70,8 @@ class KalixScheduler(QThread):
             return False
         if time.monotonic() < getattr(self, "_reintentos", {}).get(tarea["id"], 0):
             return False
-        if tarea["hora"] not in horas_validas and tarea["hora"].upper() not in horas_validas:
+        hora_tarea = " ".join(str(tarea.get("hora") or "").strip().upper().split())
+        if hora_tarea not in horas_validas:
             return False
 
         # Guarda anti-repetición: revisamos cada 5s, así que sin esto una
@@ -138,11 +133,3 @@ class KalixScheduler(QThread):
         """Detiene el reloj de forma segura al apagar a KALIX."""
         self._is_running = False
         self.wait()
-
-
-if __name__ == "__main__":
-    import sys
-    from PyQt6.QtWidgets import QApplication
-    app = QApplication(sys.argv)
-    scheduler = KalixScheduler()
-    print("[KALIX] Módulo Scheduler listo para acoplarse al núcleo.")

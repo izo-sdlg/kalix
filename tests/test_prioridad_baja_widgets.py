@@ -61,3 +61,41 @@ def test_aviso_reutilizado_respeta_nuevo_plazo_de_cierre(aviso):
     assert aviso.opacity_effect.opacity() == pytest.approx(opacidad)
     QTest.qWait(310)
     assert sip.isdeleted(aviso)
+
+
+def test_aviso_modo_isla_usa_estetica_obsidiana_y_transiciona_acento(app):
+    aviso = DynamicWidget("Agente IA", "Trabajando en la tarea", "🤖", duration_ms=0, modo_isla=True)
+    aviso.show()
+    aviso.anim.setCurrentTime(aviso.anim.duration())
+    aviso._crecer.setCurrentTime(aviso._crecer.duration())
+    app.processEvents()
+    try:
+        assert aviso._acento_hex == "#e69f45"
+        assert aviso.badge_vivo is not None and not aviso.badge_vivo.isHidden()
+        assert aviso.btn_cerrar is not None
+
+        aviso.actualizar("Tarea completada.", icon="✅", duration_ms=5000)
+        assert aviso._acento_hex == "#4fd18b"
+        assert aviso.badge_vivo.isHidden()
+        assert aviso.lbl_icon.text() == "✅"
+
+        aviso.actualizar("Error: tiempo agotado", icon="❌", duration_ms=5000)
+        assert aviso._acento_hex == "#e06c75"
+    finally:
+        if not sip.isdeleted(aviso):
+            aviso.deleteLater()
+            app.processEvents()
+
+
+def test_aviso_eliminado_no_resucita_tras_delete_later(app):
+    aviso = DynamicWidget("Descarga", "Descargando...", duration_ms=0)
+    aviso.show()
+    aviso.fade_out_and_close()
+    aviso._al_terminar_animacion()
+    assert aviso._eliminando is True
+    assert aviso.actualizar("No debería resucitar", duration_ms=5000) is False
+    assert aviso._cerrando is True
+    assert aviso.isHidden()
+    QTest.qWait(30)
+    app.processEvents()
+    assert sip.isdeleted(aviso)

@@ -22,47 +22,97 @@ class MacroEngine:
         
         self.grabando = False
         self.eventos = []
-        # FIX #13: los callbacks de pynput corren en hilos propios (uno para teclado,
-        # otro para ratón) y escribían directo a self.eventos + self.tiempo_inicio sin
-        # sincronización -> race condition real en el cálculo de 'retraso'. Ahora cada
-        # callback solo hace un put() a esta Queue (thread-safe por diseño) con un
-        # timestamp absoluto; el cálculo de retrasos se hace después, en un solo hilo,
-        # al vaciar la cola en detener_escucha().
+        # Los callbacks de pynput corren en hilos distintos y encolan eventos con
+        # timestamp absoluto; el cálculo de retrasos se hace en detener_escucha().
         self._eventos_queue = queue.Queue()
         self._grabacion_lock = threading.Lock()
         self.tiempo_inicio = 0
         self.teclado_listener = None
         self.raton_listener = None
         self.overlay_ref = None # Referencia al HUD para ignorar sus clics
+        self._overlay_hwnd = None
+        self._hud_rect_cache = None
         # Cada encargo tiene su propia cancelación, incluida la espera en
         # cola. Las secuencias se serializan para no mezclar teclas retenidas.
         self._ejecucion_lock = threading.Lock()
         self._reproduccion_lock = threading.RLock()
         self._reproducciones = set()
 
+    def _detener_listeners(self):
+        """Detiene y libera ambos listeners de hardware de forma independiente."""
+        for attr in ("teclado_listener", "raton_listener"):
+            listener = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if listener is not None:
+                try:
+                    listener.stop()
+                except Exception as e:
+                    print(f"[MACRO ENGINE] ⚠️ Error deteniendo {attr}: {e}")
+
+    @staticmethod
+    def _rect_widget_fisico(widget):
+        """Calcula (x1, y1, x2, y2) en píxeles físicos para un widget Qt."""
+        geo = widget.frameGeometry() if hasattr(widget, "frameGeometry") else widget.geometry()
+        dpr = 1.0
+        if hasattr(widget, "devicePixelRatioF"):
+            try:
+                dpr = float(widget.devicePixelRatioF()) or 1.0
+            except Exception:
+                dpr = 1.0
+        x1 = geo.x() * dpr
+        y1 = geo.y() * dpr
+        x2 = (geo.x() + geo.width()) * dpr
+        y2 = (geo.y() + geo.height()) * dpr
+        return (x1, y1, x2, y2)
+
+    def _capturar_geometria_hud(self, overlay_widget):
+        """Captura HWND (Windows) y rectángulo físico desde el hilo de la GUI."""
+        self._overlay_hwnd = None
+        self._hud_rect_cache = None
+        if overlay_widget is None:
+            return
+        try:
+            import os
+            if os.name == "nt" and hasattr(overlay_widget, "winId"):
+                hwnd = int(overlay_widget.winId())
+                if hwnd:
+                    self._overlay_hwnd = hwnd
+        except Exception:
+            self._overlay_hwnd = None
+        try:
+            self._hud_rect_cache = self._rect_widget_fisico(overlay_widget)
+        except Exception:
+            self._hud_rect_cache = None
+
     def iniciar_grabacion(self, overlay_widget=None):
+        self._detener_listeners()
         self.overlay_ref = overlay_widget
+        self._capturar_geometria_hud(overlay_widget)
         self.eventos = []
         self._eventos_queue = queue.Queue()  # limpia cualquier residuo de una grabación anterior
-        self.grabando = True
+        with self._grabacion_lock:
+            self.grabando = True
         self.tiempo_inicio = time.monotonic()
 
-        # MODIFICACIÓN: Ahora escuchamos por separado cuando la tecla baja y cuando sube
         self.teclado_listener = keyboard.Listener(on_press=self._on_press, on_release=self._on_release)
         self.raton_listener = mouse.Listener(on_click=self._on_click)
-
-        self.teclado_listener.start()
-        self.raton_listener.start()
+        try:
+            self.teclado_listener.start()
+            self.raton_listener.start()
+        except Exception:
+            with self._grabacion_lock:
+                self.grabando = False
+            self._detener_listeners()
+            raise
         print("[MACRO ENGINE] 🔴 Grabando Teclado y Ratón (Escudo HUD Activado)...")
 
     def detener_escucha(self):
         """Detiene los espías de hardware antes de pedir el nombre en la interfaz."""
         with self._grabacion_lock:
             self.grabando = False
-        if self.teclado_listener:
-            self.teclado_listener.stop()
-        if self.raton_listener:
-            self.raton_listener.stop()
+        self._detener_listeners()
+        self._overlay_hwnd = None
+        self._hud_rect_cache = None
 
         # Los callbacks revalidan grabando bajo el mismo lock antes de insertar.
         # Ordenar timestamps evita retardos negativos entre hilos de entrada.
@@ -94,14 +144,28 @@ class MacroEngine:
         return True
 
     def _es_clic_en_hud(self, x, y):
-        """Filtro espacial: Si el clic ocurre dentro del HUD, se ignora."""
+        """Filtro espacial en píxeles físicos y thread-safe: ignora clics en el HUD."""
+        hwnd = getattr(self, "_overlay_hwnd", None)
+        if hwnd:
+            try:
+                import ctypes
+                from ctypes import wintypes
+                user32 = ctypes.windll.user32
+                if not user32.IsWindowVisible(hwnd):
+                    return False
+                rect = wintypes.RECT()
+                if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                    return rect.left <= x <= rect.right and rect.top <= y <= rect.bottom
+            except Exception:
+                pass
+        rect_cache = getattr(self, "_hud_rect_cache", None)
+        if rect_cache is not None:
+            x1, y1, x2, y2 = rect_cache
+            return x1 <= x <= x2 and y1 <= y <= y2
         if self.overlay_ref:
             try:
-                geo = self.overlay_ref.geometry()
-                # Verifica si las coordenadas X, Y del ratón chocan con la ventana del HUD
-                if (geo.x() <= x <= geo.x() + geo.width() and 
-                    geo.y() <= y <= geo.y() + geo.height()):
-                    return True
+                x1, y1, x2, y2 = self._rect_widget_fisico(self.overlay_ref)
+                return x1 <= x <= x2 and y1 <= y <= y2
             except Exception:
                 pass
         return False

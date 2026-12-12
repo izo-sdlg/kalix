@@ -1,42 +1,24 @@
 import os
 import json
-import base64
-import io
 import threading
 import re
+import tempfile
 import time
+from datetime import datetime
 
 import requests
 from dotenv import load_dotenv
-from kalix_memory import MemoryBank  # <--- El Hipocampo
+from kalix_memory import MemoryBank
 from kalix_paths import data_path
 
 import kalix_console  # noqa: F401  (blinda los print() con emoji en consolas cp1252)
 import kalix_personalidades
 
-# Cargar las variables secretas del archivo .env
 load_dotenv(data_path(".env"))
-
-# El SDK de Google es opcional: si no está instalado (o falla su import),
-# KALIX debe seguir arrancando y usar Ollama/OpenAI como cerebro.
-try:
-    from google import genai
-    _GENAI_DISPONIBLE = True
-except Exception:
-    genai = None
-    _GENAI_DISPONIBLE = False
 
 
 class ErrorLLM(Exception):
-    """
-    Fallo de la capa LLM (FASE 8.2).
-
-    Antes los proveedores devolvían los errores como texto que empezaba
-    por "[Error", y el router decidía con startswith. Eso se rompe el día
-    que un modelo empiece una respuesta legítima con esa palabra, y sobre
-    todo impide distinguir por qué falló: sin clave, sin internet y cuota
-    agotada piden reacciones distintas, y las tres se veían igual.
-    """
+    """Fallo tipificado de la capa LLM (sin clave, sin red, cuota o proveedor)."""
 
     def __init__(self, mensaje, proveedor=None):
         super().__init__(mensaje)
@@ -68,10 +50,6 @@ class LimiteExcedido(ErrorLLM):
         self.espera = espera  # segundos sugeridos por el servidor, si los dio
 
 
-class CuotaOpenAI(ErrorLLM):
-    """OpenAI informa un límite de facturación; usar respaldo sin reintentar."""
-
-
 class ErrorProveedor(ErrorLLM):
     """Cualquier otro fallo: respuesta rara, error interno del servicio."""
 
@@ -80,85 +58,53 @@ class CanceladoPorUsuario(ErrorLLM):
     """El usuario interrumpió la consulta en curso; no debe disparar respaldo."""
 
 
-#: Quién es KALIX cuando contesta, si nadie ha elegido nada.
-#:
-#: Antes esto era EL prompt: un texto fijo aquí dentro. Ahora el texto lo
-#: arma kalix_personalidades a partir de la personalidad elegida en el
-#: Panel de Control, y cada router lleva la suya en `self.personalidad`.
-#:
-#: La constante se queda porque hay código y tests que la importan, y
-#: porque sigue siendo la respuesta correcta a "¿qué se manda cuando no
-#: hay configuración?": los tres proveedores necesitan un prompt de
-#: sistema aunque el router se haya creado sin Panel, como hacen
-#: verify_env.py y el detector de modelos de Ollama.
-PERSONALIDAD = kalix_personalidades.construir()
-
-
 class LLMRouter:
-    """
-    FASE 1.2 - Capa LLM Híbrida.
-
-    Enrutador conversacional que habla indistintamente con:
-      - Gemini      (nube, Google)
-      - OpenAI      (principal, GPT-6 Luna)
-      - Ollama      (local, sin internet ni costo)
-
-    Todos los proveedores comparten el mismo Hipocampo (memoria vectorial),
-    así que los recuerdos se inyectan igual sin importar quién responda.
-    Si el proveedor principal falla (sin clave, sin internet, servidor caído),
-    la cadena de respaldo intenta automáticamente con los demás.
-    """
-
-    OPENAI_URL = "https://api.openai.com/v1/responses"
+    """Enrutador conversacional de KALIX (Antigravity CLI + Ollama local)."""
 
     # Proveedores soportados por el enrutador.
-    CADENA_RESPALDO = ["gemini_cli", "agy_cli", "openai", "gemini", "ollama"]
+    CADENA_RESPALDO = ["agy_cli", "ollama"]
 
-    # Cadena usada cuando el cerebro principal son los CLIs de Google AI Pro:
-    # nunca escala silenciosamente a APIs de pago.
-    CADENA_CLI = ["gemini_cli", "agy_cli", "ollama"]
-
-    # Cadena clásica de APIs (conservada por compatibilidad si se elige OpenAI/Gemini API).
-    CADENA_API = ["openai", "gemini", "ollama"]
+    # Modelo ligero y rápido por defecto para chat, resúmenes y visión en Antigravity.
+    MODELO_AGY_RAPIDO_DEFECTO = "gemini-4-hydrogen-low"
 
     #: Los que siguen funcionando con el cable desenchufado.
     PROVEEDORES_LOCALES = frozenset({"ollama"})
 
-    #: Tope de la espera antes de reintentar tras un límite de cuota. KALIX
-    #: responde por voz: más de unos segundos callado y el usuario se va.
+    #: Tope de la espera antes de reintentar tras un límite de cuota.
     ESPERA_MAXIMA = 5
 
-    #: Cuánto se deja en paz a un proveedor cuyo reintento tampoco
-    #: funcionó. Ni tan corto que se pague la espera cada dos por tres
-    #: con una cuota diaria agotada, ni tan largo que no se note cuando
-    #: de verdad se recupera. Quince minutos.
+    #: Cuarentena tras comprobar que un límite de cuota no era pasajero (15 min).
     CUARENTENA_LIMITE = 15 * 60
 
+    #: Ventana de memoria conversacional a corto plazo compartida entre chat y agente.
+    MAX_HISTORIAL_MENSAJES = 20
+    MAX_CHARS_HISTORIAL_PROMPT = 6000
+    MAX_TAREAS_AGENTE_RECIENTES = 5
+    NOMBRE_ARCHIVO_SESION = "kalix_memoria_sesion.json"
+
     def __init__(self, config=None):
-        # El Panel de Control es opcional a propósito: los tests y las
-        # herramientas de línea de comandos crean el router sin él.
         self.config = config
 
-        # --- Claves y rutas ---
-        self.gemini_key = os.getenv("GEMINI_API_KEY", "")
-        self.openai_key = os.getenv("OPENAI_API_KEY", "")
+        # --- Ollama (local) ---
         self.ollama_url = os.getenv("OLLAMA_URL", "http://localhost:11434")
-
-        # --- Modelos por proveedor (configurables desde el Panel de Control) ---
-        self.openai_model = os.getenv("OPENAI_MODEL", "gpt-6-luna")
-        self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
         self.ollama_model = os.getenv("OLLAMA_MODEL", "phi3:latest")
-        self.gemini_cli_model = self._ajuste("gemini_cli_model", "") or os.getenv("GEMINI_CLI_MODEL", "")
+
+        # --- Antigravity CLI (principal) ---
+        self.agy_fast_model = (
+            self._ajuste("agy_fast_model", self.MODELO_AGY_RAPIDO_DEFECTO)
+            or os.getenv("AGY_FAST_MODEL", self.MODELO_AGY_RAPIDO_DEFECTO)
+        )
         self.agy_model = self._ajuste("agy_model", "") or os.getenv("AGY_MODEL", "")
-        self.agy_effort = self._ajuste("agy_effort", "low") or os.getenv("AGY_EFFORT", "low")
-        self.default_model = self.gemini_cli_model or self.openai_model
-        self.default_provider = self._ajuste("provider", "gemini_cli")
+        self.agy_effort = self._ajuste("agy_effort", "medium") or os.getenv("AGY_EFFORT", "medium")
+        self.default_provider = str(self._ajuste("provider", "agy_cli") or "agy_cli").strip().lower()
         if self.default_provider not in self.CADENA_RESPALDO:
-            self.default_provider = "gemini_cli"
-        self._openai_lock = threading.RLock()
+            self.default_provider = "agy_cli"
+        self.default_model = (
+            self.ollama_model if self.default_provider == "ollama"
+            else (self.agy_fast_model or self.agy_model or self.MODELO_AGY_RAPIDO_DEFECTO)
+        )
         self._cli_lock = threading.RLock()
         self.motivo_enrutamiento = ""
-        self._openai_cuota_hasta = 0
 
         from cli_brain import CLIBrainRunner
         workspace_agente = (
@@ -166,52 +112,29 @@ class LLMRouter:
         ) or None
         self.cli_runner = CLIBrainRunner(workspace_dir=workspace_agente)
 
-        self.client_gemini = None
-        self.chat_session = None
-
-        # Quién es KALIX al contestar. Se resuelve ANTES de _init_gemini()
-        # porque Gemini hornea el prompt de sistema al crear la sesión.
         self.personalidad_nombre, self.personalidad = self._cargar_personalidad()
-        # Se anuncia al arrancar: es la única forma de saber, sin abrir
-        # el Panel, con qué personalidad se lanzó ESTE proceso. Un JSON
-        # cambiado después de arrancar no dice nada de lo que hay vivo.
         print(f"[LLM ROUTER] 🎭 Personalidad: {self.personalidad_nombre}")
 
         # 🧠 Memoria a Largo Plazo (compartida por todos los proveedores)
         self.memory = MemoryBank()
 
-        #: Quién contestó de verdad la última vez. NO es lo mismo que el
-        #: proveedor pedido: si Gemini agota la cuota, la cadena de
-        #: respaldo entrega la respuesta a Ollama sin que nadie se entere.
-        #: Sin esto, la interfaz nombra al que se pidió y el usuario juzga
-        #: a un modelo por lo que escribió otro.
         self.ultimo_proveedor = None
-
-        #: proveedor -> instante a partir del cual vuelve a merecer la
-        #: pena reintentarle tras un límite. Ver _reintentar_limitados().
+        self.ultimo_error_respaldo = ""
         self._limitados_hasta = {}
 
-        # Historial corto para proveedores sin sesión propia (OpenAI y CLIs stateless).
-        # Gemini API ya mantiene la suya en chat_session.
-        self._historial_openai = []
         self._historial_cli = []
+        self._tareas_agente_recientes = []
+        self._contexto_local = {}
+        self.ultima_sesion_agy = None
+        self._ruta_memoria_sesion = data_path(self.NOMBRE_ARCHIVO_SESION)
+        self._cargar_memoria_sesion()
 
-        self._init_gemini()
-
-    # ==========================================================
-    # ⚙️ INICIALIZACIÓN Y ESTADO
-    # ==========================================================
     def _ajuste(self, key, default):
         config = getattr(self, "config", None)
         value = config.get("IA", key, default) if config is not None else default
         return default if value is None else value
 
-    def _deducir_proveedor(self):
-        return "openai"
-
-    # ==========================================================
-    # 🎭 PERSONALIDAD
-    # ==========================================================
+    # Personalidad
     def _cargar_personalidad(self):
         """
         Arma el prompt de sistema con lo que diga el Panel de Control.
@@ -242,31 +165,7 @@ class LLMRouter:
                 kalix_personalidades.construir(elegida, texto))
 
     def aplicar_personalidad(self, config=None):
-        """
-        Relee la personalidad y la pone en vigor sin reiniciar KALIX.
-
-        El `config` se recibe como argumento, igual que en
-        VoiceEngine.aplicar_config(), y NO es un detalle opcional: el
-        Panel de Control construye su propio ConfigManager, así que el
-        que tiene el router es otro objeto distinto que sigue con los
-        valores de cuando arrancó KALIX. Releyendo el de casa, esto no
-        veía ningún cambio nunca y devolvía False: se guardaba la
-        personalidad nueva en el JSON y KALIX seguía hablando igual hasta
-        el siguiente arranque.
-
-        OpenAI y Ollama no necesitan nada más: mandan el prompt de
-        sistema en cada petición, así que con cambiar el atributo ya está.
-        Gemini sí, porque el `system_instruction` se hornea al crear la
-        sesión y no se puede tocar después: hay que rehacerla.
-
-        Rehacerla cuesta el historial de la conversación, y eso se nota
-        -KALIX deja de saber de qué se estaba hablando-, así que se
-        intenta trasplantar. Si el SDK no deja, se pierde el hilo pero la
-        personalidad entra: el orden de preferencia es ese, porque el
-        usuario acaba de pedir el cambio y lo va a comprobar hablando.
-
-        Devuelve True si la personalidad cambió de verdad.
-        """
+        """Relee la personalidad y la pone en vigor sin reiniciar KALIX."""
         if config is not None:
             self.config = config
 
@@ -276,82 +175,16 @@ class LLMRouter:
 
         self.personalidad_nombre, self.personalidad = nombre, nueva
         print(f"[LLM ROUTER] 🎭 Personalidad ahora: {nombre}")
-        if self.chat_session is not None:
-            self._rehacer_sesion_gemini()
         return True
-
-    def _rehacer_sesion_gemini(self):
-        """Recrea la sesión de Gemini con la personalidad actual, salvando el historial."""
-        try:
-            historial = list(self.chat_session.get_history())
-        except Exception:
-            historial = []
-
-        try:
-            from google.genai import types
-
-            self.chat_session = self.client_gemini.chats.create(
-                model=self._modelo_gemini(),
-                config=types.GenerateContentConfig(
-                    system_instruction=self.personalidad),
-                history=historial,
-            )
-        except Exception as e:
-            # Si ni siquiera se pudo recrear, se deja la sesión vieja: habla
-            # con la personalidad anterior, pero habla. Perderla dejaría a
-            # Gemini fuera de juego hasta el próximo arranque.
-            print(f"[LLM ROUTER] ⚠️ No pude aplicar la personalidad en Gemini: {e}")
-
-    def _modelo_gemini(self):
-        """
-        Con qué modelo se habla con Gemini.
-
-        DEFAULT_MODEL puede apuntar a otro proveedor -el usuario eligió
-        Ollama y ahí pone "phi3:latest"-, y aun así la cadena de
-        respaldo puede acabar en Gemini. En ese caso hace falta un
-        modelo de Gemini válido, no el nombre que había escrito.
-        """
-        return getattr(self, "gemini_model", "gemini-2.5-flash")
-
-    def _init_gemini(self):
-        """Arranca el cliente de Gemini si hay clave válida. Nunca lanza excepción."""
-        if not _GENAI_DISPONIBLE:
-            return
-        if not self.gemini_key or self.gemini_key == "AQUI_PONDREMOS_TU_CLAVE":
-            return
-        try:
-            from google.genai import types
-
-            self.client_gemini = genai.Client(api_key=self.gemini_key)
-            self.chat_session = self.client_gemini.chats.create(
-                model=self._modelo_gemini(),
-                # La personalidad va como system_instruction y no como primer
-                # mensaje del historial: así no se diluye a medida que la
-                # conversación crece ni se la puede llevar por delante un
-                # recorte de historial.
-                config=types.GenerateContentConfig(
-                    system_instruction=self.personalidad),
-            )
-        except Exception as e:
-            print(f"[LLM ROUTER] ⚠️ No pude inicializar Gemini: {e}")
-            self.client_gemini = None
-            self.chat_session = None
 
     def proveedor_disponible(self, provider):
         """¿Este proveedor tiene lo mínimo para intentar una consulta?"""
-        p = provider.lower()
-        if p == "gemini_cli":
-            runner = getattr(self, "cli_runner", None)
-            return runner is not None and runner.comando_gemini() is not None
+        p = str(provider or "").lower()
         if p == "agy_cli":
             runner = getattr(self, "cli_runner", None)
             return runner is not None and runner.comando_agy() is not None
-        if p == "gemini":
-            return self.chat_session is not None
-        if p == "openai":
-            return bool(getattr(self, "openai_key", ""))
         if p == "ollama":
-            return bool(self.ollama_url)
+            return bool(getattr(self, "ollama_url", ""))
         return False
 
     def proveedores_activos(self):
@@ -366,8 +199,375 @@ class LLMRouter:
         return runner.cancelar_activos()
 
     # ==========================================================
-    # 🧠 INYECCIÓN DE MEMORIA (común a todos los proveedores)
+    # 🧠 INYECCIÓN DE MEMORIA Y MEMORIA DE TRABAJO (común a todos)
     # ==========================================================
+    def _cargar_memoria_sesion(self):
+        """Recupera el historial reciente y las últimas tareas del agente tras reiniciar."""
+        ruta = getattr(self, "_ruta_memoria_sesion", None)
+        if not ruta or not self._ajuste("save_history", True):
+            return
+        if not os.path.isfile(ruta):
+            return
+        try:
+            with open(ruta, "r", encoding="utf-8") as f:
+                datos = json.load(f)
+            if not isinstance(datos, dict):
+                return
+            historial = datos.get("historial_cli")
+            if isinstance(historial, list):
+                limpio = []
+                for item in historial[-self.MAX_HISTORIAL_MENSAJES:]:
+                    if (isinstance(item, dict)
+                            and item.get("role") in ("user", "assistant")
+                            and isinstance(item.get("content"), str)
+                            and item["content"].strip()):
+                        limpio.append({
+                            "role": item["role"],
+                            "content": item["content"][:4000],
+                            "origen": str(item.get("origen") or "chat"),
+                        })
+                self._historial_cli = limpio
+            tareas = datos.get("tareas_agente")
+            if isinstance(tareas, list):
+                limpias = []
+                for tarea in tareas[-self.MAX_TAREAS_AGENTE_RECIENTES:]:
+                    if isinstance(tarea, dict) and str(tarea.get("peticion") or "").strip():
+                        limpias.append({
+                            "fecha": str(tarea.get("fecha") or ""),
+                            "timestamp": float(tarea.get("timestamp") or 0.0),
+                            "peticion": str(tarea.get("peticion") or "")[:1000],
+                            "respuesta": str(tarea.get("respuesta") or "")[:1500],
+                            "cwd": str(tarea.get("cwd") or ""),
+                            "archivos": [str(a) for a in (tarea.get("archivos") or []) if str(a).strip()][:8],
+                            "sesion_id": tarea.get("sesion_id"),
+                        })
+                self._tareas_agente_recientes = limpias
+        except Exception as e:
+            print(f"[LLM ROUTER] ⚠️ No pude cargar la memoria de sesión: {e}")
+
+    def _guardar_memoria_sesion(self):
+        """Persiste en disco la memoria de trabajo reciente de forma atómica."""
+        ruta = getattr(self, "_ruta_memoria_sesion", None)
+        if not ruta or not self._ajuste("save_history", True):
+            return
+        payload = {
+            "historial_cli": list(getattr(self, "_historial_cli", []))[-self.MAX_HISTORIAL_MENSAJES:],
+            "tareas_agente": list(getattr(self, "_tareas_agente_recientes", []))[-self.MAX_TAREAS_AGENTE_RECIENTES:],
+        }
+        temporal = None
+        try:
+            directorio = os.path.dirname(os.path.abspath(ruta))
+            os.makedirs(directorio, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                delete=False,
+                dir=directorio,
+                prefix=os.path.basename(ruta) + ".",
+                suffix=".tmp",
+            ) as f:
+                temporal = f.name
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporal, ruta)
+        except Exception as e:
+            print(f"[LLM ROUTER] ⚠️ No pude guardar la memoria de sesión: {e}")
+            if temporal and os.path.exists(temporal):
+                try:
+                    os.remove(temporal)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _resumen_asistente_agente(respuesta, archivos=None, cwd=None):
+        texto = str(respuesta or "").strip()[:3000]
+        rutas = [str(r).strip() for r in (archivos or ()) if str(r).strip()]
+        extras = []
+        if rutas:
+            extras.append("Archivos: " + ", ".join(rutas[:5]))
+        if cwd:
+            extras.append(f"Carpeta: {str(cwd).strip()}")
+        if extras:
+            return f"{texto} [{' | '.join(extras)}]"[:4000]
+        return texto
+
+    def registrar_turno_corto(self, usuario, asistente, origen="chat",
+                              cwd=None, archivos=None, sesion_id=None):
+        """Registra un turno (chat o agente) en la memoria corta compartida."""
+        if not self._ajuste("save_history", True):
+            return
+        u_txt = str(usuario or "").strip()
+        a_txt = self._quitar_presentacion(str(asistente or "").strip())
+        if not u_txt or not a_txt:
+            return
+
+        if origen == "agente":
+            a_guardado = self._resumen_asistente_agente(a_txt, archivos=archivos, cwd=cwd)
+        else:
+            a_guardado = a_txt[:4000]
+
+        def _aplicar():
+            actual = list(getattr(self, "_historial_cli", []))
+            actual.extend([
+                {"role": "user", "content": u_txt[:4000], "origen": origen},
+                {"role": "assistant", "content": a_guardado, "origen": origen},
+            ])
+            self._historial_cli = actual[-self.MAX_HISTORIAL_MENSAJES:]
+            if origen == "agente":
+                self._anexar_tarea_agente_en_memoria(
+                    peticion=u_txt,
+                    respuesta=a_txt,
+                    cwd=cwd,
+                    archivos=archivos,
+                    sesion_id=sesion_id,
+                )
+            self._guardar_memoria_sesion()
+
+        lock = getattr(self, "_cli_lock", None)
+        if lock is not None:
+            with lock:
+                _aplicar()
+        else:
+            _aplicar()
+
+    def _anexar_tarea_agente_en_memoria(self, peticion, respuesta, cwd=None,
+                                        archivos=None, sesion_id=None):
+        rutas = [str(r).strip() for r in (archivos or ()) if str(r).strip()][:8]
+        tareas = list(getattr(self, "_tareas_agente_recientes", []))
+        entrada = {
+            "fecha": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "timestamp": time.time(),
+            "peticion": str(peticion or "").strip()[:1000],
+            "respuesta": str(respuesta or "").strip()[:1500],
+            "cwd": str(cwd or "").strip(),
+            "archivos": rutas,
+            "sesion_id": sesion_id or getattr(self, "ultima_sesion_agy", None),
+        }
+        if tareas and tareas[-1].get("peticion") == entrada["peticion"] and (
+            entrada["timestamp"] - float(tareas[-1].get("timestamp") or 0.0) < 30.0
+        ):
+            if not entrada["archivos"] and tareas[-1].get("archivos"):
+                entrada["archivos"] = tareas[-1]["archivos"]
+            if not entrada["cwd"] and tareas[-1].get("cwd"):
+                entrada["cwd"] = tareas[-1]["cwd"]
+            tareas[-1] = entrada
+        else:
+            tareas.append(entrada)
+        self._tareas_agente_recientes = tareas[-self.MAX_TAREAS_AGENTE_RECIENTES:]
+
+    def registrar_tarea_agente(self, peticion, respuesta, cwd=None,
+                               archivos=None, sesion_id=None):
+        """
+        Registra o enriquece la última tarea ejecutada por el agente con su
+        carpeta real y los archivos creados/modificados, sin duplicar turnos.
+        """
+        if not self._ajuste("save_history", True):
+            return
+        u_txt = str(peticion or "").strip()
+        a_txt = self._quitar_presentacion(str(respuesta or "").strip())
+        if not u_txt or not a_txt:
+            return
+
+        def _aplicar():
+            actual = list(getattr(self, "_historial_cli", []))
+            a_guardado = self._resumen_asistente_agente(a_txt, archivos=archivos, cwd=cwd)
+            if (len(actual) >= 2
+                    and actual[-2].get("role") == "user"
+                    and actual[-2].get("origen") == "agente"
+                    and actual[-2].get("content") == u_txt[:4000]
+                    and actual[-1].get("role") == "assistant"):
+                actual[-1] = {"role": "assistant", "content": a_guardado, "origen": "agente"}
+                self._historial_cli = actual[-self.MAX_HISTORIAL_MENSAJES:]
+            else:
+                actual.extend([
+                    {"role": "user", "content": u_txt[:4000], "origen": "agente"},
+                    {"role": "assistant", "content": a_guardado, "origen": "agente"},
+                ])
+                self._historial_cli = actual[-self.MAX_HISTORIAL_MENSAJES:]
+
+            self._anexar_tarea_agente_en_memoria(
+                peticion=u_txt,
+                respuesta=a_txt,
+                cwd=cwd,
+                archivos=archivos,
+                sesion_id=sesion_id,
+            )
+            self._guardar_memoria_sesion()
+
+        lock = getattr(self, "_cli_lock", None)
+        if lock is not None:
+            with lock:
+                _aplicar()
+        else:
+            _aplicar()
+
+    def ultimo_contexto_agente(self, max_edad_segundos=3600):
+        """Devuelve la tarea más reciente del agente si aún está vigente, o None."""
+        tareas = list(getattr(self, "_tareas_agente_recientes", []))
+        if tareas:
+            ultima = dict(tareas[-1])
+            if max_edad_segundos is not None:
+                ts = float(ultima.get("timestamp") or 0.0)
+                if ts > 0 and (time.time() - ts) > max_edad_segundos:
+                    return None
+            return ultima
+
+        # Respaldo tras reinicio limpio: consultar si ChromaDB tiene una tarea reciente del agente.
+        memoria = getattr(self, "memory", None)
+        recientes_fn = getattr(memoria, "recientes", None)
+        if callable(recientes_fn) and self._ajuste("save_history", True):
+            try:
+                lista = recientes_fn(limite=1, origen="agente")
+                if lista:
+                    item = lista[0]
+                    fecha_str = str(item.get("fecha") or "").strip()
+                    ts = 0.0
+                    if fecha_str:
+                        try:
+                            ts = datetime.strptime(fecha_str, "%Y-%m-%d %H:%M:%S").timestamp()
+                        except ValueError:
+                            ts = 0.0
+                    if max_edad_segundos is not None and ts > 0 and (time.time() - ts) > max_edad_segundos:
+                        return None
+                    return {
+                        "fecha": fecha_str,
+                        "timestamp": ts,
+                        "peticion": str(item.get("texto") or "")[:500],
+                        "respuesta": "",
+                        "cwd": str(item.get("cwd") or ""),
+                        "archivos": list(item.get("archivos") or []),
+                        "sesion_id": None,
+                    }
+            except Exception:
+                pass
+        return None
+
+    def limpiar_historial_reciente(self):
+        """Borra la memoria de corto plazo, las tareas recientes del agente y su caché en disco."""
+        def _limpiar():
+            self._historial_cli = []
+            self._historial_openai = []
+            self._tareas_agente_recientes = []
+            self.ultima_sesion_agy = None
+            ruta = getattr(self, "_ruta_memoria_sesion", None)
+            if ruta and os.path.isfile(ruta):
+                try:
+                    os.remove(ruta)
+                except OSError:
+                    pass
+
+        lock = getattr(self, "_cli_lock", None)
+        if lock is not None:
+            with lock:
+                _limpiar()
+        else:
+            _limpiar()
+
+    def _bloque_historial_reciente(self, max_mensajes=None, max_chars=None):
+        """Formatea la conversación reciente (chat + agente) acotada en tamaño."""
+        if not self._ajuste("save_history", True):
+            return ""
+        limite_msg = max_mensajes or self.MAX_HISTORIAL_MENSAJES
+        limite_chars = max_chars or self.MAX_CHARS_HISTORIAL_PROMPT
+        historial = list(getattr(self, "_historial_cli", [])[-limite_msg:])
+        if not historial:
+            return ""
+
+        lineas_invertidas = []
+        total_chars = 0
+        for turno in reversed(historial):
+            rol = "Usuario" if turno.get("role") == "user" else "Asistente"
+            contenido = (turno.get("content") or "").strip()
+            if not contenido:
+                continue
+            linea = f"{rol}: {contenido}"
+            if lineas_invertidas and total_chars + len(linea) > limite_chars:
+                break
+            lineas_invertidas.append(linea)
+            total_chars += len(linea)
+
+        if not lineas_invertidas:
+            return ""
+        lineas_invertidas.reverse()
+        return (
+            "CONVERSACIÓN RECIENTE (solo contexto, no repitas el formato):\n"
+            + "\n".join(lineas_invertidas)
+        )
+
+    def _bloque_contexto_agente(self, max_tareas=3):
+        """Resume las últimas tareas del agente con sus carpetas y archivos reales."""
+        if not self._ajuste("save_history", True):
+            return ""
+        tareas = list(getattr(self, "_tareas_agente_recientes", [])[-max_tareas:])
+        if not tareas:
+            return ""
+        lineas = []
+        for t in tareas:
+            hora = str(t.get("fecha") or "")[11:16] or "reciente"
+            partes = [f"[{hora}] Pedido: {t.get('peticion', '')}"]
+            if t.get("cwd"):
+                partes.append(f"Carpeta: {t['cwd']}")
+            if t.get("archivos"):
+                partes.append("Archivos: " + ", ".join(t["archivos"][:5]))
+            if t.get("respuesta"):
+                partes.append(f"Resultado: {str(t['respuesta'])[:300]}")
+            lineas.append("- " + " | ".join(partes))
+        return (
+            "TRABAJO RECIENTE CON ARCHIVOS (referencia exacta de lo que ya creaste o editaste):\n"
+            + "\n".join(lineas)
+        )
+
+    def registrar_contexto_local(self, tipo: str, ruta: str):
+        """Recuerda la última carpeta o archivo local abierto por KALIX en esta sesión."""
+        ruta_limpia = str(ruta or "").strip()
+        if not ruta_limpia:
+            return
+        ctx = getattr(self, "_contexto_local", None)
+        if not isinstance(ctx, dict):
+            ctx = {}
+            self._contexto_local = ctx
+        if tipo == "carpeta":
+            ctx["ultima_carpeta"] = ruta_limpia
+        elif tipo == "archivo":
+            ctx["ultimo_archivo"] = ruta_limpia
+            padre = os.path.dirname(ruta_limpia)
+            if padre and not ctx.get("ultima_carpeta"):
+                ctx["ultima_carpeta"] = padre
+
+    def limpiar_carpeta_local(self, ruta: str = None):
+        """Limpia la referencia a la carpeta local cuando el usuario la cierra."""
+        ctx = getattr(self, "_contexto_local", None)
+        if not isinstance(ctx, dict):
+            return
+        if ruta is None or ctx.get("ultima_carpeta") == ruta:
+            ctx.pop("ultima_carpeta", None)
+
+    def _bloque_contexto_local(self) -> str:
+        """Expone al modelo las rutas locales abiertas recientemente para resolver 'esa carpeta'."""
+        ctx = getattr(self, "_contexto_local", None)
+        if not isinstance(ctx, dict) or not ctx:
+            return ""
+        lineas = []
+        carpeta = str(ctx.get("ultima_carpeta") or "").strip()
+        if carpeta and os.path.isdir(carpeta):
+            lineas.append(f"- Última carpeta abierta: {carpeta}")
+        archivo = str(ctx.get("ultimo_archivo") or "").strip()
+        if archivo and os.path.isfile(archivo):
+            lineas.append(f"- Último archivo abierto: {archivo}")
+        if not lineas:
+            return ""
+        return "CONTEXTO LOCAL RECIENTE DEL USUARIO:\n" + "\n".join(lineas)
+
+    @staticmethod
+    def _extraer_peticion_limpia_agente(prompt):
+        """Separa la orden real del usuario de las instrucciones técnicas añadidas para agy."""
+        texto = str(prompt or "").strip()
+        marcador = "\n\nDirectorio de trabajo actual:"
+        if marcador in texto:
+            return texto.split(marcador, 1)[0].strip()
+        return texto
+
     def _cuantos_recuerdos(self):
         """
         Cuántos recuerdos inyectar por consulta.
@@ -375,7 +575,7 @@ class LLMRouter:
         0 desactiva la inyección de recuerdos; valores mayores se respetan
         desde el Panel de Control ("IA / memoria").
         """
-        if self.config is None:
+        if getattr(self, "config", None) is None:
             return 2
         try:
             valor = self.config.get("IA", "memory_top_k")
@@ -385,17 +585,23 @@ class LLMRouter:
         except (TypeError, ValueError):
             return 2
 
-    def _enriquecer_con_memoria(self, prompt):
-        """Antepone al prompt los recuerdos relevantes del Hipocampo, si los hay."""
+    def _recuerdos_largo_plazo(self, consulta):
+        """Consulta el Hipocampo (ChromaDB) y devuelve el bloque de recuerdos o ''."""
         top_k = self._cuantos_recuerdos()
-        if top_k <= 0:
-            return prompt
+        if top_k <= 0 or not consulta or not str(consulta).strip():
+            return ""
+        memoria = getattr(self, "memory", None)
+        if memoria is None:
+            return ""
         try:
-            recuerdos = self.memory.recall(prompt, top_k=top_k)
+            return memoria.recall(str(consulta).strip(), top_k=top_k) or ""
         except Exception as e:
             print(f"[LLM ROUTER] ⚠️ Hipocampo no disponible: {e}")
-            return prompt
+            return ""
 
+    def _enriquecer_con_memoria(self, prompt, consulta_memoria=None):
+        """Antepone al prompt los recuerdos relevantes del Hipocampo, si los hay."""
+        recuerdos = self._recuerdos_largo_plazo(consulta_memoria or prompt)
         if not recuerdos:
             return prompt
 
@@ -407,74 +613,37 @@ class LLMRouter:
         )
 
     # ==========================================================
-    # ☁️ PROVEEDOR 1: GEMINI
+    # 👁️ VISIÓN Y PROVEEDOR PRINCIPAL: ANTIGRAVITY CLI (agy)
     # ==========================================================
-    @staticmethod
-    def _clasificar_fallo(excepcion, proveedor):
-        """
-        Traduce la excepción cruda de un SDK al tipo que nos importa.
-
-        Los SDK no tienen una jerarquía común, así que se mira el texto.
-        Es feo, pero está en un solo sitio y aislado: el resto del router
-        ya razona con los tipos.
-        """
-        texto = str(excepcion).lower()
-
-        if any(p in texto for p in ("429", "quota", "rate limit", "resource exhausted",
-                                    "too many requests")):
-            return LimiteExcedido(str(excepcion), proveedor)
-        if any(p in texto for p in ("api key", "unauthorized", "401", "403",
-                                    "permission denied", "invalid key")):
-            return SinCredenciales(str(excepcion), proveedor)
-        if any(p in texto for p in ("connection", "timeout", "timed out", "network",
-                                    "unreachable", "getaddrinfo", "dns")):
-            return SinConexion(str(excepcion), proveedor)
-        return ErrorProveedor(str(excepcion), proveedor)
-
-    def query_gemini(self, prompt: str, model: str = None) -> str:
-        if not self.chat_session:
-            raise SinCredenciales(
-                "Clave de API no configurada o sesión no iniciada.", "gemini")
-        try:
-            respuesta = self.chat_session.send_message(
-                self._enriquecer_con_memoria(prompt))
-            return respuesta.text
-        except Exception as e:
-            raise self._clasificar_fallo(e, "gemini") from e
-
     def query_vision(self, prompt: str, image_path: str) -> str:
         """
-        Razonamiento visual.
-
-        Si el cerebro principal es un CLI de Google AI Pro (`gemini_cli` o
-        `agy_cli`), usa `gemini_cli` con `@imagen` ($0 API). Si el usuario
-        eligió explícitamente OpenAI/Gemini API, conserva la ruta clásica.
+        Razonamiento visual con Antigravity (`agy_cli`): analiza la captura en
+        velocidad rápida (`mode='plan'`, `effort='low'`, modelo ligero).
         """
         self.motivo_enrutamiento = "principal"
-        proveedor = getattr(self, "default_provider", "gemini_cli")
-        if proveedor in ("gemini_cli", "agy_cli"):
-            try:
-                return self._quitar_presentacion(
-                    self.query_gemini_cli(prompt, image_path=image_path)
-                )
-            except CanceladoPorUsuario:
-                raise
-            except ErrorLLM:
-                if self.proveedor_disponible("gemini"):
-                    return self._quitar_presentacion(
-                        self._query_vision_gemini(prompt, image_path)
-                    )
-                raise
-        if proveedor == "openai":
-            try:
-                return self.query_openai(prompt, image_path=image_path)
-            except ErrorLLM:
-                pass
-        return self._query_vision_gemini(prompt, image_path)
+        self.ultimo_error_respaldo = ""
+        ruta_abs = os.path.abspath(str(image_path))
+        carpeta_img = os.path.dirname(ruta_abs) or None
+        nombre_img = os.path.basename(ruta_abs)
+        prompt_vision = (
+            f"Lee la imagen local '{nombre_img}' (ruta completa: {ruta_abs}) "
+            f"usando tu herramienta de lectura de archivos y responde a esta petición "
+            f"del usuario en texto plano natural (sin Markdown, sin asteriscos y sin enlaces):\n"
+            f"{prompt}"
+        )
+        modelo_defecto = getattr(self, "agy_fast_model", self.MODELO_AGY_RAPIDO_DEFECTO)
+        modelo_rapido = self._ajuste("agy_fast_model", modelo_defecto) or self.MODELO_AGY_RAPIDO_DEFECTO
+        respuesta = self.query_agy_cli(
+            prompt=prompt_vision,
+            model=modelo_rapido,
+            cwd=carpeta_img,
+            mode="plan",
+            effort="low",
+            timeout=60.0,
+            incluir_memoria=False,
+        )
+        return self._quitar_presentacion(respuesta)
 
-    # ==========================================================
-    # 💻 PROVEEDORES CLI (Google AI Pro sin costo extra de API)
-    # ==========================================================
     @staticmethod
     def _traducir_error_cli(exc, proveedor):
         from cli_brain import (
@@ -491,42 +660,51 @@ class LLMRouter:
             return SinConexion(str(exc), proveedor)
         return ErrorProveedor(str(exc), proveedor)
 
-    def query_gemini_cli(self, prompt: str, model: str = None, image_path: str = None) -> str:
-        """Vía rápida por Gemini CLI (Google AI Pro, texto o visión)."""
-        runner = getattr(self, "cli_runner", None)
-        if runner is None:
-            raise SinCredenciales("Runner CLI no inicializado.", "gemini_cli")
-        from cli_brain import ErrorCLI
+    def query_agy_chat(self, prompt: str, model: str = None, timeout: float = 60.0) -> str:
+        """
+        Velocidad 1 (chat y preguntas rápidas) con Antigravity CLI:
+        usa el modelo ligero/rápido (`agy_fast_model`), `mode='plan'` (sin editar
+        archivos) y `effort='low'`, conservando historial corto conversacional
+        compartido con el agente.
+        """
+        from cli_brain import carpeta_chat_cli_limpia
 
-        lock = getattr(self, "_cli_lock", None)
         guardar = self._ajuste("save_history", True)
-        historial_actual = list(getattr(self, "_historial_cli", [])[-8:]) if (guardar and not image_path) else []
-        entrada = self._enriquecer_con_memoria(prompt)
-        modelo = model if model is not None else getattr(self, "gemini_cli_model", "")
+        partes = []
+        if guardar:
+            bloque_historial = self._bloque_historial_reciente()
+            if bloque_historial:
+                partes.append(bloque_historial)
+            bloque_agente = self._bloque_contexto_agente()
+            if bloque_agente:
+                partes.append(bloque_agente)
+        bloque_local = self._bloque_contexto_local()
+        if bloque_local:
+            partes.append(bloque_local)
 
-        try:
-            res = runner.consultar_gemini(
-                prompt=entrada,
-                system_prompt=self.personalidad,
-                historial=historial_actual,
-                image_path=image_path,
-                model=modelo or None,
-            )
-        except ErrorCLI as e:
-            raise self._traducir_error_cli(e, "gemini_cli") from e
+        partes.append(
+            "MODO CHAT RÁPIDO: responde directamente en texto plano sin usar herramientas "
+            "ni editar archivos."
+        )
+        partes.append(self._enriquecer_con_memoria(prompt))
+        entrada = "\n\n".join(partes)
 
-        texto = res.texto
-        if guardar and not image_path:
-            nuevo_historial = (historial_actual + [
-                {"role": "user", "content": prompt[:4000]},
-                {"role": "assistant", "content": texto[:4000]},
-            ])[-8:]
-            if lock is not None:
-                with lock:
-                    self._historial_cli = nuevo_historial
-            else:
-                self._historial_cli = nuevo_historial
-        self.ultimo_proveedor = "gemini_cli"
+        modelo_rapido = (
+            model
+            if model is not None
+            else (getattr(self, "agy_fast_model", "") or self.MODELO_AGY_RAPIDO_DEFECTO)
+        )
+        texto = self._quitar_presentacion(self.query_agy_cli(
+            prompt=entrada,
+            model=modelo_rapido,
+            cwd=carpeta_chat_cli_limpia(),
+            mode="plan",
+            effort="low",
+            timeout=timeout,
+            incluir_memoria=False,
+        ))
+        if guardar:
+            self.registrar_turno_corto(prompt, texto, origen="chat")
         return texto
 
     def query_agy_cli(
@@ -549,7 +727,7 @@ class LLMRouter:
 
         entrada = self._enriquecer_con_memoria(prompt) if incluir_memoria else prompt
         modelo = model if model is not None else getattr(self, "agy_model", "")
-        esfuerzo = effort or getattr(self, "agy_effort", "low") or "low"
+        esfuerzo = effort or getattr(self, "agy_effort", "medium") or "medium"
         try:
             res = runner.consultar_agy(
                 prompt=entrada,
@@ -566,6 +744,7 @@ class LLMRouter:
             raise self._traducir_error_cli(e, "agy_cli") from e
 
         self.ultimo_proveedor = "agy_cli"
+        self.ultima_sesion_agy = getattr(res, "sesion_id", None)
         return res.texto
 
     def ejecutar_tarea_agente(
@@ -577,125 +756,75 @@ class LLMRouter:
         effort: str = None,
         timeout: float = 180.0,
         on_progreso=None,
+        peticion_usuario: str = None,
+        incluir_historial: bool = True,
     ) -> str:
         """
-        Punto de entrada dedicado para tareas agénticas (programar, crear
-        archivos/Word, ejecutar scripts) usando Antigravity CLI.
+        Velocidad 2 (tareas reales) con Antigravity CLI en modo agente (`mode='auto'`):
+        programar, crear HTML/Word/scripts, editar archivos y ejecutar en workspace/Escritorio.
+
+        Comparte el historial reciente y el registro de archivos creados/editados
+        con el modo chat para que las correcciones posteriores ("corrige los fantasmas")
+        conozcan exactamente qué se creó hace un momento y en qué archivo.
         """
         self.motivo_enrutamiento = "agente"
+        consulta_limpia = (peticion_usuario or self._extraer_peticion_limpia_agente(prompt)).strip()
+
+        partes = []
+        if incluir_historial and self._ajuste("save_history", True):
+            bloque_historial = self._bloque_historial_reciente()
+            if bloque_historial:
+                partes.append(bloque_historial)
+            bloque_agente = self._bloque_contexto_agente()
+            if bloque_agente:
+                partes.append(bloque_agente)
+
+        recuerdos = self._recuerdos_largo_plazo(consulta_limpia)
+        if recuerdos:
+            partes.append(f"INFORMACIÓN DE TU MEMORIA A LARGO PLAZO:\n{recuerdos}")
+
+        partes.append(prompt)
+        prompt_final = "\n\n".join(partes)
+
         respuesta = self.query_agy_cli(
-            prompt=prompt,
+            prompt=prompt_final,
             cwd=cwd,
             add_dirs=add_dirs,
             mode=mode,
             effort=effort,
             timeout=timeout,
             on_progreso=on_progreso,
+            incluir_memoria=False,
         )
-        return self._quitar_presentacion(respuesta)
-
-    def _query_vision_gemini(self, prompt: str, image_path: str) -> str:
-        if not self.client_gemini:
-            raise SinCredenciales("API de Gemini no conectada.", "gemini")
-        try:
-            from PIL import Image
-            img = Image.open(image_path)
-            modelo_vision = self._modelo_gemini()
-            respuesta = self.client_gemini.models.generate_content(
-                model=modelo_vision,
-                contents=[prompt, img]
+        limpia = self._quitar_presentacion(respuesta)
+        if incluir_historial and consulta_limpia and limpia:
+            self.registrar_turno_corto(
+                consulta_limpia,
+                limpia,
+                origen="agente",
+                cwd=cwd,
+                sesion_id=getattr(self, "ultima_sesion_agy", None),
             )
-            self.ultimo_proveedor = "gemini"
-            return respuesta.text
-        except ErrorLLM:
-            raise
-        except Exception as e:
-            raise self._clasificar_fallo(e, "gemini") from e
-
-    # OpenAI directo. El gasto se gestiona en OpenAI Platform.
-    def query_openai(self, prompt: str, model: str = None, image_path: str = None) -> str:
-        if not self.openai_key:
-            raise SinCredenciales("Configura OPENAI_API_KEY en Preferencias.", "openai")
-        modelo = model or self.openai_model
-        if modelo not in ("gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"):
-            raise ErrorProveedor("Modelo no permitido; elige uno del panel.", "openai")
-        if time.monotonic() < getattr(self, "_openai_cuota_hasta", 0):
-            raise CuotaOpenAI("OpenAI informó falta de saldo o límite externo; responde el respaldo.", "openai")
-        with self._openai_lock:
-            entrada = self._enriquecer_con_memoria(prompt)
-            historial = self._historial_openai[-8:] if self._ajuste("save_history", True) else []
-            mensajes = list(historial) + [{"role": "user", "content": entrada}]
-            # Un byte UTF-8 por token es una cota conservadora para texto.
-            bytes_contexto = len((self.personalidad + json.dumps(mensajes, ensure_ascii=False)).encode("utf-8"))
-            if bytes_contexto > 64000:
-                raise ErrorProveedor("Contexto demasiado grande para esta consulta; divide el material.", "openai")
-            if image_path:
-                # Una imagen acotada; no se conserva en el historial.
-                from PIL import Image
-                with Image.open(image_path) as original:
-                    imagen = original.convert("RGB")
-                    imagen.thumbnail((1024, 1024))
-                    buffer = io.BytesIO()
-                    imagen.save(buffer, format="JPEG", quality=85)
-                encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-                mensajes[-1] = {"role": "user", "content": [
-                    {"type": "input_text", "text": entrada},
-                    {"type": "input_image", "image_url": "data:image/jpeg;base64," + encoded, "detail": "high"}]}
-            salida_max = 2048  # incluye razonamiento, según max_output_tokens de Responses
-            try:
-                res = requests.post(self.OPENAI_URL,
-                    headers={"Authorization": f"Bearer {self.openai_key}", "Content-Type": "application/json"},
-                    json={"model": modelo, "instructions": self.personalidad, "input": mensajes,
-                          "reasoning": {"effort": "low"}, "max_output_tokens": salida_max,
-                          "store": False, "service_tier": "default"}, timeout=90)
-            except requests.exceptions.RequestException as e:
-                # No se reintenta una llamada ambigua que pudo haberse cobrado.
-                raise SinConexion("OpenAI no confirmó la respuesta; se usará el respaldo.", "openai") from e
-            if res.status_code != 200:
-                if res.status_code in (401, 403):
-                    raise SinCredenciales("OpenAI rechazó la clave.", "openai")
-                if res.status_code == 429:
-                    try:
-                        code = res.json().get("error", {}).get("code", "")
-                    except (ValueError, AttributeError, TypeError):
-                        code = ""
-                    if code in {"insufficient_quota", "credit_balance_exhausted",
-                                "organization_spend_limit_exceeded", "project_spend_limit_exceeded",
-                                "organization_usage_limit_exceeded", "billing_hard_limit_reached"}:
-                        self._openai_cuota_hasta = time.monotonic() + self.CUARENTENA_LIMITE
-                        self.motivo_enrutamiento = "cuota de OpenAI"
-                        raise CuotaOpenAI("OpenAI informó saldo agotado o límite externo; responde Gemini.", "openai")
-                    raise ErrorProveedor("OpenAI limitado temporalmente; se usará el respaldo sin reintentar.", "openai")
-                raise ErrorProveedor(f"OpenAI HTTP {res.status_code}.", "openai")
-            try:
-                data = res.json()
-                texto = "\n".join(part["text"] for item in data.get("output", [])
-                                  if item.get("type") == "message"
-                                  for part in item.get("content", [])
-                                  if part.get("type") == "output_text" and isinstance(part.get("text"), str)).strip()
-                if not texto:
-                    raise ValueError("sin texto de salida")
-            except (ValueError, TypeError, AttributeError, KeyError) as e:
-                raise ErrorProveedor("OpenAI devolvió una respuesta sin texto válido.", "openai") from e
-            if self._ajuste("save_history", True):
-                self._historial_openai = (historial + [{"role": "user", "content": prompt[:6000]},
-                    {"role": "assistant", "content": texto[:6000]}])[-8:]
-            self.ultimo_proveedor = "openai"
-            return texto
-
-    @staticmethod
-    def _tarea_sencilla(prompt):
-        # Lista deliberadamente estrecha. La longitud sola no mide dificultad.
-        texto = prompt.strip().lower().strip("¡!¿?. ")
-        return texto in {"hola", "buenos días", "buenas tardes", "buenas noches", "gracias", "muchas gracias", "adiós"}
+        return limpia
 
     # ==========================================================
-    # 🖥️ PROVEEDOR 3: OLLAMA (local, sin internet)
+    # 🖥️ PROVEEDOR LOCAL: OLLAMA (sin internet)
     # ==========================================================
     def query_ollama(self, prompt: str, model: str = None) -> str:
-        """Se conecta al hardware local (Ollama) inyectando la memoria a largo plazo."""
+        """Se conecta al hardware local (Ollama) inyectando la memoria a largo y corto plazo."""
         modelo = model or self.ollama_model
-        prompt_enriquecido = self._enriquecer_con_memoria(prompt)
+        partes = []
+        bloque_historial = self._bloque_historial_reciente(max_mensajes=8, max_chars=2500)
+        if bloque_historial:
+            partes.append(bloque_historial)
+        bloque_agente = self._bloque_contexto_agente(max_tareas=2)
+        if bloque_agente:
+            partes.append(bloque_agente)
+        bloque_local = self._bloque_contexto_local()
+        if bloque_local:
+            partes.append(bloque_local)
+        partes.append(self._enriquecer_con_memoria(prompt))
+        prompt_enriquecido = "\n\n".join(partes)
         base_url = self.ollama_url.rstrip("/")
 
         try:
@@ -739,87 +868,51 @@ class LLMRouter:
     def generate(self, prompt: str, provider: str = None, model: str = None,
                  con_respaldo: bool = True, tarea: str = None) -> str:
         """
-        Punto de entrada único. Decide a qué cerebro enviar la petición.
-
-        Devuelve el texto de la respuesta. Si no hay forma de contestar,
-        lanza un ErrorLLM del tipo que corresponda: quien llame decide qué
-        hacer, en vez de tener que mirar si el texto empieza por "[Error".
-
-        La cadena de respaldo ya no es "prueba con el siguiente a ver":
-        cada tipo de fallo dicta una reacción distinta.
+        Punto de entrada único. Enruta entre Antigravity CLI (`agy_cli`) y
+        Ollama local (`ollama`), con respaldo opcional y cuarentena ante límites.
         """
-        elegido = (provider or self.default_provider or "gemini_cli").lower()
+        elegido = str(provider or self.default_provider or "agy_cli").strip().lower()
         if elegido not in self.CADENA_RESPALDO:
             raise ErrorProveedor(f"Proveedor eliminado o desconocido: {elegido}", elegido)
         self.motivo_enrutamiento = "principal"
-        if elegido == "openai" and time.monotonic() < getattr(self, "_openai_cuota_hasta", 0):
-            elegido, model, con_respaldo = "gemini", None, True
-            self.motivo_enrutamiento = "cuota de OpenAI"
-        elif elegido == "openai" and self._ajuste("gemini_simple", True):
-            sencilla = self._tarea_sencilla(prompt) or (
-                tarea in {"simple", "traduccion", "reescritura", "formato", "resumen_breve"}
-                and len(prompt) <= 6000)
-            if sencilla:
-                elegido, model = "gemini", None
-                self.motivo_enrutamiento = "tarea sencilla"
+        self.ultimo_error_respaldo = ""
 
         orden = [elegido]
         if con_respaldo:
-            if elegido in ("gemini_cli", "agy_cli"):
-                cadena = getattr(self, "CADENA_CLI", ["gemini_cli", "agy_cli", "ollama"])
-            elif self.motivo_enrutamiento in ("cuota de OpenAI", "tarea sencilla"):
-                cadena = ["gemini", "ollama"]
-            else:
-                cadena = getattr(self, "CADENA_API", ["openai", "gemini", "ollama"])
-            orden += [p for p in cadena if p != elegido]
+            orden += [p for p in self.CADENA_RESPALDO if p != elegido]
 
         ultimo_error = None
-        limitados = []   # proveedores de nube que dieron límite en esta llamada
+        limitados = []
 
         for candidato in orden:
             if not self.proveedor_disponible(candidato):
                 continue
 
-            # A punto de bajar de la nube a lo local con algún proveedor de
-            # nube limitado. Ese salto es el más caro de toda la cadena: se
-            # pasa de un modelo de decenas de miles de millones de
-            # parámetros a uno de tres, que obedece la personalidad a medias
-            # y se nota en cada frase. Y muchos límites duran segundos: los
-            # proveedores pueden devolver límites temporales de cuota.
-            # Vale más callar unos segundos que responder peor.
             if candidato in self.PROVEEDORES_LOCALES and limitados:
                 rescate = self._reintentar_limitados(limitados, prompt, model, elegido)
-                limitados = []  # ya se intentó; no repetirlo con otro local
+                limitados = []
                 if rescate is not None:
                     return rescate
 
             try:
-                # El modelo pedido pertenece al proveedor original; a los
-                # alternativos se les deja elegir el suyo.
                 respuesta = self._despachar(
                     candidato, prompt, model if candidato == elegido else None)
                 self.ultimo_proveedor = candidato
                 return respuesta
 
             except CanceladoPorUsuario:
-                # Si el usuario canceló la orden, nunca se intenta un respaldo.
                 raise
 
-            except CuotaOpenAI as e:
-                ultimo_error = e
-                for respaldo in ("gemini", "ollama"):
-                    if respaldo not in orden:
-                        orden.append(respaldo)
-                print("[LLM ROUTER] Límite externo de OpenAI: responde el respaldo.")
-
             except SinCredenciales as e:
-                # Sin clave no hay nada que reintentar: al siguiente, y sin
-                # gastar una llamada de red.
                 ultimo_error = e
+                if candidato == elegido:
+                    self.ultimo_error_respaldo = str(e)
                 print(f"[LLM ROUTER] 🔑 '{candidato}' sin credenciales. Siguiente...")
 
             except SinConexion as e:
                 ultimo_error = e
+                if candidato == elegido:
+                    self.ultimo_error_respaldo = str(e)
                 if candidato not in self.PROVEEDORES_LOCALES:
                     print(f"[LLM ROUTER] 📡 No pude conectar con '{candidato}'. Siguiente...")
                 else:
@@ -827,31 +920,30 @@ class LLMRouter:
 
             except LimiteExcedido as e:
                 ultimo_error = e
+                if candidato == elegido:
+                    self.ultimo_error_respaldo = str(e)
                 if candidato not in self.PROVEEDORES_LOCALES:
                     limitados.append(e)
                 print(f"[LLM ROUTER] ⏳ '{candidato}' con la cuota agotada. Siguiente...")
 
             except ErrorProveedor as e:
                 ultimo_error = e
+                if candidato == elegido:
+                    self.ultimo_error_respaldo = str(e)
                 print(f"[LLM ROUTER] ⚠️ '{candidato}' falló: {e}")
 
-        # Si lo único que pasó fue un límite de cuota y no había a quién
-        # recurrir, esperar y reintentar una vez sí tiene sentido. Es el
-        # único caso: en los demás, insistir da el mismo resultado.
-        if isinstance(ultimo_error, LimiteExcedido):
-            reintento = self._reintentar_limitados([ultimo_error], prompt, model, elegido)
+        if limitados:
+            reintento = self._reintentar_limitados(limitados, prompt, model, elegido)
             if reintento is not None:
                 return reintento
 
         if ultimo_error:
             raise ultimo_error
 
-        # Ni siquiera se llegó a intentar: ninguno de los candidatos estaba
-        # configurado. Se dice cuáles se miraron, que si no el usuario no
-        # sabe si el problema es la clave, el proveedor elegido o Ollama.
         raise SinCredenciales(
             f"Ninguno de estos proveedores está configurado: {', '.join(orden)}. "
-            f"Añade una clave en el Panel de Control o levanta Ollama.")
+            "Inicia sesión en Antigravity CLI (agy) o levanta Ollama."
+        )
 
     def _reintentar_limitados(self, errores, prompt, model, proveedor_original=None):
         """
@@ -869,23 +961,32 @@ class LLMRouter:
         con la cuota diaria agotada KALIX se quedaría callado unos segundos
         antes de CADA respuesta durante el resto del día, a cambio de nada.
         """
+        limitados_hasta = getattr(self, "_limitados_hasta", None)
+        if limitados_hasta is None:
+            limitados_hasta = {}
+            self._limitados_hasta = limitados_hasta
+
         for error in errores:
             proveedor = error.proveedor
-            if time.monotonic() < self._limitados_hasta.get(proveedor, 0):
+            if not proveedor:
+                continue
+            if time.monotonic() < limitados_hasta.get(proveedor, 0):
                 # Ya se comprobó hace poco que su límite no era pasajero.
                 continue
 
-            espera = min(error.espera or 3, self.ESPERA_MAXIMA)
+            espera = max(0, min(error.espera if error.espera is not None else 3, self.ESPERA_MAXIMA))
             print(f"[LLM ROUTER] ⏳ Reintentando '{proveedor}' en {espera}s...")
             time.sleep(espera)
             try:
                 modelo_reintento = model if proveedor == proveedor_original else None
                 respuesta = self._despachar(proveedor, prompt, modelo_reintento)
                 self.ultimo_proveedor = proveedor
-                self._limitados_hasta.pop(proveedor, None)
+                limitados_hasta.pop(proveedor, None)
                 return respuesta
+            except CanceladoPorUsuario:
+                raise
             except ErrorLLM as e:
-                self._limitados_hasta[proveedor] = (
+                limitados_hasta[proveedor] = (
                     time.monotonic() + self.CUARENTENA_LIMITE)
                 print(f"[LLM ROUTER] ⏳ El reintento de '{proveedor}' tampoco "
                       f"funcionó: {e}")
@@ -910,15 +1011,9 @@ class LLMRouter:
         return limpio.lstrip()
 
     def _despachar(self, provider, prompt, model):
-        p = provider.lower()
-        if p == "gemini_cli":
-            respuesta = self.query_gemini_cli(prompt, model)
-        elif p == "agy_cli":
-            respuesta = self.query_agy_cli(prompt, model)
-        elif p == "gemini":
-            respuesta = self.query_gemini(prompt, model)
-        elif p == "openai":
-            respuesta = self.query_openai(prompt, model)
+        p = str(provider or "").lower()
+        if p == "agy_cli":
+            respuesta = self.query_agy_chat(prompt, model)
         elif p == "ollama":
             respuesta = self.query_ollama(prompt, model)
         else:

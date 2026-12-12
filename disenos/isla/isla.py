@@ -6,9 +6,9 @@ from dataclasses import replace
 from pathlib import Path
 
 from PyQt6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTime, QTimer, QVariantAnimation, pyqtSignal
-from PyQt6.QtGui import QColor, QCursor, QFont, QInputDevice, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient
+from PyQt6.QtGui import QColor, QCursor, QFont, QFontMetrics, QInputDevice, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame,
+    QApplication, QComboBox, QDialog, QDialogButtonBox, QFrame,
     QHBoxLayout, QLabel, QListWidget, QMenu, QMessageBox, QPushButton, QSlider,
     QVBoxLayout, QWidget,
 )
@@ -18,7 +18,7 @@ if __package__:
     from .detalles_ui import PanelDetalleIsla
     from .escena_aplausos import EscenaAplausos
     from .expresiones import ReaccionOjos, SEGUNDOS_SIESTA, inactividad_sesion
-    from .musica_ui import MusicCard, MusicPlayer, Transport, album_art, tarjeta_luz
+    from .musica_ui import MusicCard, MusicPlayer, Transport, album_art
     from .spotify import SpotifySession, Track
     from .transiciones import CambioDeVista, PilaAnimada
     from .tema import (
@@ -30,7 +30,7 @@ else:
     from detalles_ui import PanelDetalleIsla
     from escena_aplausos import EscenaAplausos
     from expresiones import ReaccionOjos, SEGUNDOS_SIESTA, inactividad_sesion
-    from musica_ui import MusicCard, MusicPlayer, Transport, album_art, tarjeta_luz
+    from musica_ui import MusicCard, MusicPlayer, Transport, album_art
     from spotify import SpotifySession, Track
     from transiciones import CambioDeVista, PilaAnimada
     from tema import (
@@ -204,14 +204,15 @@ class CabeceraOjos(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         isla = self.island
         centro = QPointF(self.width() / 2.0, self.height() / 2.0)
         halo_c = None
         if isla.state == 1:
             halo_c = "#5eb6ff"
-        elif isla.state == 2:
-            halo_c = "#e69f45"
-        elif isla.state == 4 and isla.notice:
+        elif isla.state == 2 or isla._trabajo_activo:
+            halo_c = _colores_trabajo(isla._trabajo_categoria)[0]
+        elif isla._trabajo_listo or (isla.state == 4 and isla.notice):
             halo_c = "#4fd18b"
         eyes(
             p, centro, isla.estado_ojos(),
@@ -224,21 +225,205 @@ class CabeceraOjos(QWidget):
         )
 
 
+_COLORES_TRABAJO = {
+    "agente": ("#e69f45", "#ffd18a"),
+    "trabajando": ("#e69f45", "#ffd18a"),
+    "pensando": ("#5ec4a8", "#9bf0d8"),
+    "descarga": ("#5eb6ff", "#a8d8ff"),
+    "cola": ("#9e8cff", "#d1c6ff"),
+    "listo": ("#4fd18b", "#b8fbd4"),
+}
+
+
+def _colores_trabajo(categoria):
+    return _COLORES_TRABAJO.get(categoria, _COLORES_TRABAJO["agente"])
+
+
+def _fuente_muesca(tam=11, peso=QFont.Weight.Normal, *, mono=False, tracking=0.0):
+    """Tipografía limpia y nítida (Segoe UI Variable Semibold / Cascadia Mono SemiBold)."""
+    f = QFont()
+    if mono:
+        f.setFamilies(["Cascadia Mono SemiBold", "Cascadia Mono", "Consolas"])
+    else:
+        f.setFamilies(["Segoe UI Variable Text Semibold", "Segoe UI Semibold", "Segoe UI"])
+    f.setPixelSize(tam)
+    f.setWeight(peso)
+    f.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+    f.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
+    if tracking:
+        f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, tracking)
+    return f
+
+
+def _dibujar_barra_progreso(p, rect, valor, color, color_claro, fase=0.0, *, shimmer_t=-1.0):
+    """Pinta una barra fina de 3 px con resplandor exterior, pista y relleno o haz."""
+    if rect.width() <= 4 or rect.height() <= 0:
+        return
+    p.save()
+    p.setPen(Qt.PenStyle.NoPen)
+    c_base = QColor(color)
+    c_claro = QColor(color_claro)
+
+    # Resplandor suave exterior detrás del tramo activo (como box-shadow en la maqueta).
+    if valor < 0:
+        ancho_haz = max(24.0, rect.width() * 0.38)
+        ciclo = fase % 1.0
+        x0 = rect.left() - ancho_haz + ciclo * (rect.width() + ancho_haz * 2.0)
+        gx_ini = max(rect.left(), x0)
+        gx_fin = min(rect.right(), x0 + ancho_haz)
+    else:
+        frac = max(0.0, min(1.0, float(valor) / 100.0))
+        ancho = rect.width() * frac
+        gx_ini = rect.left()
+        gx_fin = rect.left() + ancho
+
+    if gx_fin - gx_ini > 2.0:
+        gcx = (gx_ini + gx_fin) / 2.0
+        gcy = rect.center().y()
+        grx = max(18.0, (gx_fin - gx_ini) * 0.62)
+        p.save()
+        p.translate(gcx, gcy)
+        p.scale(1.0, 0.24)
+        glow_bar = QRadialGradient(QPointF(0.0, 0.0), grx)
+        glow_bar.setColorAt(0.0, QColor(c_base.red(), c_base.green(), c_base.blue(), 110))
+        glow_bar.setColorAt(0.55, QColor(c_base.red(), c_base.green(), c_base.blue(), 38))
+        glow_bar.setColorAt(1.0, QColor(c_base.red(), c_base.green(), c_base.blue(), 0))
+        p.setBrush(glow_bar)
+        p.drawEllipse(QPointF(0.0, 0.0), grx, grx)
+        p.restore()
+
+    radio = rect.height() / 2.0
+    pista = QPainterPath()
+    pista.addRoundedRect(rect, radio, radio)
+    p.fillPath(pista, QColor(255, 255, 255, 38))
+    p.setClipPath(pista, Qt.ClipOperation.IntersectClip)
+
+    if valor < 0:
+        grad = QLinearGradient(x0, rect.top(), x0 + ancho_haz, rect.top())
+        c_cero = QColor(c_base)
+        c_cero.setAlpha(0)
+        grad.setColorAt(0.0, c_cero)
+        grad.setColorAt(0.35, c_base)
+        grad.setColorAt(0.68, c_claro)
+        grad.setColorAt(1.0, c_cero)
+        p.fillRect(QRectF(x0, rect.top(), ancho_haz, rect.height()), grad)
+    else:
+        if ancho > 0.5:
+            lleno = QRectF(rect.left(), rect.top(), ancho, rect.height())
+            grad = QLinearGradient(lleno.left(), lleno.top(), lleno.right(), lleno.top())
+            grad.setColorAt(0.0, c_base)
+            grad.setColorAt(1.0, c_claro)
+            p.setBrush(grad)
+            p.drawRoundedRect(lleno, radio, radio)
+
+    if 0.0 <= shimmer_t <= 1.0:
+        ancho_brillo = rect.width() * 0.48
+        sx = rect.left() - ancho_brillo + shimmer_t * (rect.width() + ancho_brillo * 2.0)
+        brillo = QLinearGradient(sx, rect.top(), sx + ancho_brillo, rect.top())
+        brillo.setColorAt(0.0, QColor(255, 255, 255, 0))
+        brillo.setColorAt(0.5, QColor(255, 255, 255, 230))
+        brillo.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillRect(QRectF(sx, rect.top(), ancho_brillo, rect.height()), brillo)
+
+    p.restore()
+
+
+def _dibujar_ojos_progreso(p, centro, color, *, listo=False, pulso_izq=0.0):
+    """Ojos estilizados y cercanos para la barra de progreso (trabajando o felices en Listo)."""
+    p.save()
+    p.translate(centro)
+    c_halo = QColor(color)
+    p.setPen(Qt.PenStyle.NoPen)
+
+    if listo:
+        for x in (-5.3, 5.3):
+            glow = QRadialGradient(QPointF(x, 0.0), 9.5)
+            glow.setColorAt(0.0, QColor(c_halo.red(), c_halo.green(), c_halo.blue(), 105))
+            glow.setColorAt(0.55, QColor(c_halo.red(), c_halo.green(), c_halo.blue(), 42))
+            glow.setColorAt(1.0, QColor(c_halo.red(), c_halo.green(), c_halo.blue(), 0))
+            p.setBrush(glow)
+            p.drawEllipse(QPointF(x, 0.0), 9.5, 9.5)
+            p.setPen(QPen(QColor("#ffffff"), 2.05, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawArc(QRectF(x - 3.7, -2.0, 7.4, 5.8), 12 * 16, 156 * 16)
+            p.setPen(Qt.PenStyle.NoPen)
+    else:
+        alt_izq = 5.4 * (1.0 - 0.14 * pulso_izq)
+        for x, alt in ((-5.4, alt_izq), (5.4, 9.2)):
+            glow = QRadialGradient(QPointF(x, 0.0), 9.5)
+            glow.setColorAt(0.0, QColor(c_halo.red(), c_halo.green(), c_halo.blue(), 105))
+            glow.setColorAt(0.55, QColor(c_halo.red(), c_halo.green(), c_halo.blue(), 42))
+            glow.setColorAt(1.0, QColor(c_halo.red(), c_halo.green(), c_halo.blue(), 0))
+            p.setBrush(glow)
+            p.drawEllipse(QPointF(x, 0.0), 9.5, 9.5)
+            p.setBrush(QColor("#ffffff"))
+            p.drawRoundedRect(QRectF(x - 2.5, -alt / 2.0, 5.0, alt), 2.5, 2.5)
+    p.restore()
+
+
+def _dibujar_check_listo(p, centro, radio, avance=1.0):
+    """Dibuja un círculo esmeralda con un check que se traza progresivamente."""
+    t = max(0.0, min(1.0, float(avance)))
+    p.save()
+    p.setBrush(QColor(79, 209, 139, 54))
+    p.setPen(QPen(QColor(79, 209, 139, 210), 1.15))
+    p.drawEllipse(centro, radio, radio)
+
+    p1 = QPointF(centro.x() - radio * 0.42, centro.y() + radio * 0.05)
+    p2 = QPointF(centro.x() - radio * 0.10, centro.y() + radio * 0.36)
+    p3 = QPointF(centro.x() + radio * 0.45, centro.y() - radio * 0.30)
+
+    trazo = QPainterPath(p1)
+    if t <= 0.42:
+        k = t / 0.42
+        trazo.lineTo(QPointF(p1.x() + (p2.x() - p1.x()) * k, p1.y() + (p2.y() - p1.y()) * k))
+    else:
+        trazo.lineTo(p2)
+        k = (t - 0.42) / 0.58
+        trazo.lineTo(QPointF(p2.x() + (p3.x() - p2.x()) * k, p2.y() + (p3.y() - p2.y()) * k))
+
+    p.setPen(QPen(QColor("#b8fbd4"), 1.65, Qt.PenStyle.SolidLine,
+                  Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(trazo)
+    p.restore()
+
+
 class Card(QPushButton):
     """Tarjeta completa pulsable con luz ambiental inferior e icono vectorial propio."""
 
-    def __init__(self, title, action, *, inicio=True):
+    def __init__(self, title, action):
         super().__init__()
         self.title = title
-        self.inicio = True
         self.timer_button = None
         self.strength = 0.0
         self.face = 0
         self.value = self.caption = ""
         self.color, self.base = "#ad98e0", "#322943"
+        self.progress_active = False
+        self.progress_value = -1
+        self.progress_color = "#e69f45"
+        self.progress_light = "#ffd18a"
+        self.progress_phase = 0.0
         self.clicked.connect(action)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMinimumSize(76, 116)
+
+    def set_progreso(self, activo, valor=-1, color="#e69f45", color_claro="#ffd18a", fase=0.0):
+        cambio = (
+            self.progress_active != bool(activo)
+            or self.progress_value != valor
+            or self.progress_color != color
+            or self.progress_light != color_claro
+            or (activo and abs(self.progress_phase - fase) > 0.005)
+        )
+        self.progress_active = bool(activo)
+        self.progress_value = valor
+        self.progress_color = color
+        self.progress_light = color_claro
+        self.progress_phase = fase
+        if cambio:
+            self.update()
 
     def content(self, value, caption, color, base):
         if (value, caption, color, base) == (self.value, self.caption, self.color, self.base):
@@ -256,6 +441,7 @@ class Card(QPushButton):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         box = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         shape = QPainterPath()
         radio = 16
@@ -282,10 +468,11 @@ class Card(QPushButton):
 
         ancho_texto = self.width() - (58 if self.timer_button is not None else 24)
         tam_valor = 19 if len(self.value) > 12 else 22
+        desplazamiento_barra = 4 if (self.title == "Actividad" and self.progress_active) else 0
         for txt, size, bold, pos, color in (
             (self.title, 11, False, 23, "#d4d4de"),
-            (self.value, tam_valor, True, int(box.bottom()) - 31, "#ffffff"),
-            (self.caption, 11, False, int(box.bottom()) - 13, "#d8d8e2"),
+            (self.value, tam_valor, True, int(box.bottom()) - 31 - desplazamiento_barra, "#ffffff"),
+            (self.caption, 11, False, int(box.bottom()) - 13 - desplazamiento_barra, "#d8d8e2"),
         ):
             font = QFont("Segoe UI")
             font.setPixelSize(size)
@@ -293,6 +480,16 @@ class Card(QPushButton):
             p.setFont(font)
             p.setPen(QColor(color))
             p.drawText(13, pos, p.fontMetrics().elidedText(txt, Qt.TextElideMode.ElideRight, max(1, ancho_texto)))
+
+        if self.title == "Actividad" and self.progress_active:
+            _dibujar_barra_progreso(
+                p,
+                QRectF(box.left() + 13, box.bottom() - 7.0, max(0.0, box.width() - 26), 3.0),
+                self.progress_value,
+                self.progress_color,
+                self.progress_light,
+                self.progress_phase,
+            )
 
 
 class FacePreview(QWidget):
@@ -325,6 +522,7 @@ class FacePreview(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         box = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
         shape = QPainterPath()
         shape.addRoundedRect(box, 14, 14)
@@ -653,6 +851,27 @@ class Island(QWidget):
         self.album_key = None
         self.activity_summary = "En reposo"
         self.activity_detail = "Esperando una orden"
+        self._trabajo_activo = False
+        self._trabajo_listo = False
+        self._trabajo_listo_desde = 0.0
+        self._trabajo_progreso = -1
+        self._trabajo_progreso_visual = 0.0
+        self._trabajo_detalle = ""
+        self._trabajo_categoria = ""
+        self._trabajo_asomado = False
+        self._hover_muesca = False
+        self._fase_trabajo = 0.0
+        self._timer_asomar_trabajo = QTimer(self)
+        self._timer_asomar_trabajo.setSingleShot(True)
+        self._timer_asomar_trabajo.timeout.connect(self._finalizar_asomo_trabajo)
+        self._timer_salida_hover = QTimer(self)
+        self._timer_salida_hover.setSingleShot(True)
+        self._timer_salida_hover.timeout.connect(self._finalizar_hover_muesca)
+        self._timer_trabajo_listo = QTimer(self)
+        self._timer_trabajo_listo.setSingleShot(True)
+        self._timer_trabajo_listo.timeout.connect(self._finalizar_trabajo_listo)
+        self._ritmo_trabajo = QTimer(self, interval=24)
+        self._ritmo_trabajo.timeout.connect(self._tick_trabajo)
         self.metrics = None
         self.settings = settings
         self.audio_source = ""
@@ -737,7 +956,7 @@ class Island(QWidget):
                 if title == "Spotify":
                     card = MusicCard(lambda: self.detail("Spotify"), self.toggle_music)
                 else:
-                    card = Card(title, lambda _, key=title: self.detail(key), inicio=True)
+                    card = Card(title, lambda _, key=title: self.detail(key))
                     if title == "Enfoque":
                         card.timer_button = Transport("play", self.toggle_timer, True, parent=card)
                 self.cards[title] = card
@@ -951,6 +1170,14 @@ class Island(QWidget):
         self.ritmo_musica.stop()
         self.task_demo.stop()
         self.dance.stop()
+        self._timer_asomar_trabajo.stop()
+        self._timer_salida_hover.stop()
+        self._timer_trabajo_listo.stop()
+        self._ritmo_trabajo.stop()
+        self._ritmo_mirada.stop()
+        self._forma_arrastre.stop()
+        if hasattr(self, "pages") and hasattr(self.pages, "terminar_fundido"):
+            self.pages.terminar_fundido()
         self.audio.shutdown()
         if self.media is not None:
             self.media.shutdown()
@@ -993,11 +1220,15 @@ class Island(QWidget):
     def _modo_muesca(self):
         if self.opened:
             return "abierta"
+        if not self.quiet and self._trabajo_listo:
+            return "trabajo_listo"
         if self.notice:
             return "aviso"
         if not self.quiet:
             if self._confirmacion_rapida is not None:
                 return "confirmacion"
+            if self._trabajo_activo:
+                return "trabajando"
             if self.deadline is not None:
                 return "enfoque"
             if self._musica_sonando():
@@ -1010,9 +1241,12 @@ class Island(QWidget):
             w, h = min(552, area.width()), 240
         else:
             modo = self._modo_muesca()
+            ancho_trabajo = 236 if (self._trabajo_asomado or self._hover_muesca) else 128
             tamanos = {
                 "aviso": (240, 29),
                 "confirmacion": (316, 34),
+                "trabajo_listo": (240, 38),
+                "trabajando": (ancho_trabajo, 38),
                 "enfoque": (182, 30),
                 "musica": (188, 30),
                 "reposo": (102, 29),
@@ -1214,6 +1448,12 @@ class Island(QWidget):
         return self.state
 
     def _color_borde_muesca(self, modo):
+        if modo == "trabajo_listo":
+            return QColor(79, 209, 139, 155)
+        if modo == "trabajando":
+            c = QColor(_colores_trabajo(self._trabajo_categoria)[0])
+            c.setAlpha(145)
+            return c
         if modo == "confirmacion":
             return QColor(230, 159, 69, 130)
         if modo == "aviso":
@@ -1232,7 +1472,9 @@ class Island(QWidget):
         if self.state == 1:
             return QColor(94, 182, 255, 95)
         if self.state == 2:
-            return QColor(230, 159, 69, 100)
+            c = QColor(_colores_trabajo(self._trabajo_categoria)[0])
+            c.setAlpha(110)
+            return c
         return QColor(255, 255, 255, 24)
 
     @staticmethod
@@ -1253,6 +1495,7 @@ class Island(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         marco = self._marco_local()
         if self._marco_animado is not None:
             p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
@@ -1283,7 +1526,121 @@ class Island(QWidget):
             if self.cambio.isVisible():
                 p.setOpacity(self.cambio.fraccion)
             hint = self.notice and not self.opened and w > 175
-            if not self.opened and modo == "confirmacion" and w >= 250 and self._confirmacion_rapida is not None:
+            if not self.opened and modo == "trabajo_listo" and w >= 150:
+                p.save()
+                color, color_claro = _colores_trabajo("listo")
+                trans = max(0.0, time.monotonic() - self._trabajo_listo_desde) if self.motion else 1.0
+                c_halo = QColor(color)
+                pulso = 1.0 + (0.22 * math.sin(min(1.0, trans / 0.65) * math.pi) if self.motion else 0.0)
+
+                # Medir y centrar todo el bloque: ojos felices + etiqueta + check ✓
+                etiqueta = self._trabajo_detalle or "Tarea completada"
+                p.setFont(_fuente_muesca(12))
+                fm = p.fontMetrics()
+                ojos_w, gap_ojos, gap_chk, chk_d = 19.0, 9.0, 8.0, 15.0
+                max_lbl = max(24.0, w - 38.0 - ojos_w - gap_ojos - gap_chk - chk_d)
+                texto_vis = fm.elidedText(etiqueta, Qt.TextElideMode.ElideRight, int(max_lbl))
+                lbl_w = min(max_lbl, float(fm.horizontalAdvance(texto_vis)) + 1.0)
+                total_w = ojos_w + gap_ojos + lbl_w + gap_chk + chk_d
+                x0 = (w - total_w) / 2.0
+                y_fila = 14.5
+
+                # Baño de iluminación radial amplio y atmosférico como en la maqueta
+                reflejo = QRadialGradient(QPointF(x0 + 26.0, y_fila - 1.0), max(95.0, w * 0.58) * pulso)
+                reflejo.setColorAt(0.0, QColor(c_halo.red(), c_halo.green(), c_halo.blue(), 86))
+                reflejo.setColorAt(0.45, QColor(c_halo.red(), c_halo.green(), c_halo.blue(), 32))
+                reflejo.setColorAt(1.0, QColor(c_halo.red(), c_halo.green(), c_halo.blue(), 0))
+                p.fillRect(QRectF(0, 0, w, h), reflejo)
+
+                salto = -2.2 * math.sin(min(1.0, trans / 0.48) * math.pi) if self.motion and trans < 0.48 else 0.0
+                _dibujar_ojos_progreso(p, QPointF(x0 + ojos_w / 2.0, y_fila + salto), color, listo=True)
+
+                p.setPen(QColor("#ecfdf5"))
+                p.drawText(
+                    QRectF(x0 + ojos_w + gap_ojos, 2.0, lbl_w + 4.0, h - 12.0),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    texto_vis,
+                )
+                avance_check = min(1.0, max(0.0, (trans - 0.08) / 0.40)) if self.motion else 1.0
+                _dibujar_check_listo(
+                    p, QPointF(x0 + ojos_w + gap_ojos + lbl_w + gap_chk + chk_d / 2.0, y_fila),
+                    7.0, avance_check,
+                )
+                shimmer = (trans / 0.95) if (self.motion and trans <= 0.95) else -1.0
+                _dibujar_barra_progreso(
+                    p, QRectF(18.0, h - 8.0, max(0.0, w - 36.0), 3.0),
+                    100, color, color_claro, 0.0, shimmer_t=shimmer,
+                )
+                p.restore()
+            elif not self.opened and modo == "trabajando" and w >= 90:
+                p.save()
+                color, color_claro = _colores_trabajo(self._trabajo_categoria)
+                c_halo = QColor(color)
+                expandida = w >= 170
+                y_fila = 14.5
+                pulso_izq = (0.5 - 0.5 * math.cos(self._fase_trabajo * math.tau * 2.0)) if self.motion else 0.0
+
+                if expandida:
+                    etiqueta = self._trabajo_detalle or self.activity_detail or "Trabajando…"
+                    tiene_pct = self._trabajo_progreso >= 0
+                    ojos_w, gap_ojos = 17.0, 9.0
+                    pct_txt = f"{int(round(self._trabajo_progreso_visual))}%" if tiene_pct else ""
+                    if tiene_pct:
+                        fm_pct = QFontMetrics(_fuente_muesca(12, mono=True))
+                        pct_w = float(fm_pct.horizontalAdvance(pct_txt)) + 2.0
+                        gap_pct = 8.0
+                    else:
+                        pct_w, gap_pct = 0.0, 0.0
+
+                    f_lbl = _fuente_muesca(12)
+                    p.setFont(f_lbl)
+                    fm_lbl = p.fontMetrics()
+                    max_lbl = max(24.0, w - 38.0 - ojos_w - gap_ojos - (gap_pct + pct_w if tiene_pct else 0.0))
+                    texto_vis = fm_lbl.elidedText(etiqueta, Qt.TextElideMode.ElideRight, int(max_lbl))
+                    lbl_w = min(max_lbl, float(fm_lbl.horizontalAdvance(texto_vis)) + 1.0)
+                    total_w = ojos_w + gap_ojos + lbl_w + (gap_pct + pct_w if tiene_pct else 0.0)
+                    x0 = (w - total_w) / 2.0
+                    centro_ojos = QPointF(x0 + ojos_w / 2.0, y_fila)
+
+                    # Baño de luz ambiental amplio como en la maqueta
+                    reflejo = QRadialGradient(QPointF(centro_ojos.x() + 14.0, y_fila - 1.0), max(90.0, w * 0.54))
+                    reflejo.setColorAt(0.0, QColor(c_halo.red(), c_halo.green(), c_halo.blue(), 80))
+                    reflejo.setColorAt(0.48, QColor(c_halo.red(), c_halo.green(), c_halo.blue(), 28))
+                    reflejo.setColorAt(1.0, QColor(c_halo.red(), c_halo.green(), c_halo.blue(), 0))
+                    p.fillRect(QRectF(0, 0, w, h), reflejo)
+
+                    _dibujar_ojos_progreso(p, centro_ojos, color, listo=False, pulso_izq=pulso_izq)
+                    p.setFont(f_lbl)
+                    p.setPen(QColor("#f3f4f8"))
+                    p.drawText(
+                        QRectF(x0 + ojos_w + gap_ojos, 2.0, lbl_w + 4.0, h - 12.0),
+                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                        texto_vis,
+                    )
+                    if tiene_pct:
+                        p.setFont(_fuente_muesca(12, mono=True))
+                        p.setPen(QColor(color_claro))
+                        p.drawText(
+                            QRectF(x0 + ojos_w + gap_ojos + lbl_w + gap_pct, 2.0, pct_w + 4.0, h - 12.0),
+                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                            pct_txt,
+                        )
+                else:
+                    centro_ojos = QPointF(w / 2.0, y_fila)
+                    reflejo = QRadialGradient(QPointF(w / 2.0, y_fila), max(64.0, w * 0.58))
+                    reflejo.setColorAt(0.0, QColor(c_halo.red(), c_halo.green(), c_halo.blue(), 82))
+                    reflejo.setColorAt(0.50, QColor(c_halo.red(), c_halo.green(), c_halo.blue(), 30))
+                    reflejo.setColorAt(1.0, QColor(c_halo.red(), c_halo.green(), c_halo.blue(), 0))
+                    p.fillRect(QRectF(0, 0, w, h), reflejo)
+                    _dibujar_ojos_progreso(p, centro_ojos, color, listo=False, pulso_izq=pulso_izq)
+
+                valor_barra = self._trabajo_progreso_visual if self._trabajo_progreso >= 0 else -1
+                _dibujar_barra_progreso(
+                    p, QRectF(18.0, h - 8.0, max(0.0, w - 36.0), 3.0),
+                    valor_barra, color, color_claro, self._fase_trabajo if self.motion else 0.35,
+                )
+                p.restore()
+            elif not self.opened and modo == "confirmacion" and w >= 250 and self._confirmacion_rapida is not None:
                 p.save()
                 brillo = QLinearGradient(0, 0, w, 0)
                 brillo.setColorAt(0.0, QColor(230, 159, 69, 44))
@@ -1394,6 +1751,7 @@ class Island(QWidget):
                      self._compas_ojos(), self.level,
                      self.reaccion if self.motion else None, halo_azul=not self.opened)
                 if hint:
+                    p.setFont(_fuente_muesca(11))
                     p.setPen(QColor("#ececf2"))
                     p.drawText(QRectF(50, 0, w - 64, h), Qt.AlignmentFlag.AlignVCenter,
                                p.fontMetrics().elidedText(self.notice, Qt.TextElideMode.ElideRight, round(w - 64)))
@@ -1595,9 +1953,26 @@ class Island(QWidget):
         else:
             super().mouseReleaseEvent(event)
 
+    def enterEvent(self, event):
+        self._timer_salida_hover.stop()
+        if not self.opened and not self._hover_muesca:
+            self._hover_muesca = True
+            if self._modo_muesca() == "trabajando":
+                self._sincronizar_muesca_plegada()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hover_muesca:
+            if not self.opened and self._modo_muesca() == "trabajando":
+                self._timer_salida_hover.start(260)
+            else:
+                self._hover_muesca = False
+        super().leaveEvent(event)
+
     def showEvent(self, event):
         super().showEvent(event)
         self._actualizar_ritmo_musica()
+        self._actualizar_ritmo_trabajo()
         if self.motion and self.target_level:
             self._ultimo_audio = time.monotonic()
             self.dance.start()
@@ -1605,6 +1980,7 @@ class Island(QWidget):
     def hideEvent(self, event):
         self.dance.stop()
         self.ritmo_musica.stop()
+        self._ritmo_trabajo.stop()
         self.parpadeo.stop()
         self.blink = 0.
         en_movimiento = self._arrastrando or self.animation.state() == QVariantAnimation.State.Running
@@ -1620,6 +1996,7 @@ class Island(QWidget):
 
     def _actividad_en_curso(self):
         return (self.state in (2, 3) or self.activity_summary in ("Trabajando", "En cola")
+                or self._trabajo_activo or self._trabajo_listo
                 or self.notice or self.playing or (self.spotify_track and self.spotify_track.playing)
                 or self.target_level > 0 or self.level > .01)
 
@@ -1738,14 +2115,149 @@ class Island(QWidget):
 
     def start_task(self):
         self.state = STATES.index("Trabajando")
+        self.set_trabajo_progreso(-1, "Preparando encargo…", "agente")
         self.refresh()
         self.expand(False)
         self.task_demo.start(2200)
 
     def finish_task(self):
         self.state = STATES.index("Listo")
+        self.set_trabajo_progreso(100, "Encargo completado", "listo")
         self.notify("Encargo completado")
         self.refresh()
+
+    def _sincronizar_tooltip_muesca(self):
+        if self._trabajo_activo or self._trabajo_listo:
+            if self.toolTip():
+                self.setToolTip("")
+        elif not self.toolTip():
+            self.setToolTip("Kalix · clic para abrir · arrastra para mover")
+
+    def _actualizar_ritmo_trabajo(self):
+        self._sincronizar_tooltip_muesca()
+        activo = self.motion and self.isVisible() and (self._trabajo_activo or self._trabajo_listo)
+        if activo and not self._ritmo_trabajo.isActive():
+            self._ritmo_trabajo.start()
+        elif not activo and self._ritmo_trabajo.isActive():
+            self._ritmo_trabajo.stop()
+
+    def _sincronizar_tarjeta_progreso(self):
+        tarjeta = self.cards.get("Actividad")
+        if tarjeta is None:
+            return
+        activo = self._trabajo_activo or self._trabajo_listo
+        if not activo:
+            tarjeta.set_progreso(False)
+            return
+        cat = "listo" if self._trabajo_listo else (self._trabajo_categoria or "agente")
+        color, color_claro = _colores_trabajo(cat)
+        valor = 100 if self._trabajo_listo else (
+            self._trabajo_progreso_visual if self._trabajo_progreso >= 0 else -1
+        )
+        tarjeta.set_progreso(True, valor, color, color_claro, self._fase_trabajo if self.motion else 0.35)
+
+    def _tick_trabajo(self):
+        if not (self._trabajo_activo or self._trabajo_listo):
+            self._ritmo_trabajo.stop()
+            return
+        self._fase_trabajo = (self._fase_trabajo + 0.019) % 1.0
+        if self._trabajo_activo and self._trabajo_progreso >= 0:
+            objetivo = float(self._trabajo_progreso)
+            self._trabajo_progreso_visual += (objetivo - self._trabajo_progreso_visual) * 0.24
+            if abs(objetivo - self._trabajo_progreso_visual) < 0.2:
+                self._trabajo_progreso_visual = objetivo
+        elif self._trabajo_listo:
+            self._trabajo_progreso_visual = 100.0
+        self._sincronizar_tarjeta_progreso()
+        if not self.opened:
+            self.update()
+
+    def _finalizar_asomo_trabajo(self):
+        if self._trabajo_asomado:
+            self._trabajo_asomado = False
+            self._sincronizar_muesca_plegada()
+            self.update()
+
+    def _finalizar_hover_muesca(self):
+        if self._hover_muesca:
+            self._hover_muesca = False
+            self._sincronizar_muesca_plegada()
+            self.update()
+
+    def _finalizar_trabajo_listo(self):
+        if self._trabajo_listo:
+            self._trabajo_listo = False
+            if not self._trabajo_activo:
+                self._trabajo_categoria = ""
+                self._trabajo_detalle = ""
+            self._actualizar_ritmo_trabajo()
+            self._sincronizar_tarjeta_progreso()
+            self._sincronizar_muesca_plegada()
+            self.update()
+
+    def set_trabajo_progreso(self, porcentaje, detalle="", categoria=""):
+        """Actualiza la barra híbrida de progreso (inicio A -> compacta B <-> hover A -> Listo)."""
+        valor = int(porcentaje)
+        etiqueta = (detalle or "").strip()
+        cat = (categoria or "").strip().lower()
+
+        if valor <= -2:
+            self._timer_asomar_trabajo.stop()
+            self._timer_trabajo_listo.stop()
+            self._trabajo_activo = False
+            self._trabajo_listo = False
+            self._trabajo_asomado = False
+            self._trabajo_progreso = -1
+            self._trabajo_progreso_visual = 0.0
+            self._trabajo_detalle = ""
+            self._trabajo_categoria = ""
+            self._actualizar_ritmo_trabajo()
+            self._sincronizar_tarjeta_progreso()
+            self._sincronizar_muesca_plegada()
+            self.update()
+            return
+
+        if cat == "listo":
+            self._timer_asomar_trabajo.stop()
+            self._trabajo_activo = False
+            self._trabajo_asomado = False
+            self._trabajo_listo = True
+            self._trabajo_listo_desde = time.monotonic()
+            self._trabajo_progreso = 100
+            self._trabajo_progreso_visual = 100.0
+            self._trabajo_categoria = "listo"
+            self._trabajo_detalle = etiqueta or "Tarea completada"
+            self.interrumpir_reposo()
+            self._timer_trabajo_listo.start(2300)
+            self._actualizar_ritmo_trabajo()
+            self._sincronizar_tarjeta_progreso()
+            self._sincronizar_muesca_plegada()
+            self.update()
+            return
+
+        recien_empezado = not self._trabajo_activo
+        self._timer_trabajo_listo.stop()
+        self._trabajo_listo = False
+        self._trabajo_activo = True
+        self._trabajo_progreso = max(-1, min(100, valor))
+        if self._trabajo_progreso >= 0 and (recien_empezado or not self.motion):
+            self._trabajo_progreso_visual = float(self._trabajo_progreso)
+        if etiqueta:
+            self._trabajo_detalle = etiqueta
+        if cat:
+            self._trabajo_categoria = cat
+        elif not self._trabajo_categoria:
+            self._trabajo_categoria = "agente"
+        self.interrumpir_reposo()
+
+        if recien_empezado:
+            self._trabajo_asomado = True
+            self._timer_asomar_trabajo.start(2200)
+
+        self._actualizar_ritmo_trabajo()
+        self._sincronizar_tarjeta_progreso()
+        self._sincronizar_muesca_plegada()
+        self.update()
 
     def change_track(self, step):
         if self.spotify_track:
@@ -1790,6 +2302,7 @@ class Island(QWidget):
                      duration=duration, previous=True, toggle=True, next=True), "Spotify · Demo"
 
     def receive_activity(self, voice, running, queued, last, notice=None):
+        estaba_trabajando = self._trabajo_activo
         summary, detail = last or ("En reposo", "Esperando una orden")
         if queued:
             summary, detail = "En cola", queued[0]
@@ -1811,6 +2324,29 @@ class Island(QWidget):
         detail = " ".join(detail.split())
         self.activity_summary = summary
         self.activity_detail = detail if len(detail) <= 120 else detail[:117] + "…"
+
+        # Sincronizar barra híbrida cuando la actividad cambia desde cola/voz.
+        en_trabajo = bool(running or queued or voice in ("pensando", "trabajando"))
+        if en_trabajo:
+            if queued and not running:
+                cat = "cola"
+            elif queued and self._trabajo_categoria not in ("agente", "descarga"):
+                cat = "cola"
+            elif voice == "pensando" and self._trabajo_categoria not in ("agente", "descarga"):
+                cat = "pensando"
+            else:
+                cat = self._trabajo_categoria or "agente"
+            etiqueta = self._trabajo_detalle or (
+                running[0] if running else (queued[0] if queued else self.activity_detail)
+            )
+            prog = self._trabajo_progreso if (estaba_trabajando and self._trabajo_progreso >= 0) else -1
+            self.set_trabajo_progreso(prog, etiqueta, cat)
+        elif estaba_trabajando:
+            if notice == "Listo":
+                self.set_trabajo_progreso(100, "Tarea completada", "listo")
+            else:
+                self.set_trabajo_progreso(-2, "", "")
+
         if notice:
             self.notify(notice)
         self.refresh()
@@ -1950,6 +2486,14 @@ class Island(QWidget):
                 self.notify("Sesión de enfoque terminada")
         if self.notice and (self.quiet or now >= self.notice_until):
             self.notice = ""
+            if self._trabajo_listo:
+                self._timer_trabajo_listo.stop()
+                self._trabajo_listo = False
+                if not self._trabajo_activo:
+                    self._trabajo_categoria = ""
+                    self._trabajo_detalle = ""
+                self._actualizar_ritmo_trabajo()
+                self._sincronizar_tarjeta_progreso()
             if not self.opened:
                 self.expand(False)
         clock = self.notice or QTime.currentTime().toString("HH:mm")
@@ -1973,8 +2517,18 @@ class Island(QWidget):
         self.music_player.display(song, self.album, self.album_tint, player_source)
         mail = "1 sin leer" if self.mail_unread else "Al día"
         game = "Activo" if self.quiet else "Inactivo"
+        if self._trabajo_listo or self.activity_summary == "Listo":
+            acento_actividad = "#4fd18b"
+        elif self.activity_summary == "En cola" or self._trabajo_categoria == "cola":
+            acento_actividad = "#9e8cff"
+        elif self._trabajo_activo:
+            acento_actividad = _colores_trabajo(self._trabajo_categoria)[0]
+        elif self.activity_summary == "Trabajando":
+            acento_actividad = "#e69f45"
+        else:
+            acento_actividad = "#5eb6ff"
         entries = {
-            "Actividad": (STATES[self.state], "Asistente Kalix", "#5eb6ff", "#172f4a"),
+            "Actividad": (STATES[self.state], "Asistente Kalix", acento_actividad, "#172f4a"),
             "Enfoque": (timer, "En curso" if self.deadline else "Concentración", "#8e7ce6", "#362541"),
             "Bandeja": (mail, "Correo de ejemplo", "#68a4df", "#243745"),
             "Copiados": ("3 textos", "Historial de ejemplo", "#9d94bb", "#353044"),
@@ -1987,15 +2541,13 @@ class Island(QWidget):
             del entries["Volumen"]
             leyenda = {"auto": "Detección automática", "manual": "Silencio manual", "off": "Avisos habilitados"}
             entries["Modo juego"] = (game, leyenda[self.modo_juego], "#8e7ce6" if self.quiet else "#8d98b6", "#292e40")
-            acento = "#e69f45" if self.activity_summary in ("Trabajando", "En cola") else (
-                "#4fd18b" if self.activity_summary == "Listo" else "#5eb6ff"
-            )
-            entries["Actividad"] = (self.activity_summary, self.activity_detail, acento, "#172f4a")
+            entries["Actividad"] = (self.activity_summary, self.activity_detail, acento_actividad, "#172f4a")
             cpu, ram = self.metrics or ("—", "—")
             entries["Equipo"] = (f"{cpu} % CPU", f"{ram} % de memoria", "#68b5c4", "#24373d")
         for key, values in entries.items():
             if key in self.cards:
                 self.cards[key].content(*values)
+        self._sincronizar_tarjeta_progreso()
         if hasattr(self, "cabecera_ojos"):
             self.cabecera_ojos.update()
         self._sincronizar_muesca_plegada()

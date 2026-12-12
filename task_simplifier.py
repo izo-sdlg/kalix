@@ -1,7 +1,7 @@
 """
-KALIX - Simplificación Inteligente de Tareas (FASE 5.3)
-=======================================================
-Herramienta de accesibilidad cognitiva.
+KALIX - Simplificación Inteligente de Tareas
+============================================
+Herramienta de accesibilidad cognitiva que divide tareas en pasos guiados.
 
 Una instrucción como "tengo que preparar la declaración de impuestos" es
 abrumadora: no se sabe por dónde empezar. Este módulo la parte en pasos
@@ -105,11 +105,6 @@ class TaskSimplifier:
         try:
             respuesta = self.brain.generate(prompt=prompt)
         except Exception as e:
-            # FASE 8.2: el router lanza ErrorLLM con el motivo concreto (sin
-            # clave, sin red, cuota agotada), así que el mensaje ya explica
-            # qué pasó. Antes había además que mirar si el texto empezaba
-            # por "[Error", porque los fallos llegaban disfrazados de
-            # respuesta.
             return False, f"No pude procesar la tarea: {e}"
 
         if not respuesta:

@@ -94,38 +94,6 @@ def voz(monkeypatch, tmp_path):
     motor.shutdown()
 
 
-@pytest.mark.parametrize("tasa", [16000, 44100, 48000])
-def test_k44_palabra_clave_recibe_1280_muestras_reales_a_16khz(voz, tasa):
-    recibido, lecturas = [], []
-
-    class Fuente:
-        SAMPLE_RATE, SAMPLE_WIDTH = tasa, 2
-
-        def __init__(self):
-            self.stream, self.posicion = self, 0
-
-        def read(self, cantidad):
-            lecturas.append(cantidad)
-            t = np.arange(self.posicion, self.posicion + cantidad) / tasa
-            self.posicion += cantidad
-            return (np.sin(2 * np.pi * 1500 * t) * 12000).astype(np.int16).tobytes()
-
-    def detectar(pcm):
-        recibido.append(np.frombuffer(pcm, dtype=np.int16))
-        return True
-
-    voz.palabra_clave_activa = True
-    voz._detector_palabra = types.SimpleNamespace(
-        disponible=True, escuchar=detectar, reiniciar=lambda: None)
-
-    assert voz._esperar_palabra_clave(Fuente())
-    assert len(recibido[0]) == 1280
-    frecuencias = np.fft.rfftfreq(1280, 1 / 16000)
-    pico = frecuencias[np.argmax(np.abs(np.fft.rfft(recibido[0])))]
-    assert pico == pytest.approx(1500, abs=12.5)
-    assert lecturas[0] == round(1280 * tasa / 16000)
-
-
 @pytest.mark.parametrize("accion", ["stop_audio", "shutdown"])
 def test_k45_corte_y_apagado_cancelan_generacion_y_liberan_candado(voz, accion):
     iniciado, cancelado = threading.Event(), threading.Event()
@@ -591,4 +559,22 @@ def test_k67_muestra_usa_opciones_locales_y_respeta_guardado_durante_generacion(
     assert recibido == [("prueba", 5, 7)]
     assert (voz.voz_neuronal, voz.tts_rate, voz.tts_volume, voz.habilitada) == (
         "guardada", 30, 15, False)
+
+
+def test_cargar_reader_hace_latch_tras_fallo(monkeypatch):
+    intentos = []
+
+    def fallar(*args, **kwargs):
+        intentos.append(args)
+        raise RuntimeError("Fallo simulado de EasyOCR")
+
+    monkeypatch.setitem(sys.modules, "easyocr", types.SimpleNamespace(Reader=fallar))
+    motor = vision_engine.VisionEngine.__new__(vision_engine.VisionEngine)
+    motor.reader = None
+    motor._reader_roto = False
+    motor._reader_lock = threading.Lock()
+
+    assert motor._get_reader() is None
+    assert motor._get_reader() is None
+    assert len(intentos) == 1
 

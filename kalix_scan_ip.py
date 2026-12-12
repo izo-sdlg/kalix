@@ -1,6 +1,6 @@
 """
-KALIX - Radar de Red y Análisis de Exposición (FASE 7.3)
-========================================================
+KALIX - Radar de Red y Análisis de Exposición
+=============================================
 Escaneo de la red local propia y evaluación de riesgo de los puertos
 abiertos en este equipo.
 
@@ -71,11 +71,9 @@ class NetworkScanner(QThread):
 
     def get_local_ip(self):
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("8.8.8.8", 80))
-            ip = s.getsockname()[0]
-            s.close()
-            return ip
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("8.8.8.8", 80))
+                return s.getsockname()[0]
         except Exception:
             return "Desconectado"
 
@@ -86,20 +84,24 @@ class NetworkScanner(QThread):
                 ['netsh', 'wlan', 'show', 'interfaces'],
                 capture_output=True, text=True,
                 encoding="oem", errors="replace",
+                timeout=5,
                 creationflags=subprocess.CREATE_NO_WINDOW
             )
             salida = result.stdout or ""
 
-            conectado = (
-                ("State" in salida and "connected" in salida)
-                or ("Estado" in salida and "conectado" in salida)
-            )
-            if conectado:
-                for line in salida.split('\n'):
-                    if "SSID" in line and "BSSID" not in line:
-                        nombre_red = line.split(":", 1)[1].strip()
-                        if nombre_red:
-                            return f"Wi-Fi: {nombre_red}"
+            conectado = False
+            for line in salida.splitlines():
+                if ":" not in line:
+                    continue
+                clave, valor = line.split(":", 1)
+                clave_l = clave.strip().lower()
+                valor_s = valor.strip()
+                if clave_l in ("name", "nombre"):
+                    conectado = False
+                elif clave_l in ("state", "estado"):
+                    conectado = valor_s.lower() in ("connected", "conectado")
+                elif conectado and clave_l == "ssid" and valor_s:
+                    return f"Wi-Fi: {valor_s}"
 
             return "Ethernet (Cable)"
         except Exception:
@@ -113,6 +115,7 @@ class NetworkScanner(QThread):
                 ['arp', '-a'],
                 capture_output=True, text=True,
                 encoding="oem", errors="replace",
+                timeout=5,
                 creationflags=subprocess.CREATE_NO_WINDOW
             )
             for line in (result.stdout or "").split('\n'):
@@ -204,9 +207,12 @@ class SecurityAuditor:
     def _es_red_local(self, host):
         """Solo permitimos auditar localhost y direcciones de red privada."""
         try:
-            if host in ("localhost", "127.0.0.1"):
+            if host in ("localhost", "127.0.0.1", "::1"):
                 return True
-            direccion = ipaddress.ip_address(socket.gethostbyname(host))
+            try:
+                direccion = ipaddress.ip_address(host)
+            except ValueError:
+                direccion = ipaddress.ip_address(socket.gethostbyname(host))
             return direccion.is_private or direccion.is_loopback
         except Exception:
             return False
@@ -255,9 +261,10 @@ class SecurityAuditor:
         self.ultimo_reporte = reporte
         return reporte
 
-    def reporte_legible(self, host="127.0.0.1"):
+    def reporte_legible(self, host="127.0.0.1", reporte=None):
         """Versión narrada del análisis, para leer en la consola o en voz alta."""
-        reporte = self.analizar_exposicion(host)
+        if reporte is None:
+            reporte = self.analizar_exposicion(host)
 
         if "error" in reporte:
             return reporte["error"]
@@ -296,9 +303,10 @@ class SecurityAuditor:
 
         return "\n".join(lineas)
 
-    def resumen_hablado(self, host="127.0.0.1"):
+    def resumen_hablado(self, host="127.0.0.1", reporte=None):
         """Versión corta y sin símbolos, apta para dictar por voz."""
-        reporte = self.analizar_exposicion(host)
+        if reporte is None:
+            reporte = self.analizar_exposicion(host)
         if "error" in reporte:
             return reporte["error"]
 
@@ -317,6 +325,14 @@ class SecurityAuditor:
 
         return " ".join(partes)
 
+    def auditar_y_formatear(self, host="127.0.0.1"):
+        """Realiza un único escaneo y devuelve (reporte_legible, resumen_hablado)."""
+        reporte = self.analizar_exposicion(host)
+        return (
+            self.reporte_legible(host, reporte=reporte),
+            self.resumen_hablado(host, reporte=reporte),
+        )
+
     # ------------------------------------------------------
     # Descubrimiento de equipos en la LAN
     # ------------------------------------------------------
@@ -328,10 +344,9 @@ class SecurityAuditor:
         """
         if base_ip is None:
             try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                s.connect(("8.8.8.8", 80))
-                base_ip = s.getsockname()[0]
-                s.close()
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.connect(("8.8.8.8", 80))
+                    base_ip = s.getsockname()[0]
             except Exception:
                 return []
 

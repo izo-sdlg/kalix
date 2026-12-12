@@ -1,136 +1,16 @@
-"""Control local de Kalix mediante secuencias de aplausos."""
-from array import array
-from collections import deque
-from contextlib import ExitStack, contextmanager
+"""Control local de Kalix mediante eventos de Windows y atajo global Ctrl+Shift+Alt+K."""
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 from functools import cache
 from hashlib import sha256
-import json
-import math
 import os
 from pathlib import Path
 import subprocess
 import sys
-from time import monotonic
+from time import monotonic, sleep
 
 from kalix_paths import data_root
-
-
-class DetectorAplausos:
-    """Identifica impulsos breves y espera una pausa antes de contar la serie."""
-
-    PAUSA_SECUENCIA = .72
-    PAUSA_APAGADO = .28
-
-    def __init__(self):
-        self.ruido = 120.
-        self.armado = True
-        self.ultimo = float("-inf")
-        self.cantidad = 0
-        self.pico_anterior = 0
-        self.ganancia_eco = .13
-        self.salida_reciente_hasta = 0.
-        self.serie_con_musica = False
-        self.serie_con_acento = False
-
-    def avanzar(self, muestras, instante, *, salida=(0, 0.)):
-        pico, rms = niveles(muestras)
-        accion = None
-        intervalo = instante - self.ultimo
-        pausa = self.PAUSA_APAGADO if self.cantidad == 3 else self.PAUSA_SECUENCIA
-        if self.cantidad and intervalo > pausa:
-            if not self.serie_con_musica or self.serie_con_acento:
-                accion = {2: "abrir", 3: "apagar"}.get(self.cantidad)
-            self.cantidad = 0
-            self.serie_con_musica = False
-            self.serie_con_acento = False
-        pico_salida, rms_salida = salida
-        hay_salida = rms_salida >= 35
-        if hay_salida:
-            self.salida_reciente_hasta = instante + .45
-        eco_pico = self.ganancia_eco * pico_salida if hay_salida else 0.
-        eco_rms = self.ganancia_eco * rms_salida if hay_salida else 0.
-        if rms < max(460., 2 * self.ruido, 1.6 * eco_rms):
-            self.armado = True
-        # Un golpe fuerte puede saturar la entrada y perder su relación pico/RMS.
-        ataque_saturado = pico >= 30_000 and pico >= 4 * self.pico_anterior
-        minimo, margen_ruido, margen_eco = (1150., 3.7, 2.) if hay_salida else (1500., 8., 0.)
-        es_impulso = (pico >= max(minimo, margen_ruido * self.ruido, margen_eco * eco_pico)
-                      and (pico >= 2.6 * rms or ataque_saturado))
-        self.pico_anterior = pico
-        if self.armado and intervalo >= .12 and es_impulso:
-            self.armado = False
-            self.ultimo = instante
-            self.cantidad += 1
-            # Con música, una serie puede incluir golpes suaves, pero debe
-            # contener al menos un golpe bien separado del eco estimado.
-            self.serie_con_musica |= instante < self.salida_reciente_hasta
-            self.serie_con_acento |= pico >= max(5000., 4.2 * eco_pico)
-        elif self.armado:
-            self.ruido = .96 * self.ruido + .04 * rms
-            if hay_salida and not ataque_saturado:
-                ganancia = min(12., rms / rms_salida)
-                self.ganancia_eco = .96 * self.ganancia_eco + .04 * ganancia
-        return accion
-
-
-def niveles(muestras):
-    if not muestras:
-        return 0, 0.
-    return max(map(abs, muestras)), math.sqrt(sum(m * m for m in muestras) / len(muestras))
-
-
-class RastroSalida:
-    """Conserva niveles recientes para comparar la salida con el micrófono."""
-
-    VENTANA = .20
-
-    def __init__(self):
-        self.bloques = deque(maxlen=96)
-
-    def registrar(self, muestras, instante):
-        pico, rms = niveles(muestras)
-        self.bloques.append((instante, pico, rms))
-
-    def recien_reproducido(self, instante):
-        limite = instante - self.VENTANA
-        recientes = [(pico, rms) for tiempo, pico, rms in tuple(self.bloques)
-                     if limite <= tiempo <= instante]
-        return max(recientes, key=lambda nivel: nivel[1], default=(0, 0.))
-
-
-@contextmanager
-def referencia_salida():
-    rastro = RastroSalida()
-    with ExitStack() as recursos:
-        try:
-            import pyaudiowpatch as loopback
-            audio = recursos.enter_context(loopback.PyAudio())
-            dispositivos = list(audio.get_loopback_device_info_generator())
-        except (ImportError, OSError):
-            dispositivos = []
-
-        def recibir_salida(datos, _frames, _tiempos, _estado):
-            if datos:
-                rastro.registrar(array("h", datos), monotonic())
-            return None, loopback.paContinue
-
-        flujos = 0
-        for equipo in dispositivos:
-            tasa = round(equipo["defaultSampleRate"])
-            try:
-                recursos.enter_context(audio.open(
-                    format=loopback.paInt16, channels=equipo["maxInputChannels"],
-                    rate=tasa, frames_per_buffer=tasa // 50, input=True,
-                    input_device_index=equipo["index"], stream_callback=recibir_salida,
-                ))
-                flujos += 1
-            except OSError:
-                continue
-        if flujos:
-            recursos.enter_context(recibir("referencia-aplausos"))
-        yield rastro
 
 
 @cache
@@ -159,6 +39,8 @@ def _nombre_evento(canal):
 
 
 class EventoAplausos:
+    """Envoltorio de evento nativo de Windows para coordinar arranque, animación y cierre."""
+
     def __init__(self, handle, nuevo):
         self.handle = handle
         self.nuevo = nuevo
@@ -192,19 +74,20 @@ def _comunicar(canal, *, enviar=False):
         api.CloseHandle(handle)
 
 
-def detector_activo():
-    return _comunicar("detener")
+def atajo_activo():
+    return _comunicar("detener-atajo")
 
 
-def microfono_activo():
-    return _comunicar("escuchando")
-
-
-def comando(*argumentos):
+def comando(*argumentos, sin_consola=False):
     if getattr(sys, "frozen", False):
         return [sys.executable, *argumentos]
+    ejecutable = Path(sys.executable)
+    if sin_consola and sys.platform == "win32":
+        pythonw = ejecutable.with_name("pythonw.exe")
+        if pythonw.is_file():
+            ejecutable = pythonw
     entrada = Path(__file__).resolve().with_name("kalix_arranque.py")
-    return [sys.executable, str(entrada), *argumentos]
+    return [str(ejecutable), str(entrada), *argumentos]
 
 
 def lanzar(*argumentos):
@@ -219,103 +102,179 @@ def lanzar(*argumentos):
     )
 
 
-def configurar_detector(activar):
-    """Guarda el arranque del detector para la sesión de Windows del usuario."""
+def limpiar_aplausos_legados():
+    """Detiene cualquier proceso antiguo de aplausos y borra su entrada de inicio en Windows."""
+    _comunicar("detener", enviar=True)
+    if sys.platform != "win32":
+        return
+    try:
+        import winreg
+
+        clave = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        nombre = "Kalix_Aplausos_" + _identidad()
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, clave, access=winreg.KEY_SET_VALUE) as registro:
+            try:
+                winreg.DeleteValue(registro, nombre)
+            except FileNotFoundError:
+                pass
+    except OSError:
+        pass
+
+
+class AccionesAtajo:
+    """Alterna Kalix con un solo atajo: abre con animación o cierra con animación."""
+
+    COOLDOWN = 1.2
+
+    def __init__(self, reloj=monotonic):
+        self.proceso = None
+        self._reloj = reloj
+        self._ultimo = float("-inf")
+
+    def alternar(self):
+        ahora = self._reloj()
+        if ahora - self._ultimo < self.COOLDOWN:
+            return "ignorado"
+        self._ultimo = ahora
+
+        if _comunicar("apagar", enviar=True):
+            return "apagar"
+        if self.proceso is not None and self.proceso.poll() is None:
+            return "iniciando"
+        self.proceso = lanzar("--mostrar")
+        return "abrir"
+
+
+def alternar_kalix():
+    """
+    Acción única para scripts o accesos directos (p. ej. Ctrl+Shift+Alt+K):
+    si Kalix está abierto, lanza la animación de cierre y lo apaga por completo;
+    si está cerrado, lo abre con su animación de entrada.
+    """
+    if sys.platform == "win32":
+        with recibir("alternar-lock") as candado:
+            if not candado.nuevo:
+                return "ignorado"
+            if _comunicar("apagar", enviar=True):
+                return "apagar"
+            proceso = lanzar("--mostrar")
+            if isinstance(proceso, subprocess.Popen):
+                limite = monotonic() + 3.0
+                while monotonic() < limite:
+                    if _comunicar("apagar") or proceso.poll() is not None:
+                        break
+                    sleep(0.05)
+            return "abrir"
+    if _comunicar("apagar", enviar=True):
+        return "apagar"
+    lanzar("--mostrar")
+    return "abrir"
+
+
+def configurar_atajo(activar):
+    """Activa o desactiva el escuchador global en segundo plano para Ctrl+Shift+Alt+K."""
     import winreg
 
+    limpiar_aplausos_legados()
     clave = r"Software\Microsoft\Windows\CurrentVersion\Run"
-    nombre = "Kalix_Aplausos_" + _identidad()
+    nombre = "Kalix_Atajo_" + _identidad()
     with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, clave, access=winreg.KEY_SET_VALUE) as registro:
         if activar:
-            winreg.SetValueEx(registro, nombre, 0, winreg.REG_SZ, subprocess.list2cmdline(comando("--aplausos")))
-            if not detector_activo():
+            winreg.SetValueEx(
+                registro, nombre, 0, winreg.REG_SZ,
+                subprocess.list2cmdline(comando("--atajo", sin_consola=True)),
+            )
+            if not atajo_activo():
                 try:
-                    lanzar("--aplausos")
+                    proceso = lanzar("--atajo")
+                    if isinstance(proceso, subprocess.Popen):
+                        limite = monotonic() + 2.5
+                        while monotonic() < limite:
+                            if atajo_activo() and proceso.poll() is None:
+                                break
+                            codigo = proceso.poll()
+                            if codigo is not None:
+                                if codigo == 2:
+                                    raise OSError("Ctrl+Shift+Alt+K ya está en uso por otra aplicación.")
+                                raise OSError(f"El servicio de atajo terminó inesperadamente (código {codigo}).")
+                            sleep(0.05)
+                        else:
+                            if not atajo_activo():
+                                raise OSError("El servicio de atajo no respondió a tiempo.")
                 except OSError:
-                    winreg.DeleteValue(registro, nombre)
+                    try:
+                        winreg.DeleteValue(registro, nombre)
+                    except FileNotFoundError:
+                        pass
                     raise
         else:
             try:
                 winreg.DeleteValue(registro, nombre)
             except FileNotFoundError:
                 pass
-            _comunicar("detener", enviar=True)
+            _comunicar("detener-atajo", enviar=True)
 
 
-class AccionesAplausos:
-    def __init__(self):
-        self.proceso = None
+def escuchar_atajo():
+    """
+    Escucha globalmente Ctrl+Shift+Alt+K en Windows usando RegisterHotKey nativo
+    (0% CPU, sin micrófono) y alterna Kalix con sus animaciones de entrada/salida.
+    """
+    if sys.platform != "win32":
+        return 1
 
-    def aplicar(self, accion):
-        if accion == "apagar":
-            _comunicar("apagar", enviar=True)
-        elif accion == "abrir" and not _comunicar("mostrar", enviar=True):
-            if self.proceso is None or self.proceso.poll() is not None:
-                self.proceso = lanzar("--mostrar")
+    MOD_ALT = 0x0001
+    MOD_CONTROL = 0x0002
+    MOD_SHIFT = 0x0004
+    MOD_NOREPEAT = 0x4000
+    VK_K = 0x4B
+    WM_HOTKEY = 0x0312
+    PM_REMOVE = 0x0001
+    QS_ALLINPUT = 0x04FF
+    WAIT_OBJECT_0 = 0x00000000
+    WAIT_FAILED = 0xFFFFFFFF
+    INFINITE = 0xFFFFFFFF
+    HOTKEY_ID = 1
 
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+    user32.RegisterHotKey.restype = wintypes.BOOL
+    user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.UnregisterHotKey.restype = wintypes.BOOL
+    user32.PeekMessageW.argtypes = [
+        ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT
+    ]
+    user32.PeekMessageW.restype = wintypes.BOOL
+    user32.MsgWaitForMultipleObjects.argtypes = [
+        wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), wintypes.BOOL, wintypes.DWORD, wintypes.DWORD
+    ]
+    user32.MsgWaitForMultipleObjects.restype = wintypes.DWORD
 
-def _microfono_elegido():
+    if atajo_activo():
+        return 0
+    registrado = bool(user32.RegisterHotKey(
+        None, HOTKEY_ID, MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT, VK_K
+    ))
+    if not registrado:
+        return 2
     try:
-        with (data_root() / "kalix_config.json").open(encoding="utf-8-sig") as archivo:
-            indice = int(json.load(archivo)["Voice"]["mic_index"])
-        return indice if indice >= 0 else None
-    except (OSError, KeyError, ValueError, TypeError):
-        return None
-
-
-def _abrir_microfono(audio, formato):
-    indice = _microfono_elegido()
-    if indice is not None:
-        try:
-            elegido = audio.get_device_info_by_index(indice)
-            if elegido["maxInputChannels"] > 0:
-                return _flujo(audio, formato, elegido)
-        except (OSError, ValueError):
-            pass
-    return _flujo(audio, formato, audio.get_default_input_device_info())
-
-
-def _flujo(audio, formato, dispositivo):
-    tasa = round(dispositivo["defaultSampleRate"])
-    bloque = tasa // 50
-    flujo = audio.open(
-        format=formato, channels=1, rate=tasa, input=True,
-        input_device_index=dispositivo["index"], frames_per_buffer=bloque)
-    return flujo, bloque, tasa
-
-
-def escuchar_aplausos():
-    import pyaudio
-
-    with recibir("detener") as detener:
-        if not detener.nuevo:
-            return 0
-        acciones = AccionesAplausos()
-        while not detener.esperar():
-            audio = None
-            try:
-                audio = pyaudio.PyAudio()
-                flujo, bloque, tasa = _abrir_microfono(audio, pyaudio.paInt16)
-                try:
-                    detector = DetectorAplausos()
-                    instante = 0.
-                    with referencia_salida() as salida, recibir("escuchando"):
-                        while not detener.esperar():
-                            datos = flujo.read(bloque, exception_on_overflow=False)
-                            instante += bloque / tasa
-                            accion = detector.avanzar(
-                                array("h", datos), instante,
-                                salida=salida.recien_reproducido(monotonic()),
-                            )
-                            if accion:
-                                acciones.aplicar(accion)
-                        return 0
-                finally:
-                    flujo.close()
-            except OSError:
-                if detener.esperar(2000):
+        with recibir("detener-atajo") as detener:
+            if not detener.nuevo:
+                return 0
+            acciones = AccionesAtajo()
+            manejadores = (wintypes.HANDLE * 1)(detener.handle)
+            msg = wintypes.MSG()
+            while True:
+                resultado = user32.MsgWaitForMultipleObjects(
+                    1, manejadores, False, INFINITE, QS_ALLINPUT
+                )
+                if resultado == WAIT_OBJECT_0:
                     return 0
-            finally:
-                if audio is not None:
-                    audio.terminate()
+                if resultado == WAIT_FAILED:
+                    return 3
+                while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
+                    if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
+                        acciones.alternar()
+    finally:
+        user32.UnregisterHotKey(None, HOTKEY_ID)
     return 0

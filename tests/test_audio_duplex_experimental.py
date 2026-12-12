@@ -151,3 +151,65 @@ def test_solo_se_rearma_un_desbordamiento_anterior_a_cualquier_exposicion(monkey
             assert archivo.getnchannels() == 1
             assert archivo.getframerate() == 16000
             assert archivo.getnframes() == 320
+
+
+def test_queue_full_y_excepcion_sin_texto_marcan_error_no_vacio(monkeypatch):
+    import queue
+    import sys
+    from types import SimpleNamespace
+    from audio_duplex_experimental import AudioDuplexExperimental
+
+    callbacks = []
+
+    class Stream:
+        def get_input_latency(self): return .02
+        def get_output_latency(self): return .1
+        def start_stream(self): pass
+        def stop_stream(self): pass
+        def close(self): pass
+
+    class Pa:
+        def open(self, **kwargs):
+            callbacks.append(kwargs["stream_callback"])
+            return Stream()
+        def terminate(self): pass
+
+    monkeypatch.setitem(sys.modules, "pywebrtc_audio", SimpleNamespace(EchoCanceller=lambda **kw: AecFalso()))
+    monkeypatch.setitem(sys.modules, "pyaudio", SimpleNamespace(PyAudio=Pa, paInt16=8,
+                                                              paContinue=0, paAbort=2))
+    motor = AudioDuplexExperimental()
+    try:
+        motor.abrir_lectura()
+        motor._entrada = queue.Queue(maxsize=1)
+        motor._entrada.put_nowait(b"ocupado")
+        with pytest.raises(RuntimeError, match="Cola de entrada duplex desbordada"):
+            motor.procesar(bytes(640), 320)
+
+        motor._entrada = queue.Queue(maxsize=1)
+        motor._entrada.put_nowait(b"previo")
+        estado = callbacks[0](bytes(640), 320, {"current_time": 1.}, 0)[1]
+        assert estado == 2
+        assert motor.error
+        with pytest.raises(RuntimeError):
+            motor.get_busy()
+
+        # Excepción con str(fallo) == "" también deja motor.error no vacío.
+        motor2 = AudioDuplexExperimental()
+        try:
+            def romper(*args):
+                raise RuntimeError()
+            motor2.procesar = romper
+            assert callbacks[1](bytes(640), 320, {"current_time": 1.}, 0)[1] == 2
+            assert motor2.error == "RuntimeError"
+            with pytest.raises(RuntimeError, match="RuntimeError"):
+                motor2.get_busy()
+        finally:
+            motor2.close()
+    finally:
+        motor.close()
+
+
+def test_decodificar_vive_en_core_y_reexporta_en_herramienta():
+    from audio_duplex_experimental import decodificar as decodificar_core
+    from herramientas.evaluar_aec_grabado import decodificar as decodificar_herramienta
+    assert decodificar_core is decodificar_herramienta

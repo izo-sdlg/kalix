@@ -37,12 +37,26 @@ def generar_daniela(texto, destino, velocidad=0, volumen=0):
     from piper.config import SynthesisConfig
 
     voz = preparar_daniela()
+    factor_velocidad = max(0.25, min(4.0, 1.0 + float(velocidad) / 100.0))
     opciones = SynthesisConfig(
-        length_scale=1 / (1 + velocidad / 100),
-        volume=.85 * (1 + volumen / 100),
+        length_scale=1.0 / factor_velocidad,
+        volume=max(0.0, min(2.0, 0.85 * (1.0 + float(volumen) / 100.0))),
     )
     with wave.open(str(destino), "wb") as audio:
         voz.synthesize_wav(texto, audio, syn_config=opciones)
+
+
+def _tiene_idioma_espanol(atributo):
+    for codigo in str(atributo or "").split(";"):
+        codigo = codigo.strip()
+        if not codigo:
+            continue
+        try:
+            if (int(codigo, 16) & 0x3ff) == 0x0a:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def generar_audio_local(texto, destino, velocidad=0, volumen=0):
@@ -56,8 +70,11 @@ def generar_audio_local(texto, destino, velocidad=0, volumen=0):
         voz = Dispatch("SAPI.SpVoice")
         voces = voz.GetVoices()
         for token in voces:
-            idiomas = token.GetAttribute("Language").split(";")
-            if any((int(idioma, 16) & 0x3ff) == 0x0a for idioma in idiomas):
+            try:
+                atributo = token.GetAttribute("Language")
+            except Exception:
+                continue
+            if _tiene_idioma_espanol(atributo):
                 elegida = token
                 break
         if elegida is None:

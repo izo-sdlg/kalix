@@ -1,38 +1,16 @@
 """
-Registro de intenciones de KALIX (FASE 8.0).
+Registro declarativo de intenciones de KALIX.
 
-Sustituye la cascada de condicionales del despachador por una tabla de
-datos. La diferencia de fondo no es estética: hoy una intención está
-definida por *dónde* está escrita, y basta insertar una regla genérica
-más arriba para que otra deje de alcanzarse — con la rama
-`abre_la_carpeta_de_descargas` ya pasó. Aquí el orden es un número
-explícito que se puede leer, comparar y cambiar.
-
-Además, una intención declarada como datos (nombre, frases de disparo,
-parámetros) es lo que hace falta para generar los esquemas de
-herramientas del function calling de la Fase 8. Esa es la razón de que
-este paso vaya antes.
-
-Formas de coincidencia
-----------------------
-Las condiciones originales no eran todas iguales, así que el registro
-reproduce las cuatro que existían de verdad:
-
-    contiene   any(f in t for f in frases)      -- la mayoría
+Modos de coincidencia:
+    contiene   any(f in t for f in frases)
     empieza    t.startswith(tuple(frases))
-    exacto     t.strip() in frases              -- "confirmar", "cancela"
-    todas      todas las raíces presentes       -- ["agend", "macro"]
+    exacto     t.strip() in frases
+    todas      todas las raíces presentes
 
-y dos modificadores que aparecían mezclados en las condiciones
-compuestas:
-
-    requiere   subcadenas que TAMBIÉN deben estar ("renombra ... a ...")
-    excluye    subcadenas que NO deben estar ("resume" pero no "archivo")
-
-Para lo que no encaja en ninguna forma —una expresión regular, una
-consulta de estado— queda `condicion`, una función que recibe el texto y
-decide. Es la puerta de escape, no el camino habitual: cuanto menos se
-use, más útil es la tabla para generar esquemas después.
+Modificadores:
+    requiere   subcadenas que también deben estar
+    excluye    subcadenas que no deben estar
+    condicion  predicado personalizado para casos especiales
 """
 import re
 import unicodedata

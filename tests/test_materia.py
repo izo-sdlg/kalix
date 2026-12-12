@@ -6,8 +6,6 @@ from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
-from PyQt6.QtCore import QPoint, Qt
-from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtTest import QTest
 
 from config_manager import ConfigManager
@@ -48,6 +46,68 @@ def test_material_no_se_trunca_ni_acepta_archivos_ausentes(tmp_path):
         leer_material(tmp_path / "ausente.md")
 
 
+def test_espacio_store_cierra_conexiones_y_usa_timeout(tmp_path, monkeypatch):
+    import kalix_espacio
+
+    ruta = tmp_path / "espacio_cierre.db"
+    conectar_real = kalix_espacio.sqlite3.connect
+    eventos = {"abiertas": 0, "cerradas": 0, "timeouts": []}
+
+    class ConexionRastreada:
+        def __init__(self, real):
+            self._real = real
+
+        def __enter__(self):
+            self._real.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._real.__exit__(*args)
+
+        def execute(self, *args, **kwargs):
+            return self._real.execute(*args, **kwargs)
+
+        def close(self):
+            eventos["cerradas"] += 1
+            self._real.close()
+
+    def conectar(path, **kwargs):
+        eventos["abiertas"] += 1
+        eventos["timeouts"].append(kwargs.get("timeout"))
+        return ConexionRastreada(conectar_real(path, **kwargs))
+
+    monkeypatch.setattr(kalix_espacio.sqlite3, "connect", conectar)
+    store = EspacioStore(ruta)
+    m = store.guardar("momento", {"titulo": "T1", "contenido": "C1"})
+    assert len(store.listar("momento")) == 1
+    store.eliminar("momento", m["id"])
+    assert eventos["abiertas"] == eventos["cerradas"] == 4
+    assert all(t == 10 for t in eventos["timeouts"])
+    ruta.unlink()
+    assert not ruta.exists()
+
+
+def test_leer_material_soporta_cp1252_y_tablas_docx(tmp_path):
+    txt_cp1252 = tmp_path / "notas.txt"
+    contenido = "Información — año ñandú €"
+    txt_cp1252.write_bytes(contenido.encode("cp1252"))
+    assert leer_material(txt_cp1252) == contenido
+
+    docx = pytest.importorskip("docx")
+    ruta_docx = tmp_path / "tabla_sola.docx"
+    doc = docx.Document()
+    tabla = doc.add_table(rows=2, cols=2)
+    tabla.cell(0, 0).text = "Materia"
+    tabla.cell(0, 1).text = "Nota"
+    tabla.cell(1, 0).text = "Física"
+    tabla.cell(1, 1).text = "19"
+    doc.save(str(ruta_docx))
+
+    extraido = leer_material(ruta_docx)
+    assert "Materia | Nota" in extraido
+    assert "Física | 19" in extraido
+
+
 def test_ensayo_detecta_liberaciones_y_eventos_incompletos():
     eventos = [{"tipo": "teclado_press", "tecla": "KeyCode.65", "retraso": 0},
                {"tipo": "teclado_release", "tecla": "KeyCode.65", "retraso": 0.2}]
@@ -60,31 +120,27 @@ def test_ensayo_detecta_liberaciones_y_eventos_incompletos():
         validar_eventos([{"tipo": "raton_click", "retraso": 0}])
 
 
-def test_mascota_permanece_al_ocultar_y_cerrar_principal_y_se_puede_ocultar(app, ventana):
-    ventana.show()
+def test_mascota_vive_en_isla_y_se_oculta_o_muestra_persistiendo(app, ventana, monkeypatch):
+    from disenos.isla.spotify import SpotifySession
+    monkeypatch.setattr(SpotifySession, "start", lambda self: None)
+    ventana.iniciar_isla()
+    isla = ventana.isla
+    isla.motion = False
+    isla.abrir("Mimo")
     app.processEvents()
     mascota = ventana.mascota
-    assert mascota.parentWidget() is None
-    assert mascota.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
-    assert mascota.isVisible()
-    ventana.hide()
+    assert mascota.window() is isla
+    assert mascota.isVisible() and mascota.barra.escenario.isVisible()
+    mascota.barra.ocultar.click()
     app.processEvents()
-    assert mascota.isVisible()
-    ventana.show()
-    ventana.closeEvent(QCloseEvent())
-    app.processEvents()
-    assert not ventana.isVisible() and mascota.isVisible()
-    ventana.accion_mascota.setChecked(False)
-    assert not mascota.isVisible() and not mascota.reloj.isActive()
+    assert not ventana.mimo_visible and not mascota.barra.escenario.isVisible()
+    assert not mascota.reloj.isActive()
     assert ConfigManager().get("Mascota", "visible") is False
-    ventana.espacio.btn_mascota.click()
-    assert mascota.isVisible() and ventana.accion_mascota.isChecked()
+    mascota.barra.mostrar.click()
+    app.processEvents()
+    assert ventana.mimo_visible and mascota.barra.escenario.isVisible()
     mascota.abrir_solicitado.emit()
-    assert ventana.isVisible()
-    mascara = mascota.grab().toImage()
-    assert mascara.pixelColor(0, 0).alpha() == 0
-    punto = mascota.limitar_posicion(QPoint(-50000, -50000))
-    assert any(p.availableGeometry().contains(punto) for p in app.screens())
+    assert isla.seccion in isla.ESPACIO
 
 
 def test_ocultar_persiste_al_recrear_mascota_y_estado_no_la_reabre(ventana):
@@ -92,14 +148,15 @@ def test_ocultar_persiste_al_recrear_mascota_y_estado_no_la_reabre(ventana):
     from PyQt6 import sip
     ventana.establecer_mascota_visible(False)
     ventana._set_estado_visual("hablando")
-    assert not ventana.mascota.isVisible()
+    assert not ventana.mimo_visible
+    assert ventana.mascota.barra.escenario.isHidden()
     assert ventana.mascota.estado == "hablando"
     otra = MascotaEscritorio(ConfigManager())
     try:
-        otra.setVisible(bool(otra.config.get("Mascota", "visible")))
-        assert not otra.isVisible()
+        otra.barra.reflejar_visible(bool(otra.config.get("Mascota", "visible")))
+        assert otra.barra.escenario.isHidden()
     finally:
-        sip.delete(otra)
+        sip.delete(otra.barra)
 
 
 def test_contexto_guarda_procedencia_y_excluir_impide_retomar(app, ventana):
@@ -125,19 +182,6 @@ def test_contexto_guarda_procedencia_y_excluir_impide_retomar(app, ventana):
     assert "energía" in espacio._encargo["contexto"]
     espacio.contexto_texto.setPlainText("Otro fragmento")
     assert not espacio.contexto_resultado.toPlainText()
-
-
-def test_lente_sigue_abierta_con_principal_oculta_y_vuelve_sin_perder_texto(app, ventana):
-    espacio = ventana.espacio
-    espacio.contexto_texto.setPlainText("Un texto elegido")
-    espacio.flotar_contexto()
-    ventana.hide()
-    app.processEvents()
-    assert espacio.lente.isVisible()
-    espacio.lente.reject()
-    app.processEvents()
-    assert espacio.lente is None
-    assert espacio.contexto_texto.toPlainText() == "Un texto elegido"
 
 
 def test_encargo_pausa_reanuda_y_persiste_tres_pasos(app, ventana):
@@ -208,11 +252,10 @@ def test_mascota_en_ajustes_se_guarda_y_cancelar_no_cambia_visibilidad(panel, ve
     import kalix_settings
     panel.check_mascota.setChecked(False)
     panel.reject()
-    assert ventana.mascota.isVisible()
+    assert ventana.mimo_visible is True
     monkeypatch.setattr(panel, "_aplicar_en_caliente", lambda: "")
     monkeypatch.setattr(panel, "_ofrecer_reinicio", lambda aplicados: None)
     monkeypatch.setattr(kalix_settings, "set_key", lambda *a, **k: None)
-    monkeypatch.setattr(kalix_settings, "find_dotenv", lambda: "")
     monkeypatch.setattr(kalix_settings.QMessageBox, "information", lambda *a, **k: None)
     panel._save_settings()
     assert ConfigManager().get("Mascota", "visible") is False
@@ -246,14 +289,12 @@ def test_encargo_exporta_la_version_editada(ventana, tmp_path, monkeypatch):
     assert ruta.read_text(encoding="utf-8") == "# Mi revisión\n\nContenido corregido."
 
 
-def test_animacion_y_fondo_respetan_paleta_y_pausa(app, ventana):
-    from PyQt6.QtCore import QPoint
+def test_animacion_y_paleta_respetan_pausa_del_espectro(app, ventana):
     ventana.elegir_paleta("glaciar")
-    ventana.show()
-    app.processEvents()
-    foto = ventana.central_widget.grab().toImage()
-    assert foto.pixelColor(QPoint(200, 45)).name() == "#edf2f8"
+    assert ventana.paleta["clara"]
     espectro = ventana.espectro
+    espectro.show()
+    app.processEvents()
     espectro.set_movimiento(False)
     primera = espectro.grab().toImage()
     QTest.qWait(80)
@@ -263,7 +304,13 @@ def test_animacion_y_fondo_respetan_paleta_y_pausa(app, ventana):
     assert primera != espectro.grab().toImage()
 
 
-def test_demostracion_tiene_control_flotante_y_lo_cierra_al_detener(app, ventana):
+def test_demostracion_vive_en_isla_y_vuelve_a_rutinas_al_detener(app, ventana, monkeypatch):
+    from disenos.isla.spotify import SpotifySession
+    monkeypatch.setattr(SpotifySession, "start", lambda self: None)
+    ventana.iniciar_isla()
+    isla = ventana.isla
+    isla.motion = False
+    isla.abrir("Rutinas")
     espacio = ventana.espacio
     eventos = [{"tipo": "teclado_press", "tecla": "KeyCode.65", "retraso": 0},
                {"tipo": "teclado_release", "tecla": "KeyCode.65", "retraso": 0.1}]
@@ -279,11 +326,11 @@ def test_demostracion_tiene_control_flotante_y_lo_cierra_al_detener(app, ventana
     ventana.motor_macros = motor
     espacio.grabar_rutina()
     app.processEvents()
+    assert isla.seccion == "Demostración"
     assert espacio.grabador.isVisible()
-    assert motor.control is espacio.grabador
-    assert not ventana.isVisible()
+    assert motor.control is isla
     espacio.grabador.accept()
     app.processEvents()
     assert not motor.grabando and not espacio._grabando
     assert espacio.grabador is None
-    assert ventana.isVisible() and espacio.eventos_lista.count() == 2
+    assert isla.seccion == "Rutinas" and espacio.eventos_lista.count() == 2

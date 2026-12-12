@@ -96,7 +96,10 @@ class MotorDuplex:
                 # Un atasco no se disimula tirando audio ni entregando una
                 # orden vieja segundos después: invalida la sonda.
                 residual = limpio.astype("<i2").tobytes()
-                self._entrada.put_nowait((residual, crudo) if self._emparejar_entrada else residual)
+                try:
+                    self._entrada.put_nowait((residual, crudo) if self._emparejar_entrada else residual)
+                except queue.Full as exc:
+                    raise RuntimeError("Cola de entrada duplex desbordada") from exc
             return far.astype("<i2").tobytes()
 
     def ultimo_pcm(self):
@@ -109,7 +112,10 @@ class MotorDuplex:
             if self._recibiendo:
                 raise RuntimeError("Ya hay una escucha duplex")
             while not self._entrada.empty():
-                self._entrada.get_nowait()
+                try:
+                    self._entrada.get_nowait()
+                except queue.Empty:
+                    break
             self._pendiente.clear()
             self._recibiendo = True
 
@@ -187,7 +193,7 @@ class AudioDuplexExperimental(MotorDuplex):
                 salida = self.procesar(crudo, cantidad)
                 return salida, pyaudio.paContinue
             except Exception as fallo:
-                self.error = str(fallo)
+                self.error = str(fallo) or type(fallo).__name__
                 return b"\0" * (cantidad * 2), pyaudio.paAbort
 
         try:
@@ -206,10 +212,6 @@ class AudioDuplexExperimental(MotorDuplex):
         except Exception:
             self.close()
             raise
-
-    def load(self, archivo):
-        from herramientas.evaluar_aec_grabado import decodificar
-        self.cargar_pcm(decodificar(archivo))
 
     def close(self):
         if self.cerrado:
@@ -252,3 +254,16 @@ class AudioDuplexExperimental(MotorDuplex):
                 "reinicios_antes_de_exposicion": self.reinicios_arranque,
                 "retardo_aec_ms": self._retardo_aec_ms,
                 "latencia_salida_segundos": self._latencia_salida}
+
+
+def decodificar(ruta, tasa=16000):
+    """Decodifica un archivo de audio (WAV/MP3) a PCM mono int16."""
+    import av
+
+    partes = []
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=tasa)
+    with av.open(str(ruta)) as archivo:
+        for frame in archivo.decode(audio=0):
+            partes.extend(f.to_ndarray().reshape(-1) for f in resampler.resample(frame))
+        partes.extend(f.to_ndarray().reshape(-1) for f in resampler.resample(None))
+    return np.concatenate(partes).astype(np.int16) if partes else np.zeros(0, dtype=np.int16)

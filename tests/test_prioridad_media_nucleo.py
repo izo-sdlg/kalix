@@ -63,7 +63,7 @@ def nucleo(modulo):
     n.modo_silencio = False
     n.voice = Mock(is_speaking=False)
     n.config = SimpleNamespace(get=lambda categoria, clave: {
-        ("Voice", "wake_word"): "kalix", ("IA", "provider"): "gemini",
+        ("Voice", "wake_word"): "kalix", ("IA", "provider"): "agy_cli",
         ("IA", "auto_fallback"): True, ("IA", "save_history"): False,
     }.get((categoria, clave)))
     for señal in ("terminal_signal", "comando_signal", "tarea_resultado_signal",
@@ -430,16 +430,19 @@ def test_window_solo_avisa_no_ejecuta_macro(ventana):
 
 
 @pytest.mark.parametrize("empaquetado", [False, True])
-def test_autostart_conserva_interprete_y_escapa_espacios(ventana, empaquetado):
+def test_autostart_conserva_interprete_y_escapa_espacios(ventana, empaquetado, monkeypatch):
+    import kalix_aplausos
     espacio, v = ventana
     ejecutable = r"C:\ruta con espacios\python.exe"
     registro = Mock(HKEY_CURRENT_USER=1, KEY_ALL_ACCESS=2, REG_SZ=3)
     espacio["winreg"] = registro
-    espacio["sys"] = SimpleNamespace(executable=ejecutable, frozen=empaquetado)
+    espacio["kalix_aplausos"] = kalix_aplausos
+    monkeypatch.setattr(kalix_aplausos.sys, "executable", ejecutable)
+    monkeypatch.setattr(kalix_aplausos.sys, "frozen", empaquetado, raising=False)
     v.toggle_autostart(True)
     argumentos = [ejecutable]
     if not empaquetado:
-        argumentos.append(os.path.join(str(RAIZ), "kalix_window.py"))
+        argumentos.append(str(RAIZ / "kalix_arranque.py"))
     assert registro.SetValueEx.call_args.args[-1] == subprocess.list2cmdline(argumentos)
 
 
@@ -509,3 +512,47 @@ def test_scheduler_fallo_preserva_tarea_y_evitar_retry_inmediato(reloj, monkeypa
     monotono[0] = 131.0
     reloj._revisar_agenda(ahora)
     assert reloj.tarea_lista_signal.emit.call_count == 2
+
+
+def test_centinela_cierra_camara_en_excepcion_y_evita_hilos_duplicados(nucleo):
+    nucleo.centinela_activo = True
+    nucleo.vision = Mock()
+    nucleo.vision.check_presence.side_effect = RuntimeError("cámara caída")
+    nucleo._sentinel_worker()
+    nucleo.vision.start_camera.assert_called_once()
+    nucleo.vision.stop_camera.assert_called_once()
+    assert nucleo.centinela_activo is False
+
+    # Si ya hay un hilo vivo y se apaga/enciende rápido, no crea un segundo hilo.
+    bloqueo = threading.Event()
+    vivos = []
+
+    def worker_largo():
+        vivos.append(threading.current_thread())
+        bloqueo.wait(2)
+
+    nucleo._sentinel_worker = worker_largo
+    try:
+        nucleo._h_activa_el_centinela("activa el centinela", "activa el centinela")
+        nucleo._h_activa_el_centinela("activa el centinela", "activa el centinela")
+        nucleo._h_activa_el_centinela("activa el centinela", "activa el centinela")
+        assert len(vivos) == 1
+    finally:
+        nucleo.centinela_activo = False
+        bloqueo.set()
+        if nucleo._hilo_centinela is not None:
+            nucleo._hilo_centinela.join(timeout=2)
+
+
+def test_chat_y_archivo_no_lanzan_unbound_local_error_de_turno(nucleo, modulo):
+    nucleo._chat_con_ia = modulo.NeuralThread._chat_con_ia.__get__(nucleo, modulo.NeuralThread)
+    nucleo.config = SimpleNamespace(
+        get=lambda cat, key, default=None: (_ for _ in ()).throw(RuntimeError("config rota"))
+        if key == "auto_fallback" else "gemini"
+    )
+    assert nucleo._chat_con_ia("hola mundo") is False
+    nucleo.terminal_signal.emit.assert_called()
+
+    nucleo.file_reader.extract_text.return_value = "contenido válido"
+    nucleo._pensando_con_ia = Mock(side_effect=RuntimeError("fallo antes del yield"))
+    assert nucleo._h_leer_o_abrir_archivo("resumen del archivo notas", "resumen del archivo notas") is False

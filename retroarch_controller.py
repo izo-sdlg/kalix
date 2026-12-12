@@ -13,31 +13,41 @@ class RetroArchController:
     Puerto por defecto: 55355 (configurable con RETROARCH_HOST / RETROARCH_PORT en .env).
     """
 
-    def __init__(self, host=None, port=None):
-        self.host = host or os.getenv("RETROARCH_HOST", "127.0.0.1")
-        self.port = int(port or os.getenv("RETROARCH_PORT", 55355))
-
-    def _enviar_comando(self, comando, timeout=2.0):
-        """Envía un comando de texto por UDP. Muchos comandos de RetroArch no
-        responden nada (es normal); solo GET_STATUS/VERSION/READ_CORE_MEMORY
-        devuelven texto."""
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(timeout)
+    @staticmethod
+    def _resolver_puerto(port, env_var, defecto):
+        candidato = port if port not in (None, "") else os.getenv(env_var)
+        if candidato is None or not str(candidato).strip():
+            return defecto
         try:
-            sock.sendto(comando.encode("utf-8"), (self.host, self.port))
-            try:
-                respuesta, _ = sock.recvfrom(4096)
-                return respuesta.decode("utf-8", errors="ignore").strip()
-            except socket.timeout:
-                return ""
+            numero = int(str(candidato).strip())
+            return numero if 1 <= numero <= 65535 else defecto
+        except (TypeError, ValueError):
+            return defecto
+
+    def __init__(self, host=None, port=None):
+        self.host = (host or os.getenv("RETROARCH_HOST") or "").strip() or "127.0.0.1"
+        self.port = self._resolver_puerto(port, "RETROARCH_PORT", 55355)
+
+    def _enviar_comando(self, comando, timeout=2.0, esperar_respuesta=True):
+        """Envía un comando de texto por UDP. Solo GET_STATUS/VERSION/READ_CORE_MEMORY
+        devuelven texto; los comandos de acción se envían sin bloquear esperando respuesta."""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(timeout)
+                sock.sendto(comando.encode("utf-8"), (self.host, self.port))
+                if not esperar_respuesta:
+                    return ""
+                try:
+                    respuesta, _ = sock.recvfrom(4096)
+                    return respuesta.decode("utf-8", errors="ignore").strip()
+                except socket.timeout:
+                    return ""
         except Exception as e:
             raise ConnectionError(str(e))
-        finally:
-            sock.close()
 
     def _ejecutar(self, comando, mensaje_exito):
         try:
-            self._enviar_comando(comando)
+            self._enviar_comando(comando, esperar_respuesta=False)
             return mensaje_exito
         except ConnectionError as e:
             return f"No pude conectar con RetroArch: {e}. Verifica que esté abierto y que los Comandos de Red estén activados."

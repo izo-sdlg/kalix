@@ -34,10 +34,19 @@ def test_pcm_crudo_solo_para_captura_unica_alineada():
     assert motor.crudo_de_captura(b"\x02\x00\x03\x00") is None  # Ambigua.
 
 
-def test_palabra_clave_recibe_crudo_sin_consumir_dos_veces():
-    motor = AudioDuplexAislado.__new__(AudioDuplexAislado)
-    motor._pendiente = bytearray(b"\x01\x00\x02\x00")
-    motor._pendiente_crudo = bytearray(b"\x04\x00\x05\x00")
-    assert motor.read_para_palabra_clave(1) == b"\x04\x00"
-    assert motor.read(1) == b"\x02\x00"
-    assert motor._ultimo_pcm_entregado_crudo == b"\x05\x00"
+def test_rpc_error_y_cierre_concurrente_protegidos():
+    import pytest
+    import threading
+
+    motor = AudioDuplexAislado(simulado=True)
+    hilos = [threading.Thread(target=motor.close) for _ in range(4)]
+    for h in hilos:
+        h.start()
+    for h in hilos:
+        h.join(timeout=5)
+    assert motor.cerrado
+    assert motor.error is None
+    with pytest.raises(RuntimeError, match="cerrado"):
+        motor.play()
+    with pytest.raises(RuntimeError, match="cerrado"):
+        motor.read(10)

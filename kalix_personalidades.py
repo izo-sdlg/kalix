@@ -1,70 +1,7 @@
-"""
-Personalidades de KALIX (FASE 8.6).
-
-Hasta aquí, quién era KALIX al contestar vivía en una constante de módulo
-dentro del router (`PERSONALIDAD`, en llm_router.py). Funcionaba, pero
-tenía dos problemas: cambiar el tono obligaba a editar código, y el texto
-mezclaba en la misma lista dos cosas de naturaleza distinta.
-
-La distinción es lo que hace que esto se pueda dejar elegir sin romper
-nada:
-
-  - **Cómo se escribe** no es una preferencia. Todo lo que KALIX escribe
-    se convierte en voz: un asterisco se oye como "asterisco" y un emoji
-    se oye como su nombre completo. Esa regla no depende de si hoy quiere
-    sonar seco o didáctico, y por tanto no puede estar dentro de una
-    personalidad que el usuario cambia o reescribe.
-
-  - **Cómo suena** sí es una preferencia: la extensión, el registro, si
-    explica el porqué o suelta el dato y calla.
-
-Por qué una personalidad son cuatro campos y no un párrafo
-----------------------------------------------------------
-La primera versión daba a cada personalidad un solo bloque de
-instrucciones abstractas ("sé breve", "explica el porqué"). Al medirlo
-contra modelos reales, eso movía bien la LONGITUD -de 86 a 636 caracteres
-entre la seca y el mentor- y casi nada la textura: las cuatro sonaban a
-la misma voz hablando más o menos rato.
-
-Lo que separa de verdad dos personalidades es un ejemplo concreto. Un
-modelo imita mucho mejor una respuesta que ve que una regla que lee, y
-eso ya estaba documentado en este proyecto desde antes: el comentario de
-kalix_memory sobre el formato de los recuerdos dice exactamente lo mismo,
-"el modelo imita lo que ve". De ahí que cada personalidad traiga:
-
-    tono          qué hace         (la instrucción)
-    tratamiento   cómo se dirige al usuario
-    vocabulario   con qué palabras (el léxico y las muletillas)
-    ejemplo       cómo suena       (la muestra que se imita)
-
-El tratamiento es campo propio por un fallo concreto: "Arquitecto" vivía
-en la identidad fija, así que el modelo lo leía como "úsalo siempre" y lo
-metía hasta en la personalidad seca, donde una palabra de cortesía
-contradice la personalidad entera. Cómo te llama es parte del tono, no de
-quién es.
-
-El orden del prompt
--------------------
-    IDENTIDAD          quién es (fijo)
-    TONO + los demás   cómo suena (esto es lo que se elige)
-    CONTRATO_DE_VOZ    cómo se escribe (fijo, y manda sobre el tono)
-
-El contrato va el ÚLTIMO a propósito. Con la ranura personalizada, el
-Arquitecto puede escribir literalmente "responde con emojis"; si el
-contrato fuera antes, quedaría como un preámbulo lejano contradicho por
-la instrucción más reciente. Yendo detrás -y diciendo explícitamente que
-manda- lo último que lee el modelo es la regla que protege la voz.
-
-Ninguna personalidad puede desactivar el contrato. Es deliberado: el
-precio de saltárselo no lo paga quien escribe el prompt, lo paga quien
-tiene que escuchar a KALIX deletrear "almohadilla" durante medio minuto.
-"""
+"""Personalidades de KALIX y contrato de formato para voz."""
 from dataclasses import dataclass
 
-#: Quién es, pase lo que pase.
-#:
-#: Ya no dice cómo llamar al usuario: eso lo pone cada personalidad en su
-#: `tratamiento`. Aquí solo queda lo que no cambia nunca.
+#: Identidad base invariable de KALIX.
 IDENTIDAD = "Eres KALIX, el asistente personal de escritorio del usuario."
 
 #: Qué puede ejecutar KALIX en local y cómo rescatar una orden cuando el
@@ -75,7 +12,7 @@ IDENTIDAD = "Eres KALIX, el asistente personal de escritorio del usuario."
 #: siempre lo último que lee el modelo.
 CAPACIDADES_LOCALES = """ACCIONES LOCALES DE KALIX:
 
-Sí tienes control real del equipo mediante el despachador local de KALIX (Spotify, YouTube, abrir o cerrar programas, subir o bajar volumen y brillo, búsquedas en internet, reloj, clima, batería, pantalla, calendario y luces RGB). Nunca respondas que no puedes abrir Spotify, reproducir música o controlar programas locales.
+Sí tienes control real del equipo mediante el despachador local de KALIX (Spotify, YouTube, abrir o cerrar programas, abrir o leer archivos locales, subir o bajar volumen y brillo, búsquedas en internet, reloj, clima, batería, pantalla, calendario y luces RGB). Nunca respondas que no puedes abrir Spotify, reproducir música, abrir archivos o controlar programas locales.
 
 Si el usuario te está dando claramente una orden directa que no coincidió literalmente por un error de transcripción o por cómo la formuló, NO digas que no puedes: responde ÚNICAMENTE con una sola línea en este formato exacto para que KALIX la ejecute al instante:
 [[ACCION: orden normalizada]]
@@ -84,6 +21,8 @@ Ejemplos válidos:
 [[ACCION: reproduce Bad Bunny en spotify]]
 [[ACCION: reproduce lo-fi en youtube]]
 [[ACCION: abre discord]]
+[[ACCION: abre el archivo nikola tesla en mi escritorio]]
+[[ACCION: abre el archivo fritchii en esa carpeta]]
 [[ACCION: cierra chrome]]
 [[ACCION: busca en internet recetas de pasta]]
 [[ACCION: sube el volumen]]
@@ -91,6 +30,8 @@ Ejemplos válidos:
 
 Reglas:
 - Usa [[ACCION: ...]] solo ante una orden directa del usuario, nunca en preguntas, negaciones ni conversación normal.
+- Nunca afirmes que abriste un archivo, programa o página si no devolviste una directiva [[ACCION: ...]].
+- Si el usuario pide abrir un archivo dentro de una carpeta recién abierta ("esa carpeta", "ahí"), usa la ruta real de CONTEXTO LOCAL RECIENTE DEL USUARIO o escribe "en esa carpeta"; nunca inventes rutas ni uses kalix_workspace.
 - Nunca propongas acciones destructivas ni sensibles (apagar, reiniciar, borrar archivos, ejecutar comandos de terminal o enviar correos).
 - Si es conversación o pregunta normal, responde en voz alta sin incluir [[ACCION: ...]]."""
 

@@ -51,7 +51,12 @@ class FileProcessor:
                 try:
                     resultado = subprocess.run(
                         ["ffmpeg", "-n", "-i", ruta_origen, salida_temporal],
-                        capture_output=True, text=True, timeout=300
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=300,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
                 except FileNotFoundError:
                     return "No encontré ffmpeg instalado en el sistema. Es necesario para convertir archivos."

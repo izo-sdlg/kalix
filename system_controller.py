@@ -211,16 +211,90 @@ class SystemController:
         return f"Son las {hora_str} del {fecha_str}."
 
     def _buscar_en_menu_inicio(self, nombre_app):
-        directorios = [
-            os.path.join(os.environ.get('APPDATA'), r"Microsoft\Windows\Start Menu\Programs"),
-            os.path.join(os.environ.get('PROGRAMDATA'), r"Microsoft\Windows\Start Menu\Programs")
-        ]
+        directorios = []
+        for var in ("APPDATA", "PROGRAMDATA"):
+            base = os.environ.get(var)
+            if base:
+                directorios.append(os.path.join(base, r"Microsoft\Windows\Start Menu\Programs"))
         for directorio in directorios:
             if not os.path.exists(directorio): continue
             for root, dirs, files in os.walk(directorio):
                 for file in files:
                     if file.lower().endswith(".lnk") and nombre_app in file.lower():
                         return os.path.join(root, file)
+        return None
+
+    @staticmethod
+    def _normalizar_nombre_app(texto):
+        texto = str(texto or "").lower().strip()
+        for a, b in zip("áéíóúüñ", "aeiouun"):
+            texto = texto.replace(a, b)
+        return " ".join(texto.replace("_", " ").replace("-", " ").split())
+
+    def _buscar_en_start_apps(self, nombre_app):
+        """
+        Busca una aplicación instalada (UWP/Store/Win32, p. ej. Paint, Fotos,
+        WhatsApp, Xournal++) consultando Get-StartApps en Windows y cacheando
+        el catálogo 5 minutos. Devuelve el AppID o None.
+        """
+        if os.name != "nt":
+            return None
+        consulta = self._normalizar_nombre_app(nombre_app)
+        if not consulta:
+            return None
+
+        import json
+        ahora = time.monotonic()
+        cache = getattr(self, "_start_apps_cache", None)
+        expira = getattr(self, "_start_apps_cache_expira", 0.0)
+        if cache is None or ahora >= expira:
+            try:
+                res = self._run_oculto(
+                    [
+                        "powershell", "-NoProfile", "-Command",
+                        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+                        "Get-StartApps | ConvertTo-Json -Compress",
+                    ],
+                    timeout=8,
+                )
+                if getattr(res, "returncode", 1) != 0:
+                    return None
+                datos = json.loads(getattr(res, "stdout", "") or "[]")
+                if isinstance(datos, dict):
+                    datos = [datos]
+                if not isinstance(datos, list):
+                    return None
+                cache = [
+                    (
+                        self._normalizar_nombre_app(item.get("Name", "")),
+                        str(item.get("AppID", "")).strip(),
+                    )
+                    for item in datos
+                    if isinstance(item, dict) and item.get("Name") and item.get("AppID")
+                ]
+                self._start_apps_cache = cache
+                self._start_apps_cache_expira = ahora + 300.0
+            except Exception:
+                return None
+
+        palabras = consulta.split()
+        # 1) Coincidencia exacta
+        for nom, app_id in cache:
+            if nom == consulta:
+                return app_id
+        # 2) Empieza por el nombre pedido
+        for nom, app_id in cache:
+            if nom.startswith(consulta + " ") or nom.startswith(consulta):
+                return app_id
+        # 3) Contiene todas las palabras pedidas (gana el nombre más corto)
+        candidatos = [
+            (len(nom), app_id)
+            for nom, app_id in cache
+            if all(p in nom for p in palabras)
+        ]
+        if candidatos:
+            candidatos.sort()
+            return candidatos[0][1]
         return None
 
     def abrir_programa(self, nombre_programa):
@@ -232,12 +306,27 @@ class SystemController:
             elif any(re.search(rf"\b{alias}\b", nombre) for alias in self.ALIAS_NAVEGADOR):
                 return self.abrir_navegador()
 
-            if "bloc de notas" in nombre or "notepad" in nombre:
+            if "bloc de notas" in nombre or nombre == "notepad":
                 os.startfile("notepad.exe")
                 return "Ejecutando el Bloc de notas."
             elif "calculadora" in nombre:
                 os.startfile("calc.exe")
                 return "Calculadora en pantalla."
+            elif "paint" in nombre:
+                os.startfile("mspaint.exe")
+                return "Abriendo Paint."
+            elif "recortes" in nombre or "snipping" in nombre:
+                os.startfile("snippingtool.exe")
+                return "Abriendo Herramienta Recortes."
+            elif "administrador de tareas" in nombre:
+                os.startfile("taskmgr.exe")
+                return "Abriendo el Administrador de tareas."
+            elif nombre in ("configuración", "configuracion", "ajustes"):
+                os.startfile("ms-settings:")
+                return "Abriendo Configuración de Windows."
+            elif nombre in ("fotos", "galería", "galeria"):
+                os.startfile("ms-photos:")
+                return "Abriendo Fotos."
             elif "archivos" in nombre or "explorador" in nombre:
                 os.startfile("explorer.exe")
                 return "Abriendo el Explorador de Archivos."
@@ -259,15 +348,22 @@ class SystemController:
 
                 ruta_encontrada = self._buscar_en_menu_inicio(nombre)
                 if ruta_encontrada:
-                    os.startfile(ruta_encontrada) 
+                    os.startfile(ruta_encontrada)
                     return f"Aplicación '{nombre_programa}' ejecutada con éxito."
-                else:
-                    return f"No encontré '{nombre_programa}' en el sistema."
+
+                app_id = self._buscar_en_start_apps(nombre)
+                if app_id:
+                    os.startfile(f"shell:AppsFolder\\{app_id}")
+                    return f"Aplicación '{nombre_programa}' ejecutada con éxito."
+
+                return f"No encontré '{nombre_programa}' en el sistema."
         except Exception as e:
             return f"[Error del Sistema]: {e}"
 
     def cerrar_programa(self, nombre_programa):
-        nombre = nombre_programa.lower().strip()
+        nombre = (nombre_programa or "").lower().strip()
+        if any(c in nombre for c in ("*", "?", "/", "\\", ":", '"', "<", ">", "|")):
+            return "No puedo cerrar procesos con comodines o caracteres no válidos."
 
         explicito = self._navegador_explicito(nombre)
         if explicito:
@@ -281,13 +377,38 @@ class SystemController:
 
         procesos = {
             "bloc de notas": "notepad",
+            "notepad": "notepad",
+            "notepad++": "notepad++",
+            "wordpad": "wordpad",
             "opera": "opera",
             "chrome": "chrome",
             "spotify": "spotify",
             "word": "winword",
-            "excel": "excel"
+            "excel": "excel",
+            "powerpoint": "powerpnt",
+            "xournal++": "xournalpp",
+            "xournal": "xournalpp",
+            "xournal plus plus": "xournalpp",
+            "xournalpp": "xournalpp",
+            "visual studio code": "code",
+            "vs code": "code",
+            "vscode": "code",
+            "obs": "obs64",
+            "obs studio": "obs64",
+            "paint": "mspaint",
+            "fotos": "photos",
+            "recortes": "snippingtool",
+            "terminal": "windowsterminal",
+            "calculadora": "calculatorapp",
+            "teams": "ms-teams",
         }
-        proceso_exe = procesos.get(nombre, nombre.replace(" ", ""))
+        nombre_base = nombre[:-4].strip() if nombre.endswith(".exe") else nombre
+        proceso_exe = procesos.get(
+            nombre,
+            procesos.get(nombre_base, nombre_base.replace("++", "pp").replace(" ", "")),
+        )
+        if proceso_exe.lower().endswith(".exe"):
+            proceso_exe = proceso_exe[:-4]
 
         # El nombre viene de una transcripción de voz. Con os.system iba a
         # parar dentro de una línea de shell, donde un "&" o un ">" dictados
@@ -296,10 +417,23 @@ class SystemController:
         # un dato, se llame como se llame. Y de paso no parpadea la consola.
         if not proceso_exe:
             return "No entendí qué programa quieres cerrar."
+        if any(c in proceso_exe for c in ("*", "?", "/", "\\", ":", '"', "<", ">", "|")):
+            return "No puedo cerrar procesos con comodines o caracteres no válidos."
+
+        # Apps de documentos/Office/notas: cierre ordenado (sin /F) para que envíen
+        # WM_CLOSE, borren sus archivos temporales de bloqueo (~$*.docx) y no
+        # pierdan apuntes ni disparen recuperación de documentos.
+        procesos_cierre_suave = frozenset({
+            "winword", "excel", "powerpnt", "soffice", "notepad", "wordpad",
+            "xournalpp",
+        })
+        if proceso_exe in procesos_cierre_suave:
+            cmd = ["taskkill", "/IM", f"{proceso_exe}.exe"]
+        else:
+            cmd = ["taskkill", "/F", "/IM", f"{proceso_exe}.exe", "/T"]
 
         try:
-            resultado = self._run_oculto(
-                ["taskkill", "/F", "/IM", f"{proceso_exe}.exe", "/T"])
+            resultado = self._run_oculto(cmd)
             if resultado.returncode == 0:
                 return f"He cerrado {nombre_programa}."
             return f"No encontré ningún proceso activo llamado {nombre_programa}."
@@ -381,6 +515,8 @@ class SystemController:
             encontrada = []
 
             def revisar(hwnd, _):
+                if encontrada:
+                    return True
                 if not win32gui.IsWindowVisible(hwnd):
                     return True
                 try:
@@ -388,7 +524,6 @@ class SystemController:
                     if pid and psutil.Process(pid).name().lower() == objetivo:
                         if win32gui.GetWindowText(hwnd):
                             encontrada.append(hwnd)
-                            return False
                 except Exception:
                     pass
                 return True
@@ -521,48 +656,33 @@ class SystemController:
             return f"Error al interactuar con Spotify: {e}"
 
     def ejecutar_atajo(self, accion):
-            """Ejecuta combinaciones de teclas complejas (hotkeys)."""
-            import pyautogui # Asegúrate de que esté importado al inicio de tu archivo
-            
-            # Diccionario maestro de atajos
-            atajos = {
-                "nueva pestaña": ["ctrl", "t"],
-                "cerrar pestaña": ["ctrl", "w"],
-                "cerrar ventana": ["alt", "f4"],
-                "mostrar escritorio": ["win", "d"],
-                "copiar": ["ctrl", "c"],
-                "pegar": ["ctrl", "v"]
-            }
-            
-            teclas = atajos.get(accion)
-            if teclas:
-                # El asterisco (*) desempaqueta la lista para presionar las teclas juntas
-                pyautogui.hotkey(*teclas)
-                return f"Combinación para {accion} ejecutada con éxito."
-            else:
-                return "No tengo esa combinación de teclas registrada en mi sistema."
+        """Ejecuta combinaciones de teclas complejas (hotkeys)."""
+        atajos = {
+            "nueva pestaña": ["ctrl", "t"],
+            "cerrar pestaña": ["ctrl", "w"],
+            "cerrar ventana": ["alt", "f4"],
+            "mostrar escritorio": ["win", "d"],
+            "copiar": ["ctrl", "c"],
+            "pegar": ["ctrl", "v"]
+        }
+
+        teclas = atajos.get(accion)
+        if teclas:
+            pyautogui.hotkey(*teclas)
+            return f"Combinación para {accion} ejecutada con éxito."
+        else:
+            return "No tengo esa combinación de teclas registrada en mi sistema."
 
     def activar_modo_trabajo(self):
-        """
-        Protocolo de Concentración:
-        Cierra aplicaciones de ocio, abre VS Code y reproduce música lo-fi.
-        """
-        import time
-        import pyautogui
-        # <--- NUEVO: Ocultar todo antes de que el RPA empiece a teclear a ciegas --->
-        pyautogui.hotkey('win', 'd') 
-        time.sleep(1) # Le damos 1 segundo a Windows para reaccionar
-        # 1. Lista de distracciones a neutralizar
+        """Cierra aplicaciones de ocio, abre VS Code y reproduce música lo-fi."""
+        pyautogui.hotkey('win', 'd')
+        time.sleep(1)
         distracciones = [
-            "discord.exe", 
-            "steam.exe", 
-            "EpicGamesLauncher.exe", 
-            "WhatsApp.exe", 
+            "discord.exe",
+            "steam.exe",
+            "EpicGamesLauncher.exe",
+            "WhatsApp.exe",
             "Telegram.exe",
-            # FIX #16: Spotify.exe se sacó de esta lista. Antes se cerraba aquí como
-            # "distracción" y unos segundos más abajo el mismo método volvía a abrirlo
-            # con reproducir_en_spotify() -- lógica contradictoria que además le restaba
-            # tiempo de estabilización a la app antes de simular el Ctrl+K.
         ]
         for app in distracciones:
             # taskkill fuerza el cierre en Windows. Sin consola de por medio:
@@ -711,12 +831,7 @@ class SystemController:
         except Exception as e:
             return f"Error al abrir la URL: {e}"
 
-    # ==========================================
-    # ⚙️ COMPUTER SETTINGS - CONTROL CONTEXTUAL (FASE 2)
-    # Estado de energía, sesión, red y capturas.
-    # Las acciones irreversibles (apagar/reiniciar) NO se ejecutan solas:
-    # kalix_neural las pone en la cola de confirmación antes de llamarlas.
-    # ==========================================
+    # Control contextual del equipo (energía, sesión, red y capturas)
     def _run_oculto(self, comando_lista, timeout=15):
         """Ejecuta un comando de Windows sin abrir una ventana de consola visible."""
         return subprocess.run(
@@ -737,12 +852,23 @@ class SystemController:
             return f"No pude bloquear la sesión: {e}"
 
     def suspender_pc(self):
-        """Suspende el equipo (modo reposo)."""
+        """Suspende el equipo (modo reposo) sin forzar hibernación."""
         try:
-            # El tercer parámetro en 'false' evita la hibernación forzada.
-            resultado = self._run_oculto(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], timeout=5)
-            if resultado.returncode != 0:
-                return f"No pude suspender el equipo: {resultado.stderr.strip() or f'Windows devolvió código {resultado.returncode}.'}"
+            import ctypes
+            fn = ctypes.windll.powrprof.SetSuspendState
+            if hasattr(fn, "argtypes") and hasattr(fn, "restype"):
+                fn.argtypes = (ctypes.c_bool, ctypes.c_bool, ctypes.c_bool)
+                fn.restype = ctypes.c_bool
+            ok = fn(False, False, False)
+            if not ok:
+                codigo = ctypes.GetLastError()
+                if not codigo:
+                    try:
+                        codigo = ctypes.windll.kernel32.GetLastError()
+                    except Exception:
+                        codigo = 0
+                detalle = f"Windows devolvió código {codigo}." if codigo else "Windows rechazó la suspensión."
+                return f"No pude suspender el equipo: {detalle}"
             return "Suspendiendo el equipo."
         except Exception as e:
             return f"No pude suspender el equipo: {e}"
@@ -877,33 +1003,14 @@ class SystemController:
             # SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND
             banderas = 0x00000001 | 0x00000002 | 0x00000004
             resultado = ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, banderas)
-            # S_OK = 0; 0x8000FE7 significa que ya estaba vacía
-            if resultado == 0:
+            hresult = int(resultado) & 0xFFFFFFFF
+            # S_OK = 0; E_UNEXPECTED (0x8000FFFF) / FILE_NOT_FOUND (0x80070002) = ya vacía.
+            if hresult == 0:
                 return "Papelera de reciclaje vaciada."
-            return "La papelera ya estaba vacía."
+            if hresult in (0x8000FFFF, 0x80070002):
+                return "La papelera ya estaba vacía."
+            if hresult == 0x80070005:
+                return "No pude vaciar la papelera: acceso denegado."
+            return f"No pude vaciar la papelera (código 0x{hresult:08X})."
         except Exception as e:
             return f"No pude vaciar la papelera: {e}"
-
-    def info_sistema(self):
-        """Resumen legible del estado del equipo, para leerlo en voz alta."""
-        try:
-            import psutil
-            cpu = psutil.cpu_percent(interval=0.5)
-            ram = psutil.virtual_memory()
-            disco = psutil.disk_usage(os.path.abspath(os.sep))
-
-            partes = [
-                f"Procesador al {round(cpu)} por ciento",
-                f"memoria RAM al {round(ram.percent)} por ciento "
-                f"({round(ram.used / 1024**3, 1)} de {round(ram.total / 1024**3, 1)} gigas)",
-                f"disco al {round(disco.percent)} por ciento "
-                f"con {round(disco.free / 1024**3, 1)} gigas libres",
-            ]
-            bateria = psutil.sensors_battery()
-            if bateria is not None:
-                enchufe = "conectada" if bateria.power_plugged else "desconectada"
-                partes.append(f"batería al {round(bateria.percent)} por ciento y {enchufe}")
-
-            return "Estado del sistema: " + ", ".join(partes) + "."
-        except Exception as e:
-            return f"No pude leer el estado del sistema: {e}"

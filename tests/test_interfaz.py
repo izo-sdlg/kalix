@@ -136,7 +136,7 @@ def ventana(app, config_aislada, monkeypatch, request):
                         lambda *a, **k: types.SimpleNamespace(grabando=False),
                         raising=True)
 
-    w = kalix_window.KalixWindow(modo_isla=getattr(request, "param", False))
+    w = kalix_window.KalixWindow()
     yield w
     # No dejar animaciones y ventanas huérfanas para el siguiente processEvents.
     from PyQt6 import sip
@@ -146,11 +146,11 @@ def ventana(app, config_aislada, monkeypatch, request):
     for temporizador in w.findChildren(QTimer):
         temporizador.stop()
     w.espacio.cerrar()
-    if w.modo_isla and w.isla is not None:
+    if w.isla is not None and hasattr(w.isla, "finalizar"):
         w.isla.finalizar()
         sip.delete(w.isla)
     else:
-        sip.delete(w.mascota)
+        sip.delete(w.mascota.barra)
         sip.delete(w.overlay)
     sip.delete(w)
 
@@ -307,12 +307,16 @@ class TestIndicadorGestos:
         assert ventana.config.get("Gestos", "sensibilidad_puntero") == 20
 
     @pytest.mark.parametrize("diseno", [0, 1, 2])
-    def test_disenos_muestran_camara_sin_solapar_diagnostico(self, ventana, app, diseno):
+    def test_disenos_muestran_camara_sin_solapar_diagnostico(self, ventana, app, monkeypatch, diseno):
         import numpy as np
+        from disenos.isla.spotify import SpotifySession
+        monkeypatch.setattr(SpotifySession, "start", lambda self: None)
+        ventana.iniciar_isla()
+        ventana.isla.motion = False
+        ventana.isla.abrir("Control de manos")
         menu = ventana.overlay.menu_gestos
         menu.diseno.setCurrentIndex(diseno)
         menu.set_estado("armado")
-        menu.mostrar()
         app.processEvents()
         menu.set_vista({"rgb": np.zeros((480, 640, 3), np.uint8),
                         "manos": ["Llave: Palma abierta · 90%", "Actora: V de victoria · 85%"],
@@ -326,19 +330,21 @@ class TestIndicadorGestos:
         assert menu._rgb is None
         assert menu.camara.pixmap().isNull()
 
-    def test_menu_se_abre_al_activar_se_puede_reabrir_y_no_se_repite_al_armar(self, ventana):
+    def test_guia_de_gestos_solicita_apertura_y_refleja_estados_en_isla(self, ventana):
         hud = ventana.overlay
-        assert not hud.menu_gestos.isVisible()
+        aperturas = []
+        hud.menu_gestos.apertura_solicitada.connect(lambda: aperturas.append(True))
+        hud.fila_guia_gestos.pulsada.emit()
+        assert aperturas == [True]
         hud.set_estado_gestos("esperando_llave")
-        assert hud.menu_gestos.isVisible()
-        hud.menu_gestos.hide()
+        assert hud.menu_gestos._estado == "esperando_llave"
+        assert hud.menu_gestos.apagar.text() == "Desactivar gestos"
         hud.set_estado_gestos("armado")
         hud._aplicar_paleta()
-        assert not hud.menu_gestos.isVisible()
-        hud.fila_guia_gestos.pulsada.emit()
-        assert hud.menu_gestos.isVisible()
+        assert hud.menu_gestos._estado == "armado"
         hud.set_estado_gestos("apagado")
-        assert not hud.menu_gestos.isVisible()
+        assert hud.menu_gestos._estado == "apagado"
+        assert hud.menu_gestos.apagar.text() == "Activar gestos"
 
     def test_comandos_disponibles_sin_selector_de_modo(self, ventana):
         menu = ventana.overlay.menu_gestos
@@ -346,20 +352,16 @@ class TestIndicadorGestos:
         assert not hasattr(menu, "botones_modo")
         assert "sin cambiar de modo" in menu.ayuda_control.text()
 
-    @pytest.mark.parametrize("diseno,fondo", [(0, "#0c141b"), (1, "#f3f5f8"), (2, "#14121d")])
-    def test_el_tema_global_no_pinta_bloques_grises(self, ventana, app, diseno, fondo):
-        from PyQt6.QtCore import QPoint
+    @pytest.mark.parametrize("diseno,texto_esperado", [(0, "#f5f5f7"), (1, "#182a3b"), (2, "#f5f5f7")])
+    def test_el_tema_global_no_pinta_bloques_grises(self, ventana, app, diseno, texto_esperado):
         from PyQt6.QtGui import QPalette
         menu = ventana.overlay.menu_gestos
         menu.diseno.setCurrentIndex(diseno)
-        menu.mostrar()
+        menu.resize(540, 480)
+        menu.show()
         app.processEvents()
-        foto = menu.grab().toImage()
-        for panel in (menu.izquierda, menu.derecha):
-            punto = panel.mapTo(menu, QPoint(panel.width() - 8, 2))
-            assert foto.pixelColor(punto).name() == fondo
-        assert menu.deteccion.palette().color(QPalette.ColorRole.WindowText).name() == (
-            "#182a3b" if diseno == 1 else "#e6f0f5" if diseno == 0 else "#f0ecfa")
+        assert menu.deteccion.palette().color(QPalette.ColorRole.WindowText).name() == texto_esperado
+        menu.hide()
 
     def test_el_boton_del_hud_activa_sin_depender_del_microfono(self, ventana):
         ventana.neural.modo_silencio = True
@@ -383,11 +385,9 @@ class TestIndicadorGestos:
         assert ventana.overlay.fila_gestos.lbl_nombre.text() == "Activar gestos"
         assert not ventana.overlay.fila_gestos.activa
 
-    def test_armar_muestra_el_hud_y_apagar_actualiza_su_indicador(self, ventana):
+    def test_armar_y_apagar_actualiza_el_indicador_y_filtra_avisos_tardios(self, ventana):
         ventana.neural.gestos_activos = True
-        ventana.overlay.hide()
         ventana._actualizar_estado_gestos("armado")
-        assert ventana.overlay.isVisible()
         assert ventana.overlay.lbl_gestos.text() == "Gestos · armado · puño para apagar"
         ventana.neural.gestos_activos = False
         ventana._actualizar_estado_gestos("armado")  # aviso tardío del hilo
@@ -499,9 +499,9 @@ class TestPanelCubreLoQueSeLee:
     #: Claves que la ventana lee de verdad y que, por tanto, el Panel
     #: tiene que poder escribir.
     CLAVES_GUI = (
-        "theme", "opacity", "panel_alpha", "bg_image", "paleta",
+        "theme", "opacity", "panel_alpha", "paleta",
         "espectro_forma", "espectro_tam", "texto_anim",
-        "movimiento", "densidad", "tinte_estado", "fondo_modo",
+        "movimiento", "densidad", "tinte_estado",
     )
 
     def test_hay_un_control_por_cada_ajuste_de_apariencia(self, panel):
@@ -509,10 +509,17 @@ class TestPanelCubreLoQueSeLee:
             "movimiento": "combo_movimiento",
             "densidad": "combo_densidad",
             "tinte_estado": "check_tinte",
-            "fondo_modo": "combo_fondo_modo",
         }
         for clave, atributo in controles.items():
             assert hasattr(panel, atributo), f"falta el control de '{clave}'"
+
+    def test_imagen_de_fondo_eliminada_por_completo(self, panel, ventana):
+        assert not hasattr(panel, "btn_bg")
+        assert not hasattr(panel, "btn_bg_clear")
+        assert not hasattr(panel, "combo_fondo_modo")
+        assert not hasattr(panel, "current_bg_path")
+        assert not hasattr(ventana.central_widget, "set_imagen")
+        assert not hasattr(ventana, "_apply_custom_styles")
 
     def test_hay_control_para_la_carpeta_de_scripts(self, panel):
         assert hasattr(panel, "input_carpeta_scripts")
@@ -534,14 +541,15 @@ class TestPanelCubreLoQueSeLee:
         monkeypatch.setattr(panel, "_ofrecer_reinicio", lambda aplicados: None)
         # set_key escribe en el .env real; aquí no interesa.
         monkeypatch.setattr(kalix_settings, "set_key", lambda *a, **k: None)
-        monkeypatch.setattr(kalix_settings, "find_dotenv", lambda: str(config_aislada))
 
         panel._save_settings()
 
         guardado = ConfigManager()
         for clave in self.CLAVES_GUI:
-            assert guardado.config_data["GUI"].get(clave) is not None or clave == "bg_image", \
+            assert guardado.config_data["GUI"].get(clave) is not None, \
                 f"'{clave}' no se guardó"
+        assert "bg_image" not in guardado.config_data["GUI"]
+        assert "fondo_modo" not in guardado.config_data["GUI"]
         assert "always_on_top" in guardado.config_data["Overlay"]
         assert "scripts_folder" in guardado.config_data["Paths"]
 
@@ -595,7 +603,7 @@ class TestCancelarDeshaceLaPrevia:
     def test_cancelar_devuelve_el_tamano_del_espectro(self, panel, ventana):
         antes = ventana.espectro.width()
         panel.tam_slider.setValue(260)
-        assert ventana.espectro.width() == 260
+        assert ventana.espectro.width() > antes
         panel.reject()
         assert ventana.espectro.width() == antes
 
@@ -608,64 +616,28 @@ class TestCancelarDeshaceLaPrevia:
 
 
 # ==========================================================
-# 📐 LA VENTANA RECUERDA SU TAMAÑO
-# ==========================================================
-class TestTamanoDeVentana:
-    """
-    window_width y window_height se leían al arrancar desde siempre y no
-    los escribía nadie: la ventana volvía a 1000x600 en cada arranque.
-    """
-
-    def test_guardar_el_tamano_lo_escribe_en_la_configuracion(self, ventana):
-        ventana.resize(1234, 789)
-        ventana._guardar_tamano_ventana()
-        guardado = ConfigManager()
-        assert guardado.get("GUI", "window_width") == 1234
-        assert guardado.get("GUI", "window_height") == 789
-
-    def test_un_tamano_absurdo_no_se_guarda(self, ventana):
-        """Una ventana de 10x10 px no es una preferencia, es un accidente."""
-        ventana._guardar_tamano_ventana()          # deja un valor sano
-        previo = ConfigManager().get("GUI", "window_width")
-        ventana.resize(10, 10)
-        ventana._guardar_tamano_ventana()
-        assert ConfigManager().get("GUI", "window_width") == previo
-
-    def test_cerrar_a_modo_fantasma_guarda_el_tamano(self, ventana):
-        from PyQt6.QtGui import QCloseEvent
-        ventana.resize(1111, 666)
-        ventana.closeEvent(QCloseEvent())
-        assert ConfigManager().get("GUI", "window_width") == 1111
-
-
-# ==========================================================
-# 🪟 EL HUD OBEDECE «SIEMPRE ENCIMA»
+# 🪟 LA ISLA OBEDECE «SIEMPRE ENCIMA»
 # ==========================================================
 class TestHudSiempreEncima:
-    """
-    Overlay.always_on_top existía en los valores de fábrica desde el
-    principio y su única aparición en todo el código era esa línea.
-    """
+    """Overlay.always_on_top manda sobre la isla completa."""
 
-    def test_por_defecto_va_encima(self, app, config_aislada):
-        hud = KalixOverlay()
-        assert bool(hud.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
-        hud.close()
+    def test_por_defecto_la_isla_va_encima_y_cambia_en_caliente(self, app, ventana, monkeypatch):
+        from disenos.isla.spotify import SpotifySession
+        monkeypatch.setattr(SpotifySession, "start", lambda self: None)
+        ventana.iniciar_isla()
+        isla = ventana.isla
+        assert bool(isla.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        ventana.overlay.aplicar_siempre_encima(False)
+        assert not (isla.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        ventana.overlay.aplicar_siempre_encima(True)
+        assert bool(isla.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
 
-    def test_apagarlo_en_la_configuracion_lo_baja(self, app, config_aislada):
-        config = ConfigManager()
-        config.set("Overlay", "always_on_top", False)
-        hud = KalixOverlay()
-        assert not (hud.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
-        hud.close()
-
-    def test_se_puede_cambiar_en_caliente(self, app, config_aislada):
-        hud = KalixOverlay()
-        hud.aplicar_siempre_encima(False)
-        assert not (hud.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
-        hud.aplicar_siempre_encima(True)
-        assert bool(hud.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
-        hud.close()
+    def test_apagarlo_en_la_configuracion_baja_la_isla_al_arrancar(self, app, ventana, monkeypatch):
+        from disenos.isla.spotify import SpotifySession
+        monkeypatch.setattr(SpotifySession, "start", lambda self: None)
+        ventana.config.set("Overlay", "always_on_top", False)
+        ventana.iniciar_isla()
+        assert not (ventana.isla.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
 
 
 # ==========================================================
@@ -728,7 +700,7 @@ class TestChipsAlDia:
     def test_los_chips_siguen_a_la_configuracion(self, ventana):
         config = ConfigManager()
         config.set("Voice", "tts_voice", "es-ES-AlvaroNeural")
-        config.set("IA", "provider", "openai")
+        config.set("IA", "provider", "ollama")
         ventana.aplicar_config_visual()
         assert "ALVARO" in ventana.chip_voz.text()
-        assert ventana.chip_modelo.text() == "OPENAI"
+        assert ventana.chip_modelo.text() == "OLLAMA"

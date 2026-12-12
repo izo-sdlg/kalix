@@ -41,27 +41,31 @@ def test_mimo_refleja_estados_ia_y_detalle(app, tmp_path):
 
     m = MascotaEscritorio(ConfigManager(tmp_path / "cfg.json"))
     m.set_estado("pensando")
-    m.set_detalle_ia("Consultando Gemini")
+    m.set_detalle_ia("Consultando IA")
     assert m.estado == "pensando"
-    assert "PENSANDO" in m.barra.estado.text()
+    assert m.barra.pulso_mimo._texto == "PENSANDO"
+    assert m.barra.estado.text() == "Consultando IA"
 
     m.set_estado("trabajando")
     m.set_detalle_ia("Creando archivo")
     assert m.estado == "trabajando"
-    assert "CREANDO ARCHIVO" in m.barra.estado.text()
+    assert m.barra.pulso_mimo._texto == "TRABAJANDO"
+    assert m.barra.estado.text() == "Creando archivo"
     pose = m._pose()
     assert pose["brazo"] != 0.0
     assert m.grab().width() > 0
-    m.close()
+    m.barra.close()
 
 
 def test_overlay_refleja_pensando_y_trabajando(app):
     hud = KalixOverlay()
     hud.set_estado("pensando", "Resumiendo búsqueda")
-    assert hud.lbl_estado.text() == "PENSANDO"
+    assert hud._estado_voz == "pensando"
+    assert hud.pulso_hud._texto == "PENSANDO"
     assert hud.lbl_detalle.text() == "Resumiendo búsqueda"
 
     hud.set_estado("trabajando", "Ejecutando comando")
-    assert hud.lbl_estado.text() == "TRABAJANDO"
+    assert hud._estado_voz == "trabajando"
+    assert hud.pulso_hud._texto == "TRABAJANDO"
     assert hud.lbl_detalle.text() == "Ejecutando comando"
     hud.close()

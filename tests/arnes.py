@@ -28,6 +28,7 @@ de condicionales por un registro de intenciones, la clasificación será
 directa y el trazado sobrará. Lo que debe sobrevivir es el golden que
 genera.
 """
+import importlib.util
 import io
 import json
 import os
@@ -127,15 +128,24 @@ def _restaurar_modulos():
             sys.modules[nombre] = anterior
 
 
-_sembrar_dobles()
-
-# El import tiene que ocurrir DESPUÉS de sembrar los dobles.
+# Cargar una copia aislada de kalix_neural ligada a los dobles, aunque otro
+# test anterior ya haya importado el módulo real en sys.modules.
 if str(RAIZ) not in sys.path:
     sys.path.insert(0, str(RAIZ))
 
-import kalix_neural  # noqa: E402
-
-_restaurar_modulos()
+_kalix_neural_previo = sys.modules.pop("kalix_neural", None)
+_sembrar_dobles()
+try:
+    _spec = importlib.util.spec_from_file_location("kalix_neural", ARCHIVO_DESPACHADOR)
+    kalix_neural = importlib.util.module_from_spec(_spec)
+    sys.modules["kalix_neural"] = kalix_neural
+    _spec.loader.exec_module(kalix_neural)
+finally:
+    _restaurar_modulos()
+    if _kalix_neural_previo is None:
+        sys.modules.pop("kalix_neural", None)
+    else:
+        sys.modules["kalix_neural"] = _kalix_neural_previo
 
 # El kill switch llama a os._exit(0), que mataría el proceso de pruebas
 # sin que pytest pudiera siquiera informar. Se neutraliza aquí.

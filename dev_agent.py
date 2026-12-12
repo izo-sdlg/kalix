@@ -1,7 +1,7 @@
 """
-KALIX - Agente de Desarrollo Autónomo (FASE 7.1)
-================================================
-Escribe, ejecuta, lee y modifica código Python, incluido el suyo propio.
+KALIX - Agente de Desarrollo Autónomo
+=====================================
+Escribe, ejecuta, lee y modifica código Python con validación de sintaxis y respaldo.
 
 Sobre la auto-edición (self edit)
 --------------------------------
@@ -205,35 +205,48 @@ class DevAgent:
     # ==========================================================
     # 📖 LECTURA DE CÓDIGO
     # ==========================================================
+    @staticmethod
+    def _ruta_contenida(raiz, filename):
+        raiz_real = os.path.realpath(raiz)
+        destino = os.path.realpath(os.path.join(raiz_real, filename))
+        try:
+            dentro = (os.path.normcase(os.path.commonpath([raiz_real, destino]))
+                      == os.path.normcase(raiz_real))
+        except ValueError:
+            return None
+        return destino if dentro and destino != raiz_real else None
+
     def _resolver_ruta(self, filename):
-        """Busca el archivo primero en kalix_scripts/ y luego en la raíz."""
-        candidato = os.path.join(self.scripts_dir, filename)
-        if os.path.exists(candidato):
-            return candidato
-        return os.path.join(str(project_root()), filename)
+        """Busca el archivo en kalix_scripts/ o en la raíz del proyecto, sin salir de ellas."""
+        nombre = os.fspath(filename) if filename is not None else ""
+        if not nombre or os.path.isabs(nombre) or os.path.splitdrive(nombre)[0]:
+            raise ValueError("La ruta debe ser relativa a la carpeta de scripts o al proyecto.")
+
+        candidato_scripts = self._ruta_contenida(self.scripts_dir, nombre)
+        if candidato_scripts is None:
+            raise ValueError("La ruta no puede salir de la carpeta permitida.")
+        if os.path.exists(candidato_scripts):
+            return candidato_scripts
+
+        candidato_raiz = self._ruta_contenida(str(project_root()), nombre)
+        if candidato_raiz is None:
+            raise ValueError("La ruta no puede salir del proyecto.")
+        return candidato_raiz
 
     def read_script(self, filename):
         """Lee el contenido de un archivo Python del proyecto."""
-        filepath = self._resolver_ruta(filename)
         try:
+            filepath = self._resolver_ruta(filename)
             if not os.path.exists(filepath):
                 return f"Error: No pude encontrar el archivo '{filename}'."
             with open(filepath, "r", encoding="utf-8") as f:
                 return f.read()
+        except ValueError as e:
+            return f"Error_Ruta: {e}"
         except Exception as e:
             return f"Error leyendo el archivo: {str(e)}"
 
-    def update_script(self, filename, new_code):
-        """
-        Sobrescribe un archivo. Mantiene la firma original por compatibilidad,
-        pero ahora delega en self_edit(), que valida y respalda antes de tocar
-        nada. Devuelve (exito, mensaje).
-        """
-        return self.self_edit(filename, new_code)
-
-    # ==========================================================
-    # 🧬 AUTO-EDICIÓN PROTEGIDA (SELF EDIT)
-    # ==========================================================
+    # Auto-edición protegida
     def es_critico(self, filename):
         """¿Este archivo es imprescindible para que KALIX arranque?"""
         return os.path.basename(filename).lower() in self.ARCHIVOS_CRITICOS
@@ -308,7 +321,10 @@ class DevAgent:
         if not valido:
             return False, f"No escribí nada: el código nuevo no compila. {mensaje}"
 
-        filepath = self._resolver_ruta(filename)
+        try:
+            filepath = self._resolver_ruta(filename)
+        except ValueError as e:
+            return False, f"Error_Ruta: {e}"
         existia = os.path.exists(filepath)
 
         # --- Barrera 2: copia de seguridad ---
@@ -386,7 +402,10 @@ class DevAgent:
             return False, f"Solo tengo {len(copias)} copias de '{filename}'."
 
         origen = os.path.join(self.backups_dir, copias[indice])
-        destino = self._resolver_ruta(filename)
+        try:
+            destino = self._resolver_ruta(filename)
+        except ValueError as e:
+            return False, f"Error_Ruta: {e}"
 
         # Antes de restaurar, respaldamos el estado actual: si la restauración
         # tampoco era lo que se quería, todavía se puede volver atrás.

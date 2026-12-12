@@ -29,9 +29,20 @@ class RGBController:
         "verde lima": (128, 255, 0),
     }
 
+    @staticmethod
+    def _resolver_puerto(port, env_var, defecto):
+        candidato = port if port not in (None, "") else os.getenv(env_var)
+        if candidato is None or not str(candidato).strip():
+            return defecto
+        try:
+            numero = int(str(candidato).strip())
+            return numero if 1 <= numero <= 65535 else defecto
+        except (TypeError, ValueError):
+            return defecto
+
     def __init__(self, host=None, port=None):
-        self.host = host or os.getenv("OPENRGB_HOST", "127.0.0.1")
-        self.port = int(port or os.getenv("OPENRGB_PORT", 6742))
+        self.host = (host or os.getenv("OPENRGB_HOST") or "").strip() or "127.0.0.1"
+        self.port = self._resolver_puerto(port, "OPENRGB_PORT", 6742)
 
     def _conectar(self):
         """Conexión perezosa: solo se conecta cuando hace falta, para no
@@ -40,22 +51,10 @@ class RGBController:
         return OpenRGBClient(address=self.host, port=self.port, name="KALIX")
 
     def _resolver_color(self, nombre_color):
-        clave = nombre_color.strip().lower()
-        for a, b in zip("áéíóú", "aeiou"):
+        clave = str(nombre_color or "").strip().lower()
+        for a, b in zip("áéíóúü", "aeiouu"):
             clave = clave.replace(a, b)
         return self.COLORES.get(clave)
-
-    def listar_dispositivos(self):
-        """Devuelve los nombres de los dispositivos RGB detectados."""
-        try:
-            cliente = self._conectar()
-            nombres = [dispositivo.name for dispositivo in cliente.devices]
-            cliente.disconnect()
-            if not nombres:
-                return "OpenRGB está conectado, pero no detecta ningún dispositivo RGB."
-            return "Dispositivos RGB detectados: " + ", ".join(nombres) + "."
-        except Exception as e:
-            return f"No pude conectar con OpenRGB: {e}. Verifica que la app esté abierta con el servidor SDK activo."
 
     def set_color(self, nombre_color):
         """Aplica un color estático a todos los dispositivos RGB."""

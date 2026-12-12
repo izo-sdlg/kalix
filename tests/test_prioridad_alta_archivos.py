@@ -256,3 +256,42 @@ def test_conversion_no_admite_ruta_como_formato(conversion):
     assert "formato válido" in procesador.convertir_archivo("audio", "mp3/../../fuera")
     assert origen.read_bytes() == b"AUDIO ORIGINAL"
     ejecutar.assert_not_called()
+
+
+@pytest.mark.parametrize("malo", ["../fuera.txt", r"..\fuera.txt", "sub/fuera.txt", "..", "C:\\fuera.txt"])
+def test_file_controller_bloquea_path_traversal(controlador, tmp_path, malo):
+    carpeta = tmp_path / "base"
+    carpeta.mkdir()
+    assert "no es válido" in controlador.crear_archivo(malo, "x", str(carpeta))
+    origen = carpeta / "uno.txt"
+    origen.write_text("ok", encoding="utf-8")
+    controlador.buscador = SimpleNamespace(find_file=lambda q: str(origen))
+    assert "no es válido" in controlador.renombrar_archivo("uno", malo)
+    assert origen.exists()
+
+
+def test_mover_entre_discos_usa_shutil_move_y_ffmpeg_usa_utf8(archivos, conversion, monkeypatch):
+    import errno
+    import shutil
+    controlador, origen, destino_dir = archivos
+    monkeypatch.setattr(os, "rename", Mock(side_effect=OSError(errno.EXDEV, "cross-device")))
+    movidos = []
+    move_real = shutil.move
+
+    def move_rastreado(src, dst):
+        movidos.append((src, dst))
+        return move_real(src, dst)
+
+    monkeypatch.setattr(shutil, "move", move_rastreado)
+    resp = controlador.mover_archivo("notas", str(destino_dir))
+    assert resp.startswith("Archivo movido")
+    assert len(movidos) == 1
+    assert (destino_dir / "notas.txt").read_bytes() == b"ORIGINAL"
+
+    procesador, _, ejecutar = conversion
+    ejecutar.side_effect = ffmpeg_ficticio
+    procesador.convertir_archivo("audio", "mp3")
+    kwargs = ejecutar.call_args.kwargs
+    assert kwargs["encoding"] == "utf-8"
+    assert kwargs["errors"] == "replace"
+    assert "creationflags" in kwargs

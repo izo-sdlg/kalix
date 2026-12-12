@@ -43,18 +43,16 @@ class RouterSinRed(LLMRouter):
 
     def __init__(self, config=None):
         self.config = config
-        self.chat_session = None
-        self.client_gemini = None
-        self.default_model = "gemini-2.5-flash"
-        self.memory = None  # _enriquecer_con_memoria lo tolera y sigue
-        self.openai_key = "sk-falsa"
-        self.openai_model = "gpt-6-luna"
+        self.default_provider = "agy_cli"
+        self.default_model = "gemini-4-hydrogen-low"
+        self.agy_fast_model = "gemini-4-hydrogen-low"
+        self.agy_model = ""
+        self.agy_effort = "medium"
+        self.memory = None
         self.ollama_model = "phi3:latest"
         self.ollama_url = "http://localhost:11434"
-        self._historial_openai = []
-        import threading
-        self._openai_lock = threading.RLock()
         self.ultimo_proveedor = None
+        self.ultimo_error_respaldo = ""
         self._limitados_hasta = {}
         self.personalidad_nombre, self.personalidad = self._cargar_personalidad()
 
@@ -238,25 +236,19 @@ class TestRouterLaLee:
 
 
 class TestLlegaAlProveedor:
-    def test_openai_manda_la_elegida_como_mensaje_system(self, monkeypatch):
+    def test_agy_manda_la_elegida_como_system_prompt(self):
+        from types import SimpleNamespace
         router = RouterSinRed(ConfigFalsa(personalidad="tecnica"))
         capturado = {}
 
-        class RespuestaFalsa:
-            status_code = 200
+        def consultar_falso(**kwargs):
+            capturado.update(kwargs)
+            return SimpleNamespace(texto="ok", sesion_id=None)
 
-            @staticmethod
-            def json():
-                return {"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]}
+        router.cli_runner = SimpleNamespace(consultar_agy=consultar_falso)
+        router.query_agy_cli("hola")
 
-        def post_falso(url, headers=None, json=None, timeout=None):
-            capturado.update(json)
-            return RespuestaFalsa()
-
-        monkeypatch.setattr("llm_router.requests.post", post_falso)
-        router.query_openai("hola")
-
-        assert capturado["instructions"] == personalidades.construir("tecnica")
+        assert capturado["system_prompt"] == personalidades.construir("tecnica")
 
     def test_ollama_manda_la_elegida_en_el_campo_system(self, monkeypatch):
         router = RouterSinRed(ConfigFalsa(personalidad="cercana"))
@@ -291,7 +283,7 @@ class TestQuienContestoDeVerdad:
     #: La máquina del Arquitecto: Gemini de nube y Ollama en local, sin
     #: clave de OpenAI. Es la combinación en la que el respaldo pasa
     #: de un modelo grande a uno pequeño de golpe.
-    COMO_LA_MAQUINA_REAL = {"gemini", "ollama"}
+    COMO_LA_MAQUINA_REAL = {"agy_cli", "ollama"}
 
     def _router(self, respuestas):
         prueba = self
@@ -308,20 +300,22 @@ class TestQuienContestoDeVerdad:
 
         return RouterDoble(ConfigFalsa(personalidad="tecnica"))
 
-    def test_registra_al_proveedor_que_respondio_por_respaldo(self):
+    def test_registra_al_proveedor_que_respondio_por_respaldo(self, monkeypatch):
+        import llm_router
         from llm_router import LimiteExcedido
 
+        monkeypatch.setattr(llm_router.time, "sleep", lambda s: None)
         router = self._router({
-            "gemini": LimiteExcedido("cuota diaria agotada", "gemini"),
+            "agy_cli": LimiteExcedido("cuota diaria agotada", "agy_cli"),
             "ollama": "respuesta de phi3",
         })
-        assert router.generate("hola", provider="gemini") == "respuesta de phi3"
+        assert router.generate("hola", provider="agy_cli") == "respuesta de phi3"
         assert router.ultimo_proveedor == "ollama"
 
     def test_en_el_camino_normal_registra_al_que_se_pidio(self):
-        router = self._router({"gemini": "respuesta de gemini"})
-        router.generate("hola", provider="gemini")
-        assert router.ultimo_proveedor == "gemini"
+        router = self._router({"agy_cli": "respuesta de agy"})
+        router.generate("hola", provider="agy_cli")
+        assert router.ultimo_proveedor == "agy_cli"
 
 
 class TestCambioEnCaliente:
@@ -370,66 +364,6 @@ class TestCambioEnCaliente:
         """
         router = RouterSinRed(ConfigFalsa(personalidad="seca"))
         assert router.aplicar_personalidad() is False
-
-    def test_gemini_rehace_la_sesion_sin_perder_la_conversacion(self):
-        """
-        Gemini hornea el prompt de sistema al crear la sesión, así que
-        cambiar de personalidad obliga a rehacerla. Rehacerla en seco le
-        borraría a KALIX de qué se estaba hablando, y eso se nota en la
-        frase siguiente.
-        """
-        pytest.importorskip("google.genai")
-
-        class SesionFalsa:
-            def __init__(self, historial):
-                self._historial = historial
-
-            def get_history(self):
-                return self._historial
-
-        class ClienteFalso:
-            def __init__(self):
-                self.chats = self
-                self.recibido = {}
-
-            def create(self, **kwargs):
-                self.recibido = kwargs
-                return SesionFalsa([])
-
-        config = ConfigFalsa(personalidad="kalix")
-        router = RouterSinRed(config)
-        router.client_gemini = ClienteFalso()
-        router.chat_session = SesionFalsa(["de qué hablábamos"])
-
-        config.datos["IA"]["personalidad"] = "seca"
-        assert router.aplicar_personalidad() is True
-
-        recibido = router.client_gemini.recibido
-        assert recibido["history"] == ["de qué hablábamos"]
-        assert recibido["config"].system_instruction == personalidades.construir("seca")
-
-    def test_si_no_se_puede_rehacer_la_sesion_gemini_sigue_hablando(self):
-        """
-        Perder la sesión dejaría a Gemini fuera hasta el próximo arranque.
-        Vale más seguir contestando con el tono anterior que callarse.
-        """
-        class ClienteRoto:
-            def __init__(self):
-                self.chats = self
-
-            def create(self, **_kwargs):
-                raise RuntimeError("el SDK dijo que no")
-
-        config = ConfigFalsa(personalidad="kalix")
-        router = RouterSinRed(config)
-        router.client_gemini = ClienteRoto()
-        sesion_original = object()
-        router.chat_session = sesion_original
-
-        config.datos["IA"]["personalidad"] = "mentor"
-        router.aplicar_personalidad()
-
-        assert router.chat_session is sesion_original
 
     def test_editar_el_texto_personalizado_tambien_cuenta_como_cambio(self):
         config = ConfigFalsa(personalidad="personalizada",

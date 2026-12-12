@@ -190,11 +190,139 @@ def test_spec_empaqueta_gestos_y_busqueda_frozen_encuentra_recurso(tmp_path, mon
     vad = biblioteca / "assets" / "silero_vad_v6.onnx"
     vad.parent.mkdir(parents=True)
     vad.write_bytes(b"VAD de prueba")
-    espacio = {"Path": Path, "SPECPATH": str(paquete),
-               "get_package_paths": lambda nombre: (str(tmp_path), str(biblioteca))}
-    exec(compile(ast.Module(body=cuerpo,type_ignores=[]), "KALIX.spec", "exec"), espacio)
+    daniela = paquete / "modelos" / "voz-daniela"
+    daniela.mkdir(parents=True)
+    for nombre in ("es_AR-daniela-high.onnx", "es_AR-daniela-high.onnx.json", "MODEL_CARD"):
+        (daniela / nombre).write_bytes(b"voz daniela")
+    espacio = {
+        "Path": Path, "SPECPATH": str(paquete),
+        "collect_data_files": lambda *a, **k: [("piper_data", "piper/espeak-ng-data")],
+        "get_package_paths": lambda nombre: (str(tmp_path), str(biblioteca)),
+    }
+    exec(compile(ast.Module(body=cuerpo, type_ignores=[]), "KALIX.spec", "exec"), espacio)
     assert (str(modelo), "modelos") in espacio["datas"]
     assert (str(vad), "faster_whisper/assets") in espacio["datas"]
+    assert (str(daniela / "es_AR-daniela-high.onnx"), "modelos/voz-daniela") in espacio["datas"]
     vad.unlink()
     with pytest.raises(FileNotFoundError, match="modelo VAD"):
-        exec(compile(ast.Module(body=cuerpo,type_ignores=[]), "KALIX.spec", "exec"), espacio)
+        exec(compile(ast.Module(body=cuerpo, type_ignores=[]), "KALIX.spec", "exec"), espacio)
+
+
+def test_ajustes_antigravity_aplican_en_caliente_snapshot_y_restablecer(app, tmp_path, monkeypatch):
+    import kalix_paths
+    from config_manager import ConfigManager
+    from kalix_settings import SettingsWindow
+    from voice_engine import VoiceEngine
+
+    monkeypatch.setattr(kalix_paths, "data_root", lambda: tmp_path)
+    monkeypatch.setattr(VoiceEngine, "listar_microfonos", staticmethod(lambda: []))
+    runner = SimpleNamespace(_workspace_dir=None)
+    brain = SimpleNamespace(
+        agy_fast_model="gemini-4-hydrogen-low",
+        agy_model="",
+        agy_effort="medium",
+        default_provider="agy_cli",
+        default_model="gemini-4-hydrogen-low",
+        cli_runner=runner,
+        aplicar_personalidad=Mock(return_value=False),
+    )
+    ventana_falsa = SimpleNamespace(
+        modo_isla=True,
+        neural=SimpleNamespace(config=ConfigManager(), brain=brain),
+    )
+    panel = SettingsWindow(ventana_falsa)
+    try:
+        snap = panel._snapshot_reinicio()
+        for clave in ("agy_fast_model", "agy_model", "agy_effort", "agent_workspace"):
+            assert clave in snap
+
+        panel.input_agy_fast_model.setText("modelo-rapido-nuevo")
+        panel.input_agy_model.setText("modelo-agente-nuevo")
+        panel.combo_effort_agy.setCurrentIndex(panel.combo_effort_agy.findData("high"))
+        panel.input_workspace_agente.setText(str(tmp_path / "mi_ws"))
+
+        panel.config.set_many({
+            "IA": {"agy_fast_model": "modelo-rapido-nuevo", "agy_model": "modelo-agente-nuevo", "agy_effort": "high"},
+            "Paths": {"agent_workspace": str(tmp_path / "mi_ws")},
+        })
+        resumen = panel._aplicar_en_caliente()
+        assert "Antigravity CLI" in resumen
+        assert panel._agy_aplicado_en_caliente is True
+        assert brain.agy_fast_model == "modelo-rapido-nuevo"
+        assert brain.agy_model == "modelo-agente-nuevo"
+        assert brain.agy_effort == "high"
+        assert runner._workspace_dir == str(tmp_path / "mi_ws")
+
+        panel._restablecer_ia()
+        assert panel.input_agy_fast_model.text() == "gemini-4-hydrogen-low"
+        assert panel.input_agy_model.text() == ""
+        assert panel.combo_effort_agy.currentData() == "medium"
+        assert panel.input_workspace_agente.text() == ""
+
+        # En modo isla, spin_umbral no queda aplastado a 34 px y el botón Google mantiene texto corto.
+        import kalix_settings
+        monkeypatch.setattr(kalix_settings.QMessageBox, "information", lambda *a, **k: None)
+        panel.show()
+        panel._ir_a_seccion(2)
+        app.processEvents()
+        assert panel.spin_umbral.width() >= 150
+        panel._mostrar_conexion_google((True, "OK"), None)
+        assert panel.btn_conectar_google.text() == "Conectar cuenta"
+    finally:
+        panel.close()
+        panel.deleteLater()
+        app.processEvents()
+
+
+def test_medir_ruido_eco_y_ofrecer_reinicio_seguros_al_cerrar(app, tmp_path, monkeypatch):
+    import kalix_paths
+    import kalix_settings
+    from kalix_settings import SettingsWindow
+    from voice_engine import VoiceEngine
+
+    monkeypatch.setattr(kalix_paths, "data_root", lambda: tmp_path)
+    monkeypatch.setattr(VoiceEngine, "listar_microfonos", staticmethod(lambda: []))
+    ventana_falsa = SimpleNamespace(reiniciar_kalix=lambda: False)
+    panel = SettingsWindow(ventana_falsa)
+    try:
+        panel._panel_cerrado = True
+        panel.spin_umbral.setValue(123)
+        panel._mostrar_ruido(500.0, "")
+        panel._mostrar_eco(300.0, 450.0, "")
+        assert panel.spin_umbral.value() == 123
+
+        critico = Mock()
+        monkeypatch.setattr(kalix_settings.QMessageBox, "critical", critico)
+
+        class DialogoFake:
+            class ButtonRole:
+                AcceptRole = 0
+                RejectRole = 1
+            class Icon:
+                Question = 0
+            def __init__(self, parent=None):
+                self._btn = None
+            def setWindowTitle(self, *a): pass
+            def setIcon(self, *a): pass
+            def setText(self, *a): pass
+            def setInformativeText(self, *a): pass
+            def addButton(self, texto, rol):
+                obj = object()
+                if "Reiniciar" in texto:
+                    self._btn = obj
+                return obj
+            def setDefaultButton(self, b): pass
+            def exec(self): return 0
+            def clickedButton(self): return self._btn
+
+        DialogoFake.critical = critico
+        DialogoFake.warning = Mock()
+        monkeypatch.setattr(kalix_settings, "QMessageBox", DialogoFake)
+        panel._ofrecer_reinicio("Aplicado.")
+        critico.assert_called_once()
+        # No pasa el diálogo recién aceptado (panel) como padre del QMessageBox.
+        assert critico.call_args.args[0] is not panel
+    finally:
+        panel.close()
+        panel.deleteLater()
+        app.processEvents()

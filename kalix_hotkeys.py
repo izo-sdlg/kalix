@@ -76,7 +76,7 @@ def traducir_combinacion(texto):
             traducidas.append(f"<{_TECLAS_ESPECIALES[parte]}>")
         elif len(parte) == 1:
             traducidas.append(parte)
-        elif parte.startswith("f") and parte[1:].isdigit():
+        elif parte.startswith("f") and parte[1:].isdigit() and 1 <= int(parte[1:]) <= 24:
             traducidas.append(f"<{parte}>")
         else:
             return None  # no sabemos qué tecla es: mejor decirlo
@@ -150,12 +150,18 @@ class AtajoDeEmergencia:
             return False
 
     def detener(self):
-        if self._escucha is not None:
+        escucha = self._escucha
+        self._escucha = None
+        if escucha is not None:
             try:
-                self._escucha.stop()
+                escucha.stop()
             except Exception:
                 pass
-            self._escucha = None
+            if threading.current_thread() is not escucha and hasattr(escucha, "join"):
+                try:
+                    escucha.join(timeout=0.5)
+                except Exception:
+                    pass
 
     def pulsar(self):
         """
@@ -173,7 +179,10 @@ class AtajoDeEmergencia:
             # proceso se va. Tras un freno sí, para poder encadenar.
             self._ultima_pulsacion = 0.0 if doble else ahora
 
-        if doble and self.al_apagar is not None:
-            self.al_apagar()
-        else:
-            self.al_frenar()
+        callback = self.al_apagar if (doble and self.al_apagar is not None) else self.al_frenar
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception as e:
+            print(f"[ATAJO EMERGENCIA] ⚠️ Error en callback: {e}")

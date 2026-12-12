@@ -27,9 +27,8 @@ detector_caras = raiz / 'haarcascade_frontalface_default.xml'
 if detector_caras.is_file():
     datas.append((str(detector_caras), '.'))
 binaries = []
-# PyAudioWPatch loads this top-level extension for playback echo detection.
 # cli_brain se importa de forma diferida desde llm_router/kalix_settings.
-hiddenimports = ['_portaudiowpatch', 'cli_brain']
+hiddenimports = ['cli_brain']
 tmp_ret = collect_all('chromadb')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 

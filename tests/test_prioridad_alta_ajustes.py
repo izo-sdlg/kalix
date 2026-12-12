@@ -172,7 +172,6 @@ def panel_ficticio(tmp_path):
             return Campo()
     panel = Panel()
     panel.current_download_folder = panel._default_download_folder = str(tmp_path)
-    panel.current_bg_path = ""
     panel.current_panel_rgb = "30,30,46"
     panel.current_text_color = panel.current_accent_color = "#ffffff"
     panel.current_screenshot_folder = panel.current_scripts_folder = str(tmp_path)
@@ -244,8 +243,24 @@ def test_configmanager_devuelve_falso_y_conserva_json_y_snapshot_si_no_publica(t
     assert resultado is False
     assert ruta.read_bytes() == anterior
     assert config._snapshot_guardado == snapshot
+    if metodo != "save_config":
+        esperado_memoria = "estricto" if metodo == "reset_category" else "normal"
+        assert config.get("System", "security_level") == esperado_memoria
     assert not list(tmp_path.glob("*.tmp"))
     publicar.assert_called_once()
+
+
+def test_configmanager_get_none_no_reconstruye_defaults(tmp_path, monkeypatch):
+    ruta = tmp_path / "config_cache.json"
+    config = ConfigManager(ruta)
+    contador = Mock(side_effect=config._default_config)
+    monkeypatch.setattr(config, "_default_config", contador)
+
+    for _ in range(5):
+        assert config.get("Mascota", "posicion") is None
+        assert config.get("CategoriaInexistente", "clave") is None
+
+    contador.assert_not_called()
 
 
 @pytest.mark.parametrize("metodo", ["save_config", "set", "set_many", "reset_category"])
@@ -322,7 +337,7 @@ def test_fallo_entorno_no_retrasa_seguridad_y_privacidad_persistidas(ajustes, tm
         return abrir_real(ruta, modo, *args, **kwargs)
 
     def escribir_clave(ruta, clave, valor):
-        if clave == "GEMINI_API_KEY":
+        if clave == "OLLAMA_URL":
             raise PermissionError("Clave no publicable")
         return True, clave, valor
     escribir_env = Mock(side_effect=escribir_clave)
@@ -347,26 +362,28 @@ def test_fallo_entorno_no_retrasa_seguridad_y_privacidad_persistidas(ajustes, tm
         escribir_env.assert_not_called()
         assert not entorno.exists() and not variables
     else:
-        assert "GEMINI_API_KEY" in mensajes.warning.call_args.args[-1]
-        assert "GEMINI_API_KEY" not in variables
+        assert "OLLAMA_URL" in mensajes.warning.call_args.args[-1]
+        assert "OLLAMA_URL" not in variables
     mensajes.information.assert_not_called()
     panel._snapshot_reinicio.assert_not_called()
     panel.accept.assert_not_called()
 
 
-@pytest.mark.parametrize("proveedor", ["gemini", "openai", "ollama"])
-def test_guardado_correcto_conserva_modelo_por_proveedor_y_ofrece_reinicio(ajustes, tmp_path, proveedor):
+@pytest.mark.parametrize("proveedor,esperado", [
+    ("agy_cli", "modelo-agy_cli"),
+    ("ollama", "modelo-ollama"),
+])
+def test_guardado_correcto_conserva_modelo_por_proveedor_y_ofrece_reinicio(ajustes, tmp_path, proveedor, esperado):
     neural, editor, _ = ajustes
     panel = panel_ficticio(tmp_path)
     panel.config = editor
     panel.main_window = SimpleNamespace(neural=neural)
     panel.combo_seguridad = SimpleNamespace(currentText=lambda: "estricto")
     panel.check_historial = SimpleNamespace(isChecked=lambda: False)
-    panel.check_gemini_simple = SimpleNamespace(isChecked=lambda: True)
+    panel.check_respaldo = SimpleNamespace(isChecked=lambda: True)
     panel.combo_proveedor = SimpleNamespace(currentData=lambda: proveedor)
-    for nombre in ("gemini", "openai", "ollama"):
-        setattr(panel, "combo_modelo_" + nombre,
-                SimpleNamespace(currentText=lambda n=nombre: "modelo-" + n))
+    panel.input_agy_fast_model = SimpleNamespace(text=lambda: "modelo-agy_cli")
+    panel.combo_modelo_ollama = SimpleNamespace(currentText=lambda: "modelo-ollama")
     panel._estado_inicial_reinicio = {"provider": "anterior"}
     panel._ofrecer_reinicio = Mock()
     aplicar = metodos("kalix_settings.py", "SettingsWindow", {"_aplicar_en_caliente"})["_aplicar_en_caliente"]
@@ -383,8 +400,8 @@ def test_guardado_correcto_conserva_modelo_por_proveedor_y_ofrece_reinicio(ajust
     assert neural.config.get("IA", "save_history") is False
     assert neural.config.get("IA", "provider") == proveedor
     assert variables["DEFAULT_PROVIDER"] == proveedor
-    assert variables["DEFAULT_MODEL"] == "modelo-" + proveedor
-    assert any(llamada.args[1:] == ("DEFAULT_MODEL", "modelo-" + proveedor)
+    assert variables["DEFAULT_MODEL"] == esperado
+    assert any(llamada.args[1:] == ("DEFAULT_MODEL", esperado)
                for llamada in escribir_env.call_args_list)
     panel._ofrecer_reinicio.assert_called_once()
     mensajes.warning.assert_not_called()

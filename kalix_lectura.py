@@ -1,6 +1,10 @@
 """Marcadores de fallo de los lectores; el contenido puede mencionar errores."""
 
 PREFIJOS_ERROR_ARCHIVO = ("Error_Archivo:", "Error_Formato:", "Error_Lectura:")
+PREFIJOS_ERROR_VISUAL = (
+    "Error: no pude leer la pantalla:",
+    "Error: no pude leer la región:",
+)
 ERRORES_VISUALES = frozenset({
     "Error: No pude ver la pantalla.",
     "Error: No pude capturar esa región de la pantalla.",
@@ -11,8 +15,10 @@ ERRORES_VISUALES = frozenset({
 
 
 def es_error_archivo(contenido):
-    return contenido.startswith(PREFIJOS_ERROR_ARCHIVO)
+    return isinstance(contenido, str) and contenido.startswith(PREFIJOS_ERROR_ARCHIVO)
 
 
 def es_error_visual(contenido):
-    return contenido in ERRORES_VISUALES
+    return isinstance(contenido, str) and (
+        contenido in ERRORES_VISUALES or contenido.startswith(PREFIJOS_ERROR_VISUAL)
+    )

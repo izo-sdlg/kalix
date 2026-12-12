@@ -79,7 +79,6 @@ def reproducir_toma(datos, configuracion=None, diagnosticar=False):
     config.setdefault("confirmacion_apertura", 1)
     # Las tomas anteriores olvidaban identidad al perder confianza de llave.
     config.setdefault("identidad_pareja_estricta", False)
-    # Antes del ajuste medido del 11/10, señalar no admitía un recorrido corto.
     config.setdefault("desplazamiento_indice_minimo", None)
     config.setdefault("tolerancia_indice", 0.)
     config.update(configuracion or {})

@@ -86,8 +86,9 @@ def test_mostrar_es_opcion_de_arranque_sin_cambiar_preferencias(monkeypatch, mos
     import types
     import kalix_arranque
     ventana = Mock(return_value=17)
+    monkeypatch.delenv("KALIX_ENTRADA_APLAUSOS", raising=False)
     monkeypatch.setitem(sys.modules, "kalix_window", types.SimpleNamespace(main=ventana))
     monkeypatch.setattr(sys, "argv", ["KALIX.exe", *(["--mostrar"] if mostrar else [])])
     assert kalix_arranque.main() == 17
-    ventana.assert_called_once_with(mostrar=mostrar)
+    ventana.assert_called_once_with(mostrar=mostrar, animar_entrada=False, escena_inicial=None)
     assert sys.argv == ["KALIX.exe"]

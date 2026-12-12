@@ -12,27 +12,6 @@ from PyQt6.QtWidgets import QCheckBox, QFrame, QSizePolicy, QWidget
 
 OBSIDIANA = {
     "carcasa": "#08080a",
-    "fondo": "#0e0e12",
-    "superficie": "#141419",
-    "superficie_alta": "#1a1a21",
-    "control": "#1c1c23",
-    "control_hover": "#26262f",
-    "control_activo": "#2f2f3b",
-    "borde": "rgba(255, 255, 255, 0.08)",
-    "borde_hover": "rgba(255, 255, 255, 0.16)",
-    "borde_foco": "rgba(255, 255, 255, 0.30)",
-    "texto": "#f5f5f7",
-    "texto_sec": "#a1a1aa",
-    "texto_tenue": "#71717a",
-    # Luces ambientales semánticas
-    "voz": "#5eb6ff",
-    "ambar": "#e69f45",
-    "verde": "#4fd18b",
-    "enfoque": "#8e7ce6",
-    "coral": "#e06c75",
-    "menta": "#5ec4a8",
-    "azul": "#68a4df",
-    "cobre": "#c99672",
 }
 
 
@@ -656,12 +635,6 @@ def dibujar_icono(painter, nombre, rect, color, grosor=1.65):
         painter.drawLine(QPointF(10.0, 4.4), QPointF(14.0, 4.4))
         painter.drawLine(QPointF(14.0, 4.4), QPointF(15.5, 6.5))
         painter.drawEllipse(QPointF(12, 12.6), 3.1, 3.1)
-    elif nombre == "ojo":
-        arco_s = QPainterPath(QPointF(3.6, 12))
-        arco_s.quadTo(12, 5.2, 20.4, 12)
-        arco_s.quadTo(12, 18.8, 3.6, 12)
-        painter.drawPath(arco_s)
-        painter.drawEllipse(QPointF(12, 12), 2.4, 2.4)
     elif nombre == "brillo":
         estrella = QPainterPath(QPointF(12, 3.8))
         estrella.quadTo(12, 12, 20.2, 12)
@@ -688,12 +661,6 @@ def dibujar_icono(painter, nombre, rect, color, grosor=1.65):
         bandeja.lineTo(19, 18.8)
         bandeja.lineTo(19, 15.8)
         painter.drawPath(bandeja)
-    elif nombre == "flecha":
-        painter.drawLine(QPointF(5.2, 12), QPointF(18.5, 12))
-        punta = QPainterPath(QPointF(13.6, 7.2))
-        punta.lineTo(18.6, 12)
-        punta.lineTo(13.6, 16.8)
-        painter.drawPath(punta)
     elif nombre == "macro":
         painter.drawEllipse(QPointF(12, 12), 7.4, 7.4)
         painter.setBrush(c)

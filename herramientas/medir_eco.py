@@ -419,7 +419,7 @@ def cabecera(args, voz, config):
     indice = int(config.get("Voice", "mic_index", -1))
     efectivo = voz.recognizer.energy_threshold
     microfono = ("predeterminado de Windows" if indice < 0 else f"#{indice}")
-    if voz.palabra_clave_activa:
+    if getattr(voz, "palabra_clave_activa", False):
         puerta = (f"ACTIVA ({config.get('Voice', 'palabra_clave_modelo')}): "
                   f"cambia el resultado por completo")
     else:

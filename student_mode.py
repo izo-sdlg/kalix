@@ -1,8 +1,7 @@
 """
-KALIX - Modo Estudiante (FASE 3.5)
-==================================
-Suite académica: parafrasear, resumir, explicar, generar cuestionarios,
-resolver paso a paso, traducir y armar citas bibliográficas.
+KALIX - Modo Estudiante
+=======================
+Suite académica: parafrasear, resumir, explicar, cuestionarios, traducción y citas.
 
 Cómo consigue el texto
 ----------------------
@@ -35,6 +34,7 @@ class StudentMode:
         "medio": "un estudiante universitario de primer año",
         "avanzado": "un estudiante de posgrado con base técnica sólida",
         "niño": "un niño de 10 años, con analogías simples y cotidianas",
+        "nino": "un niño de 10 años, con analogías simples y cotidianas",
     }
 
     def __init__(self, brain, file_reader=None, vision_engine=None):
@@ -97,6 +97,8 @@ class StudentMode:
             contenido = self.file_reader.extract_text(archivo)
             if es_error_archivo(contenido):
                 return False, contenido
+            if not str(contenido or "").strip():
+                return False, "El archivo no contiene texto legible."
             self.ultimo_material = contenido
             return True, self._recortar(contenido)
 
@@ -105,7 +107,7 @@ class StudentMode:
             if not self.vision:
                 return False, "No tengo el córtex visual disponible."
             contenido = self.vision.read_screen(1)
-            if es_error_visual(contenido):
+            if es_error_visual(contenido) or not str(contenido or "").strip():
                 return False, "No logré leer texto en la pantalla."
             self.ultimo_material = contenido
             return True, self._recortar(contenido)
@@ -126,7 +128,8 @@ class StudentMode:
             respuesta = self.brain.generate(**argumentos)
             # La preparación oral pertenece a VoiceEngine. Limpiar símbolos aquí
             # alteraba también fórmulas, identificadores y código de la consola.
-            return respuesta.strip()
+            texto_limpio = str(respuesta or "").strip()
+            return texto_limpio or "No recibí respuesta del motor de IA."
         except Exception as e:
             return f"No pude procesar la petición académica: {e}"
 
@@ -170,9 +173,12 @@ class StudentMode:
 
     def explicar(self, tema, nivel="medio"):
         """Explica un concepto al nivel pedido."""
-        audiencia = self.NIVELES.get(str(nivel).lower(), self.NIVELES["medio"])
+        tema_limpio = str(tema or "").strip()
+        if not tema_limpio:
+            return "No entendí qué tema quieres que explique."
+        audiencia = self.NIVELES.get(str(nivel or "medio").strip().lower(), self.NIVELES["medio"])
         instruccion = (
-            f"Explica '{tema}' como se lo explicarías a {audiencia}. "
+            f"Explica '{tema_limpio}' como se lo explicarías a {audiencia}. "
             "Empieza por la idea central en una frase, luego desarrolla con un ejemplo "
             "concreto y cotidiano. Sin markdown ni viñetas: texto corrido para leer en voz alta."
         )
@@ -184,7 +190,10 @@ class StudentMode:
         if not ok:
             return material
 
-        cantidad = max(1, min(int(cantidad), 20))
+        try:
+            cantidad = max(1, min(int(cantidad), 20))
+        except (TypeError, ValueError):
+            cantidad = 5
         instruccion = (
             f"Genera {cantidad} preguntas de estudio sobre el siguiente material. "
             "Que evalúen comprensión real, no memorización literal. "
@@ -195,9 +204,12 @@ class StudentMode:
 
     def resolver_paso_a_paso(self, problema):
         """Resuelve un ejercicio mostrando el razonamiento, no solo el resultado."""
+        problema_limpio = str(problema or "").strip()
+        if not problema_limpio:
+            return "No entendí qué ejercicio quieres que resuelva."
         instruccion = (
             f"Resuelve este ejercicio paso a paso, explicando el porqué de cada paso "
-            f"para que se entienda el método y no solo el resultado:\n\n{problema}\n\n"
+            f"para que se entienda el método y no solo el resultado:\n\n{problema_limpio}\n\n"
             "Numera los pasos y termina con la respuesta final claramente señalada. "
             "Sin markdown."
         )
@@ -220,9 +232,12 @@ class StudentMode:
         Arma una cita bibliográfica a partir de datos sueltos dictados.
         datos: texto libre, ej. "libro Cien años de soledad, García Márquez, 1967, Sudamericana"
         """
+        datos_limpios = str(datos or "").strip()
+        if not datos_limpios:
+            return "No me diste datos suficientes para armar la cita."
         instruccion = (
             f"Construye una referencia bibliográfica en formato {estilo} (7ma edición si es APA) "
-            f"con estos datos:\n\n{datos}\n\n"
+            f"con estos datos:\n\n{datos_limpios}\n\n"
             "Si falta algún campo obligatorio, indícalo entre corchetes como [falta: editorial]. "
             "Devuelve solo la referencia formateada."
         )
