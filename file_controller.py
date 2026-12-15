@@ -89,6 +89,7 @@ class FileController:
 
     def crear_archivo(self, nombre_archivo, contenido="", carpeta="documentos"):
         """Crea un archivo de texto nuevo en la carpeta indicada (Documentos por defecto)."""
+        self.ultima_ruta_creada = None
         nombre_archivo = str(nombre_archivo or "").strip()
         if not nombre_archivo:
             return "No entendí qué nombre darle al archivo."
@@ -114,6 +115,7 @@ class FileController:
                     f.write(contenido)
             except FileExistsError:
                 return self._destino_ocupado(ruta)
+            self.ultima_ruta_creada = os.path.abspath(ruta)
             return f"Archivo '{nombre_archivo}' creado en {carpeta}."
         except Exception as e:
             return f"Error al crear el archivo: {e}"

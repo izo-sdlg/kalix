@@ -642,13 +642,11 @@ class SystemController:
 
             # 5. Escribimos el nombre de la canción o artista que pediste
             self._escribir_unicode(consulta)
-            time.sleep(1)
+            time.sleep(1.2)
 
-            # 6. Presionamos Enter para ir a los resultados y otro Enter para reproducir
-            pyautogui.press('enter')
-            time.sleep(1)
-            pyautogui.press('tab')
-            time.sleep(0.3)
+            # 6. En la búsqueda rápida (Ctrl+K) de Spotify Desktop un único
+            # Enter reproduce el primer resultado; mandar Tab + un segundo
+            # Enter después activa Play/Pause y detiene la pista recién iniciada.
             pyautogui.press('enter')
 
             return f"Buscando y reproduciendo '{consulta}' en Spotify."

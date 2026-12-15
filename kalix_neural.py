@@ -1147,6 +1147,15 @@ class NeuralThread(QThread):
                 handler=self._h_crea_un_archivo,
                 modo="empieza",
                 frases=["crea un archivo", "crea una nota", "crea el archivo"],
+                excluye=[
+                    "word", "docx", ".docx", "pdf", ".pdf",
+                    "excel", "xlsx", ".xlsx", "powerpoint", "pptx", ".pptx",
+                    "html", ".html", "python", ".py", "javascript", ".js",
+                    "css", ".css", "json", ".json", "csv", ".csv",
+                    "markdown", ".md", "diapositivas", "presentación", "presentacion",
+                    "hoja de cálculo", "hoja de calculo", "página web", "pagina web",
+                    "juego", "código", "codigo", "script", "programa",
+                ],
                 descripcion="Crea un archivo de texto, opcionalmente con contenido.",
             ),
             Intencion(
@@ -2948,6 +2957,62 @@ class NeuralThread(QThread):
                 return True
         return False
 
+    def _intentar_cambiar_plataforma_musica(self, texto, texto_lower):
+        """
+        Resuelve seguimientos como 'ahora en spotify', 'ponla en spotify' o
+        'ahora en youtube' reutilizando la última búsqueda musical reciente.
+        """
+        ultima = getattr(self, "_ultima_musica", None)
+        if not isinstance(ultima, dict):
+            return False
+        consulta = str(ultima.get("consulta") or "").strip()
+        ts = float(ultima.get("timestamp") or 0.0)
+        if not consulta or (ts > 0 and (time.time() - ts) > 900.0):
+            return False
+
+        normal = normalizar_intencion(texto_lower).strip(" .,;:¿?¡!")
+        plataforma = None
+        if normal in (
+            "en spotify", "ahora en spotify", "ponlo en spotify", "ponla en spotify",
+            "ponmelo en spotify", "ponmela en spotify", "hazlo en spotify",
+            "reproducelo en spotify", "reproducela en spotify", "mejor en spotify",
+            "cambialo a spotify", "cambiala a spotify", "pasalo a spotify",
+            "pon eso en spotify", "reproduce eso en spotify",
+        ):
+            plataforma = "spotify"
+        elif normal in (
+            "en youtube", "ahora en youtube", "ponlo en youtube", "ponla en youtube",
+            "ponmelo en youtube", "ponmela en youtube", "hazlo en youtube",
+            "reproducelo en youtube", "reproducela en youtube", "mejor en youtube",
+            "cambialo a youtube", "cambiala a youtube", "pasalo a youtube",
+            "pon eso en youtube", "reproduce eso en youtube",
+        ):
+            plataforma = "youtube"
+
+        if not plataforma:
+            return False
+
+        self.ultima_intencion = plataforma
+        if plataforma == "spotify":
+            self._ultima_musica = {
+                "consulta": consulta,
+                "plataforma": "spotify",
+                "timestamp": time.time(),
+            }
+            self.widget_signal.emit("Spotify", f"Buscando: {consulta}...", "🎵", 6000)
+            respuesta = self.manos.reproducir_en_spotify(consulta)
+        else:
+            self._ultima_musica = {
+                "consulta": consulta,
+                "plataforma": "youtube",
+                "timestamp": time.time(),
+            }
+            self.widget_signal.emit("YouTube", f"Reproduciendo: {consulta}", "▶️", 6000)
+            respuesta = self.manos.reproducir_en_youtube(consulta)
+        self._responder(f"[KALIX]: {respuesta}")
+        self._registrar_turno_local(texto, [str(respuesta)])
+        return True
+
     def _intentar_reabrir_archivo_reciente(self, texto_lower):
         """Abre de inmediato el último archivo del agente ante 'ábrelo', 'vuelve a abrirlo', etc."""
         normal = normalizar_intencion(texto_lower).strip(" .,;:¿?¡!")
@@ -3255,20 +3320,66 @@ class NeuralThread(QThread):
     # ------------------------------------------------------------
     # Manejadores: archivos
     # ------------------------------------------------------------
+    @staticmethod
+    def _es_creacion_archivo_generativa(texto_lower, resto):
+        """Distingue una petición de redactar/generar un documento de un .txt simple."""
+        normal = normalizar_intencion(texto_lower)
+        resto_norm = normalizar_intencion(resto).strip()
+        if not resto_norm:
+            return False
+        indicadores_formato = (
+            "word", "docx", "pdf", "excel", "xlsx", "powerpoint", "pptx",
+            "html", "python", "javascript", "css", "json", "csv", "markdown",
+            "diapositivas", "presentacion", "hoja de calculo", "pagina web",
+            "juego", "codigo", "script", "programa",
+        )
+        if any(re.search(rf"\b{re.escape(k)}\b", normal) for k in indicadores_formato):
+            return True
+        indicadores_generacion = (
+            "resumen", "informe", "ensayo", "articulo", "biografia", "guion",
+            "analisis", "explicacion", "historia sobre", "acerca de", "sobre ",
+            "en el que", "en la que", "donde se", "donde explique", "donde hable",
+            "que indique", "que explique", "que hable", "que describa",
+            "que resuma", "que contenga", "en mi escritorio", "en el escritorio",
+            "en descargas",
+        )
+        if any(k in resto_norm for k in indicadores_generacion):
+            return True
+        # Una nota simple sin "llamado" ni separador de contenido no suele tener
+        # más de 6 palabras; una frase larga suele ser una instrucción para la IA.
+        if (
+            " llamado " not in f" {normal} "
+            and " llamada " not in f" {normal} "
+            and len(resto_norm.split()) > 6
+        ):
+            return True
+        return False
+
     def _h_crea_un_archivo(self, texto, texto_lower):
         resto = self._recortar_prefijo(texto, texto_lower, ["crea un archivo llamado", "crea una nota llamada",
                        "crea el archivo llamado", "crea un archivo",
                        "crea una nota", "crea el archivo"])
 
         nombre, contenido = resto, ""
+        tiene_separador = False
         for separador in [" con el contenido ", " que diga "]:
             indice = resto.lower().find(separador)
             if indice >= 0:
                 nombre, contenido = resto[:indice], resto[indice + len(separador):]
+                tiene_separador = True
                 break
 
-        self._responder(
-            f"[KALIX]: {self.file_controller.crear_archivo(nombre.strip(), contenido.strip())}")
+        if not tiene_separador and self._es_creacion_archivo_generativa(texto_lower, resto):
+            usa_agente = getattr(self, "_usa_cerebro_cli_agente", None)
+            if callable(usa_agente) and usa_agente():
+                return self._ejecutar_con_agente(texto, texto_lower)
+            return self._chat_con_ia(texto)
+
+        respuesta = self.file_controller.crear_archivo(nombre.strip(), contenido.strip())
+        ruta_creada = getattr(self.file_controller, "ultima_ruta_creada", None)
+        if isinstance(ruta_creada, str) and ruta_creada:
+            self._registrar_abierto("archivo", ruta=ruta_creada)
+        self._responder(f"[KALIX]: {respuesta}")
 
     def _h_elimina_el_archivo(self, texto, texto_lower):
         consulta = quitar_palabras(
@@ -4437,6 +4548,11 @@ class NeuralThread(QThread):
             self.widget_signal.emit("Spotify", "Abriendo Spotify...", "🎵", 4000)
             self._responder(f"[KALIX]: {self.manos.abrir_programa('spotify')}")
             return
+        self._ultima_musica = {
+            "consulta": busqueda,
+            "plataforma": "spotify",
+            "timestamp": time.time(),
+        }
         self.widget_signal.emit("Spotify", f"Buscando: {busqueda}...", "🎵", 6000)
         self._responder(f"[KALIX]: {self.manos.reproducir_en_spotify(busqueda)}")
 
@@ -4449,6 +4565,12 @@ class NeuralThread(QThread):
                 "búscame", "buscame", "buscar", "busca", "busco",
                 "escuchar", "escucha", "en youtube", "youtube",
             ])
+        if busqueda:
+            self._ultima_musica = {
+                "consulta": busqueda,
+                "plataforma": "youtube",
+                "timestamp": time.time(),
+            }
         self.widget_signal.emit("YouTube", f"Reproduciendo: {busqueda}", "▶️", 6000)
         self._responder(f"[KALIX]: {self.manos.reproducir_en_youtube(busqueda)}")
 
@@ -4468,6 +4590,14 @@ class NeuralThread(QThread):
             self.widget_signal.emit(*widget)
         if texto_consola:
             self.terminal_signal.emit(texto_consola)
+
+        captura = getattr(self, "_captura_respuesta_local", None)
+        if isinstance(captura, list):
+            crudo = texto_consola if texto_consola is not None else texto_voz
+            if crudo and not str(crudo).lstrip().startswith(">>>"):
+                limpio_cap = quitar_etiqueta_de_consola(str(crudo)).strip()
+                if limpio_cap:
+                    captura.append(limpio_cap)
 
         dictado = texto_voz if texto_voz is not None else texto_consola
         if not dictado:
@@ -5203,6 +5333,43 @@ class NeuralThread(QThread):
 
         return self._trabajo_en_turno(funcion, mostrar)
 
+    _INTENCIONES_SIN_HISTORIAL_LOCAL = frozenset({
+        "borra_el_historial_de_conversaciones",
+        "programa_un",
+        "te_acuerdas",
+        "confirmar_accion",
+        "cancelar_accion",
+        "confirmar_envio",
+        "cancelar_envio",
+        "modo_silencio",
+        "kalix_despierta",
+        "gesto_clic",
+        "gesto_parar",
+        "gesto_colocar_ventana",
+        "gesto_pestana_siguiente",
+        "gesto_pestana_anterior",
+    })
+
+    def _contar_historial_corto(self):
+        brain = getattr(self, "brain", None)
+        historial = getattr(brain, "_historial_cli", None)
+        return len(historial) if isinstance(historial, list) else -1
+
+    def _registrar_turno_local(self, texto_usuario, fragmentos_respuesta):
+        """Anota una acción local en el historial corto para dar continuidad a la IA."""
+        if not fragmentos_respuesta:
+            return
+        resumen = " ".join(str(f).strip() for f in fragmentos_respuesta if str(f).strip()).strip()
+        if not resumen:
+            return
+        brain = getattr(self, "brain", None)
+        registrar = getattr(brain, "registrar_turno_corto", None)
+        if callable(registrar):
+            try:
+                registrar(texto_usuario, resumen, origen="local")
+            except Exception:
+                pass
+
     def procesar_comando(self, texto, origen="voz"):
         """
         Motor central de interpretación de comandos de KALIX.
@@ -5260,6 +5427,10 @@ class NeuralThread(QThread):
         intencion = self.registro.resolver(texto_lower, origen=origen)
         if intencion:
             self.ultima_intencion = intencion.id
+            captura_previa = getattr(self, "_captura_respuesta_local", None)
+            captura_actual = []
+            self._captura_respuesta_local = captura_actual
+            historial_antes = self._contar_historial_corto()
             try:
                 resultado = intencion.handler(texto, texto_lower)
             except Exception as e:
@@ -5270,7 +5441,16 @@ class NeuralThread(QThread):
                     f">>> [ERROR] La intención '{intencion.id}' falló: {e}",
                     "Algo falló al ejecutar ese comando.")
                 return False
-            return resultado is not False
+            finally:
+                self._captura_respuesta_local = captura_previa
+            exito = resultado is not False
+            if (
+                exito
+                and intencion.id not in self._INTENCIONES_SIN_HISTORIAL_LOCAL
+                and self._contar_historial_corto() == historial_antes
+            ):
+                self._registrar_turno_local(texto, captura_actual)
+            return exito
 
         # --- Salida por defecto: nadie la reclamó, va a la IA ---
         return self._chat_con_ia(texto)
@@ -5416,6 +5596,10 @@ class NeuralThread(QThread):
 
         reabrir = getattr(self, "_intentar_reabrir_archivo_reciente", None)
         if callable(reabrir) and reabrir(texto_lower):
+            return True
+
+        cambiar_musica = getattr(self, "_intentar_cambiar_plataforma_musica", None)
+        if callable(cambiar_musica) and cambiar_musica(texto, texto_lower):
             return True
 
         abrir_en_carpeta = getattr(self, "_intentar_abrir_en_carpeta_reciente", None)

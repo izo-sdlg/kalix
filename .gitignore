@@ -28,6 +28,7 @@ kalix_config.json
 venv/
 build/
 dist/
+dist_release/
 __pycache__/
 *.py[cod]
 *.egg-info/

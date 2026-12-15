@@ -2,9 +2,9 @@
   {
     "id": "kalix_despierta",
     "funcion": "procesar_comando",
-    "linea_condicion": 5226,
-    "cuerpo_ini": 5227,
-    "cuerpo_fin": 5229,
+    "linea_condicion": 5393,
+    "cuerpo_ini": 5394,
+    "cuerpo_fin": 5396,
     "frases": [
       "^(?:despierta|vuelve a escuchar|activate|reanudar escucha)\\b"
     ],
@@ -13,9 +13,9 @@
   {
     "id": "deja_de_escuchar",
     "funcion": "procesar_comando",
-    "linea_condicion": 5231,
-    "cuerpo_ini": 5232,
-    "cuerpo_fin": 5235,
+    "linea_condicion": 5398,
+    "cuerpo_ini": 5399,
+    "cuerpo_fin": 5402,
     "frases": [
       "^(?:deja de escuchar|modo silencio|suspender escucha|vete a dormir)\\b"
     ],
@@ -24,9 +24,9 @@
   {
     "id": "apagate",
     "funcion": "procesar_comando",
-    "linea_condicion": 5246,
-    "cuerpo_ini": 5247,
-    "cuerpo_fin": 5257,
+    "linea_condicion": 5413,
+    "cuerpo_ini": 5414,
+    "cuerpo_fin": 5424,
     "frases": [],
     "n_frases": 0
   }

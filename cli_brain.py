@@ -72,9 +72,13 @@ _LIMITE_LINEA_CMD_WINDOWS = 28000
 _ETIQUETAS_PASOS_AGY = {
     "user_input": "Recibiendo orden",
     "agent_response": "Redactando respuesta",
+    "write_file": "Creando archivo",
     "write_to_file": "Creando archivo",
+    "edit_file": "Editando archivo",
     "replace_file_content": "Editando archivo",
     "multi_replace_file_content": "Editando archivo",
+    "sed_file": "Editando archivo",
+    "read_file": "Leyendo archivo",
     "view_file": "Leyendo archivo",
     "list_dir": "Explorando carpeta",
     "find_by_name": "Buscando archivos",
@@ -332,7 +336,12 @@ class CLIBrainRunner:
             "--output-format", "stream-json",
             "--disable-slash-commands",
         ]
-        if mode in ("auto", "accept-edits", "plan"):
+        if mode == "auto":
+            # En agy >= 1.5, `--mode auto` puede degradarse a `request-review`
+            # y bloquear ejecuciones headless al usar herramientas; saltar
+            # permisos explícitamente mantiene el modo agente autónomo.
+            args += ["--dangerously-skip-permissions"]
+        elif mode in ("accept-edits", "plan"):
             args += ["--mode", mode]
         if effort in ("low", "medium", "high", "xhigh", "max"):
             args += ["--effort", effort]
@@ -455,9 +464,13 @@ class CLIBrainRunner:
                         upd = evento.get("step_update") or {}
                         sesion_id = upd.get("conversation_id") or sesion_id
                         step_type = upd.get("step_type") or ""
+                        tool_name = upd.get("tool_name") or ""
+                        if not tool_name and isinstance(upd.get("tool_info"), dict):
+                            tool_name = upd["tool_info"].get("name") or ""
+                        clave_paso = tool_name if step_type == "tool" and tool_name else step_type
                         state = upd.get("state") or ""
-                        if step_type and step_type != "user_input" and state in ("ACTIVE", "RUNNING", ""):
-                            _notificar(step_type, etiqueta_paso_agy(step_type))
+                        if clave_paso and clave_paso != "user_input" and state in ("ACTIVE", "RUNNING", ""):
+                            _notificar(clave_paso, etiqueta_paso_agy(clave_paso))
                         delta = upd.get("text_delta")
                         if isinstance(delta, str) and step_type == "agent_response":
                             deltas.append(delta)
@@ -502,6 +515,11 @@ class CLIBrainRunner:
 
         texto = respuesta_final or "".join(deltas).strip() or "\n".join(lineas_no_json).strip()
         if not texto:
+            if stderr_texto:
+                raise ErrorCLI(
+                    f"Antigravity CLI finalizó sin devolver texto ({stderr_texto[:240]}).",
+                    "agy_cli",
+                )
             raise ErrorCLI("Antigravity CLI finalizó sin devolver texto.", "agy_cli")
 
         return ResultadoCLI(

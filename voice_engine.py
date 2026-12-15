@@ -49,6 +49,7 @@ _EMOJIS = re.compile(
 )
 
 #: Símbolos de formato que se leen fatal en voz alta (markdown y viñetas).
+_ENLACE_MARKDOWN = re.compile(r'\[([^\]]+)\]\((?:https?|file)://[^)\s]+\)')
 _RUIDO_DE_FORMATO = re.compile(r'[*#_`•▸]')
 
 
@@ -68,7 +69,8 @@ def limpiar_para_voz(texto):
     """
     if not texto:
         return ""
-    limpio = _EMOJIS.sub(" ", str(texto))
+    limpio = _ENLACE_MARKDOWN.sub(r'\1', str(texto))
+    limpio = _EMOJIS.sub(" ", limpio)
     limpio = _RUIDO_DE_FORMATO.sub("", limpio)
     return " ".join(limpio.split())
 

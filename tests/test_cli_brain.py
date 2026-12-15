@@ -122,10 +122,53 @@ class TestAgyCLI:
         args, kwargs = llamadas[0]
         assert "--disable-slash-commands" in args
         assert "--output-format" in args and "stream-json" in args
-        assert "--mode" in args and "auto" in args
+        assert "--dangerously-skip-permissions" in args
+        assert "--mode" not in args
         assert "--effort" in args and "medium" in args
         assert "--add-dir" in args and str(extra) in args
         assert kwargs["cwd"] == str(tmp_path)
+
+    def test_modo_plan_y_step_tool_name_en_agy_1_5(self, tmp_path):
+        eventos = [
+            json.dumps({"event": "init", "conversation_id": "conv-tool"}) + "\n",
+            json.dumps({"event": "step_update", "step_update": {
+                "step_index": 1, "state": "ACTIVE", "step_type": "tool",
+                "tool_name": "write_file"}}) + "\n",
+            json.dumps({"event": "result", "result": {
+                "conversation_id": "conv-tool", "status": "SUCCESS", "response": "Hecho."}}) + "\n",
+        ]
+        llamadas = []
+        fake = FakePopen(stream_lines=eventos, returncode=0)
+
+        def factory(args, **kwargs):
+            llamadas.append(args)
+            return fake
+
+        progreso = []
+        runner = CLIBrainRunner(agy_cmd=["agy.exe"], workspace_dir=str(tmp_path), popen_factory=factory)
+        res = runner.consultar_agy(
+            "Solo consulta",
+            mode="plan",
+            on_progreso=lambda tipo, etq: progreso.append((tipo, etq)),
+        )
+        assert res.texto == "Hecho."
+        assert ("write_file", "Creando archivo") in progreso
+        assert "--mode" in llamadas[0] and "plan" in llamadas[0]
+        assert "--dangerously-skip-permissions" not in llamadas[0]
+
+    def test_respuesta_vacia_incluye_stderr_en_error(self, tmp_path):
+        eventos = [
+            json.dumps({"event": "init", "conversation_id": "conv-empty"}) + "\n",
+        ]
+        fake = FakePopen(
+            stream_lines=eventos,
+            stderr="warning: permission denied in headless mode",
+            returncode=0,
+        )
+        runner = CLIBrainRunner(agy_cmd=["agy.exe"], workspace_dir=str(tmp_path), popen_factory=lambda *a, **kw: fake)
+        with pytest.raises(ErrorCLI) as info:
+            runner.consultar_agy("crea snake.html")
+        assert "permission denied" in str(info.value)
 
     def test_cancelar_agy_a_mitad_del_stream(self, tmp_path):
         eventos = [

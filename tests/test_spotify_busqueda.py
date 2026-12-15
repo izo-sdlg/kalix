@@ -232,6 +232,8 @@ def test_system_controller_respaldo_local_usa_protocolo_y_menu_inicio(monkeypatc
     assert llamadas == ["spotify:", r"C:\Spotify.lnk"]
     assert escrito == ["Clocks"]
     controlador._esperar_ventana.assert_called_once_with("spotify", segundos=15, proceso="spotify.exe")
+    teclado.hotkey.assert_called_once_with("ctrl", "k")
+    teclado.press.assert_called_once_with("enter")
 
 
 def test_esperar_ventana_reconoce_spotify_por_proceso_aunque_cambie_titulo(monkeypatch):
